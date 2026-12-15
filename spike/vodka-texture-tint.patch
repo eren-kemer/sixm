@@ -1,0 +1,684 @@
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index fe576dc..745eddb 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -44,6 +44,7 @@ pub mod pager;
+ pub mod pieces;
+ /// Streamed mip levels on the card, under handles (in the title's memory's place).
+ pub mod mips;
++pub(crate) mod tint;
+ mod detile_gpu;
+ mod bufobj;
+ /// The title's freed view slots, held back from its pool while lists in flight can name them.
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 4d01a3f..22afa4f 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
+     // The buffer, once all its bytes have landed, with what its change
+     // needs for the detiling (or, a read for the check, the found texture).
+     enum Work {
+-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
++        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool), tint: Option<crate::tint::Paint> },
+         Check(Box<Check>, Image),
+     }
+     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
+@@ -1286,12 +1286,13 @@ pub fn landed(into: Destination, ok: bool) {
+         let id = b.change?;
+         let cpu = r.range.cpu_read;
+         let origin = (r.range.kind, r.range.shifted);
++        let tint = crate::tint::colour(r.range.content);
+         let pos = r.changes.iter().position(|c| c.id == id)?;
+         let c = &r.changes[pos];
+         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
+             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
+             let new = read_levels(r, c, &shape, b.offset, b.memory.len);
+-            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
++            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin, tint }));
+         }
+         // (Nothing to detile: the change goes on without it.)
+         r.changes[pos].open -= 1;
+@@ -1319,14 +1320,14 @@ pub fn landed(into: Destination, ok: bool) {
+     let (id, d, shape, new, origin) = match work {
+         Work::Check(check, image) => {
+             let image = shifted_image(image);
+-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
++            let d = detile_tinted(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false, None);
+             // (Its upload is not queued: the found texture stays as it is.)
+             compare(&check, handle, &d.hashes);
+             return;
+         }
+-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
++        Work::Change { id, shape, hosted, new, cpu, image, origin, tint } => {
+             let image = shifted_image(image);
+-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
++            let d = detile_tinted(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), tint.is_none(), tint);
+             if d.upload.is_some() || !d.gpu.is_empty() {
+                 made_ahead(&hosted);
+             }
+@@ -1922,6 +1923,23 @@ fn relocated(
+     r
+ }
+ 
++/// [`detile_tinted`] with no tint.
++#[allow(clippy::too_many_arguments)]
++fn detile(
++    shape: &Shape,
++    hosted: &Arc<Hosted>,
++    new: (u32, u32),
++    offset: u64,
++    bytes: &[u8],
++    cpu: bool,
++    image: Option<&(larp_formats::texture::Layout, u32)>,
++    count: usize,
++    hashes: bool,
++    gpu: bool,
++) -> Detiled {
++    detile_tinted(shape, hosted, new, offset, bytes, cpu, image, count, hashes, gpu, None)
++}
++
+ /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
+ /// range's image from `offset` (`bytes`) into upload memory, as uploads into
+ /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
+@@ -1934,8 +1952,11 @@ fn relocated(
+ /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
+ /// The bytes detiled are counted in `count`. With `hashes`, each piece
+ /// detiled is hashed ([`Detiled::hashes`]).
++///
++/// `tint` (`crate::tint`, an experiment): each piece is detiled on the CPU
++/// and then written over with one colour.
+ #[allow(clippy::too_many_arguments)]
+-fn detile(
++fn detile_tinted(
+     shape: &Shape,
+     hosted: &Arc<Hosted>,
+     new: (u32, u32),
+@@ -1946,6 +1967,7 @@ fn detile(
+     count: usize,
+     hashes: bool,
+     gpu: bool,
++    tint: Option<crate::tint::Paint>,
+ ) -> Detiled {
+     let _zone = larp_tracy::zone!("mips: detile a read");
+     let mut d = Detiled {
+@@ -2068,6 +2090,24 @@ fn detile(
+             continue;
+         }
+         for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
++            if let Some(paint) = &tint {
++                // SAFETY: the upload memory holds the footprint, written by
++                // the detiling just now.
++                unsafe {
++                    crate::tint::fill(
++                        data,
++                        f.Offset,
++                        f.Footprint.RowPitch,
++                        f.Footprint.Width,
++                        f.Footprint.Height,
++                        rows,
++                        f.Footprint.Depth,
++                        row_bytes,
++                        hosted.desc().Format,
++                        paint,
++                    );
++                }
++            }
+             d.done.push((level, slice));
+             if hashes {
+                 // SAFETY: the upload memory holds the footprint, written by
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 4aa7873..702bb53 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -754,8 +754,20 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+     *hash.finalize().as_bytes()
+ }
+ 
++/// EXPERIMENT (SixM spike): `VODKA_WARM_AS_EXE=<path>` keys the manifest by
++/// another executable's bytes, so a test build whose changes leave the
++/// translator, root signatures and host descriptions alone (such as the
++/// texture tint) reuses the release build's warm manifest instead of making
++/// every pipeline again. Wrong for any build that changes those.
+ fn exe_hash() -> io::Result<[u8; 32]> {
+-    let file = File::open(std::env::current_exe()?)?;
++    let path = match std::env::var_os("VODKA_WARM_AS_EXE").filter(|p| !p.is_empty()) {
++        Some(other) => {
++            tracing::warn!(exe = ?other, "VODKA_WARM_AS_EXE: the warm manifest is keyed by another executable (experiment)");
++            PathBuf::from(other)
++        }
++        None => std::env::current_exe()?,
++    };
++    let file = File::open(path)?;
+     let mut hash = blake3::Hasher::new();
+     hash.update_reader(file)?;
+     Ok(*hash.finalize().as_bytes())
+diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
+new file mode 100644
+index 0000000..5bc608c
+--- /dev/null
++++ b/crates/larp-gpu/src/tint.rs
+@@ -0,0 +1,524 @@
++//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
++//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
++//! layer uploads them.
++//!
++//! `VODKA_TEXTURE_TINT` is a comma-separated list of `<target>=<paint>`.
++//! Targets: `*` every streamed texture, `<path hash hex>` every texture of one
++//! mip file (the file record's +36), `<path hash hex>:<index>` one texture
++//! (its texinfo's index in that file). Paints: `RRGGBB` one colour, `label`
++//! the texture's own `<path>:<index>` in black on white (to find a texture's
++//! target by looking at it in the game), `img:<file.bmp>` an image (an
++//! uncompressed 24- or 32-bit BMP), stretched to each level. The most
++//! specific target wins. For example `*=label` or
++//! `eaf5b5ad:12=img:C:\pics\ad.bmp`. Unset: nothing changes.
++//!
++//! The paint is encoded over each detiled level in upload memory, in the host
++//! texture's format: BC1, BC3, BC7 (a simple one-subset encoder) and 8-bit
++//! RGBA/BGRA. Other formats are left as they are (counted).
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, OnceLock};
++
++use windows::Win32::Graphics::Dxgi::Common::*;
++
++use crate::mips::Content;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Target {
++    All,
++    File(u32),
++    One(u32, u32),
++}
++
++/// An image, RGBA rows top to bottom.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct Image {
++    width: u32,
++    height: u32,
++    rgba: Vec<u8>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Rule {
++    Solid([u8; 3]),
++    Label,
++    Image(Arc<Image>),
++}
++
++/// What one texture is painted with.
++#[derive(Clone, Debug)]
++pub(crate) enum Paint {
++    Solid([u8; 3]),
++    Label(Content),
++    Image(Arc<Image>),
++}
++
++static RULES: OnceLock<Vec<(Target, Rule)>> = OnceLock::new();
++/// Levels painted, and levels of a format this does not write.
++pub(crate) static TINTED: AtomicU64 = AtomicU64::new(0);
++pub(crate) static UNTINTED: AtomicU64 = AtomicU64::new(0);
++
++/// An uncompressed 24- or 32-bit BMP.
++fn bmp(bytes: &[u8]) -> Result<Image, String> {
++    let u16_ = |o: usize| bytes.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
++    let u32_ = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
++    if bytes.get(0..2) != Some(b"BM") {
++        return Err("not a BMP".into());
++    }
++    let start = u32_(10).ok_or("short")? as usize;
++    let width = u32_(18).ok_or("short")? as i32;
++    let height = u32_(22).ok_or("short")? as i32;
++    let bits = u16_(28).ok_or("short")?;
++    let compression = u32_(30).ok_or("short")?;
++    if !(bits == 24 || bits == 32) || !(compression == 0 || compression == 3) || width <= 0 || height == 0 {
++        return Err(format!("{bits}-bit, compression {compression}: only uncompressed 24/32-bit BMPs"));
++    }
++    let (w, h) = (width as u32, height.unsigned_abs());
++    if w > 8192 || h > 8192 {
++        return Err("larger than 8192".into());
++    }
++    let px = usize::from(bits / 8);
++    let stride = (w as usize * px).next_multiple_of(4);
++    let mut rgba = vec![255u8; (w * h * 4) as usize];
++    for y in 0..h as usize {
++        // Bottom-up unless the height is negative.
++        let row = if height > 0 { h as usize - 1 - y } else { y };
++        let at = start + row * stride;
++        let src = bytes.get(at..at + w as usize * px).ok_or("pixels cut short")?;
++        for x in 0..w as usize {
++            let p = &src[x * px..x * px + px];
++            let o = (y * w as usize + x) * 4;
++            rgba[o] = p[2];
++            rgba[o + 1] = p[1];
++            rgba[o + 2] = p[0];
++            if px == 4 && compression == 0 {
++                rgba[o + 3] = 255;
++            } else if px == 4 {
++                rgba[o + 3] = p[3];
++            }
++        }
++    }
++    Ok(Image { width: w, height: h, rgba })
++}
++
++fn parse(text: &str, load: impl Fn(&str) -> Result<Image, String>) -> Vec<(Target, Rule)> {
++    let mut rules = Vec::new();
++    for rule in text.split(',').map(str::trim).filter(|r| !r.is_empty()) {
++        let Some((target, paint)) = rule.split_once('=') else { continue };
++        let paint = paint.trim();
++        let r = if paint.eq_ignore_ascii_case("label") {
++            Rule::Label
++        } else if let Some(path) = paint.strip_prefix("img:") {
++            match load(path) {
++                Ok(image) => Rule::Image(Arc::new(image)),
++                Err(e) => {
++                    tracing::warn!("VODKA_TEXTURE_TINT: {path}: {e}");
++                    continue;
++                }
++            }
++        } else {
++            let Ok(rgb) = u32::from_str_radix(paint.trim_start_matches('#'), 16) else { continue };
++            Rule::Solid([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8])
++        };
++        let target = target.trim();
++        let t = if target == "*" {
++            Target::All
++        } else if let Some((path, index)) = target.split_once(':') {
++            let (Ok(p), Ok(i)) = (u32::from_str_radix(path.trim_start_matches("0x"), 16), index.parse()) else { continue };
++            Target::One(p, i)
++        } else {
++            let Ok(p) = u32::from_str_radix(target.trim_start_matches("0x"), 16) else { continue };
++            Target::File(p)
++        };
++        rules.push((t, r));
++    }
++    rules
++}
++
++fn rules() -> &'static [(Target, Rule)] {
++    RULES.get_or_init(|| {
++        let load = |path: &str| std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| bmp(&b));
++        let r = std::env::var("VODKA_TEXTURE_TINT").map(|t| parse(&t, load)).unwrap_or_default();
++        if !r.is_empty() {
++            tracing::warn!("VODKA_TEXTURE_TINT: {} rule(s), streamed textures are painted (experiment)", r.len());
++        }
++        r
++    })
++}
++
++/// The paint for a texture of this content, if a rule names it (the most
++/// specific rule wins).
++pub(crate) fn colour(content: Option<Content>) -> Option<Paint> {
++    let rules = rules();
++    if rules.is_empty() {
++        return None;
++    }
++    let c = content?;
++    let pick = |want: Target| rules.iter().find(|(t, _)| *t == want).map(|(_, r)| r.clone());
++    let rule = pick(Target::One(c.path, c.index)).or_else(|| pick(Target::File(c.path))).or_else(|| pick(Target::All))?;
++    Some(match rule {
++        Rule::Solid(rgb) => Paint::Solid(rgb),
++        Rule::Label => Paint::Label(c),
++        Rule::Image(i) => Paint::Image(i),
++    })
++}
++
++/// 3x5 glyphs, rows top to bottom, bit 2 the left column.
++fn glyph(c: char) -> [u8; 5] {
++    match c {
++        '0' => [7, 5, 5, 5, 7],
++        '1' => [2, 6, 2, 2, 7],
++        '2' => [7, 1, 7, 4, 7],
++        '3' => [7, 1, 3, 1, 7],
++        '4' => [5, 5, 7, 1, 1],
++        '5' => [7, 4, 7, 1, 7],
++        '6' => [7, 4, 7, 5, 7],
++        '7' => [7, 1, 2, 2, 2],
++        '8' => [7, 5, 7, 5, 7],
++        '9' => [7, 5, 7, 1, 7],
++        'a' => [2, 5, 7, 5, 5],
++        'b' => [6, 5, 6, 5, 6],
++        'c' => [7, 4, 4, 4, 7],
++        'd' => [6, 5, 5, 5, 6],
++        'e' => [7, 4, 6, 4, 7],
++        'f' => [7, 4, 6, 4, 4],
++        ':' => [0, 2, 0, 2, 0],
++        _ => [0; 5],
++    }
++}
++
++/// White, with `path:` on one line and `index` on the next in black, as
++/// large as fits.
++fn label(c: Content, w: u32, h: u32) -> Vec<u8> {
++    let mut rgba = vec![255u8; (w * h * 4) as usize];
++    let lines = [format!("{:08x}:", c.path), c.index.to_string()];
++    // 9 glyph columns of 4 (3 + a gap), 2 lines of 6 rows (5 + a gap), and a margin of one.
++    let scale = (w / (9 * 4 + 1)).min(h / (2 * 6 + 1)).max(1);
++    for (l, line) in lines.iter().enumerate() {
++        for (i, ch) in line.chars().enumerate() {
++            let g = glyph(ch);
++            for (gy, bits) in g.iter().enumerate() {
++                for gx in 0..3 {
++                    if bits >> (2 - gx) & 1 == 0 {
++                        continue;
++                    }
++                    let x0 = (1 + i as u32 * 4 + gx) * scale;
++                    let y0 = (1 + l as u32 * 6 + gy as u32) * scale;
++                    for y in y0..(y0 + scale).min(h) {
++                        for x in x0..(x0 + scale).min(w) {
++                            let o = ((y * w + x) * 4) as usize;
++                            rgba[o..o + 3].fill(0);
++                        }
++                    }
++                }
++            }
++        }
++    }
++    rgba
++}
++
++/// `image` stretched to `w` x `h` (nearest pixel).
++fn stretch(image: &Image, w: u32, h: u32) -> Vec<u8> {
++    let mut out = vec![0u8; (w * h * 4) as usize];
++    for y in 0..h {
++        let sy = (u64::from(y) * u64::from(image.height) / u64::from(h)) as u32;
++        for x in 0..w {
++            let sx = (u64::from(x) * u64::from(image.width) / u64::from(w)) as u32;
++            let s = ((sy * image.width + sx) * 4) as usize;
++            let o = ((y * w + x) * 4) as usize;
++            out[o..o + 4].copy_from_slice(&image.rgba[s..s + 4]);
++        }
++    }
++    out
++}
++
++fn pixels(paint: &Paint, w: u32, h: u32) -> Vec<u8> {
++    match paint {
++        Paint::Solid(rgb) => [rgb[0], rgb[1], rgb[2], 255].repeat((w * h) as usize),
++        Paint::Label(c) => label(*c, w, h),
++        Paint::Image(i) => stretch(i, w, h),
++    }
++}
++
++fn rgb565(p: [u8; 3]) -> u16 {
++    (u16::from(p[0]) >> 3) << 11 | (u16::from(p[1]) >> 2) << 5 | u16::from(p[2]) >> 3
++}
++
++fn from565(c: u16) -> [i32; 3] {
++    let (r, g, b) = (i32::from(c >> 11 & 31), i32::from(c >> 5 & 63), i32::from(c & 31));
++    [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
++}
++
++/// One 4x4 block of RGBA pixels as BC1 (endpoints the per-channel extremes,
++/// four colours, no transparency).
++fn bc1_block(px: &[[u8; 4]; 16]) -> [u8; 8] {
++    let mut lo = [255u8; 3];
++    let mut hi = [0u8; 3];
++    for p in px {
++        for c in 0..3 {
++            lo[c] = lo[c].min(p[c]);
++            hi[c] = hi[c].max(p[c]);
++        }
++    }
++    let (mut c0, mut c1) = (rgb565(hi), rgb565(lo));
++    if c0 < c1 {
++        std::mem::swap(&mut c0, &mut c1);
++    }
++    let mut out = [0u8; 8];
++    out[0..2].copy_from_slice(&c0.to_le_bytes());
++    out[2..4].copy_from_slice(&c1.to_le_bytes());
++    if c0 == c1 {
++        return out;
++    }
++    let (a, b) = (from565(c0), from565(c1));
++    let palette = [a, b, [0, 1, 2].map(|c| (2 * a[c] + b[c]) / 3), [0, 1, 2].map(|c| (a[c] + 2 * b[c]) / 3)];
++    let mut indices = 0u32;
++    for (i, p) in px.iter().enumerate() {
++        let best = (0..4)
++            .min_by_key(|&k| (0..3).map(|c| (i32::from(p[c]) - palette[k][c]).pow(2)).sum::<i32>())
++            .unwrap() as u32;
++        indices |= best << (2 * i);
++    }
++    out[4..8].copy_from_slice(&indices.to_le_bytes());
++    out
++}
++
++/// BC3's alpha block: the extremes and eight steps.
++fn bc3_alpha(px: &[[u8; 4]; 16]) -> [u8; 8] {
++    let a0 = px.iter().map(|p| p[3]).max().unwrap();
++    let a1 = px.iter().map(|p| p[3]).min().unwrap();
++    let mut out = [0u8; 8];
++    out[0] = a0;
++    out[1] = a1;
++    if a0 == a1 {
++        return out;
++    }
++    let (f0, f1) = (i32::from(a0), i32::from(a1));
++    let palette: Vec<i32> = (0..8).map(|k| match k { 0 => f0, 1 => f1, k => ((8 - k) * f0 + (k - 1) * f1) / 7 }).collect();
++    let mut bits = 0u64;
++    for (i, p) in px.iter().enumerate() {
++        let best = (0..8).min_by_key(|&k| (i32::from(p[3]) - palette[k]).abs()).unwrap() as u64;
++        bits |= best << (3 * i);
++    }
++    out[2..8].copy_from_slice(&bits.to_le_bytes()[..6]);
++    out
++}
++
++/// One block as BC7 mode 6: RGBA endpoints the per-channel extremes (7 bits,
++/// p-bits 0), each pixel's 4-bit weight its place between them.
++fn bc7_block(px: &[[u8; 4]; 16]) -> [u8; 16] {
++    let mut lo = [255u8; 4];
++    let mut hi = [0u8; 4];
++    for p in px {
++        for c in 0..4 {
++            lo[c] = lo[c].min(p[c]);
++            hi[c] = hi[c].max(p[c]);
++        }
++    }
++    let (mut e0, mut e1) = (lo.map(|v| v >> 1), hi.map(|v| v >> 1));
++    let span: Vec<i32> = (0..4).map(|c| i32::from(e1[c]) - i32::from(e0[c])).collect();
++    let len: i32 = span.iter().map(|s| s * s).sum();
++    let mut w: Vec<u32> = px
++        .iter()
++        .map(|p| {
++            if len == 0 {
++                return 0;
++            }
++            let dot: i32 = (0..4).map(|c| (i32::from(p[c] >> 1) - i32::from(e0[c])) * span[c]).sum();
++            ((dot * 15 + len / 2) / len).clamp(0, 15) as u32
++        })
++        .collect();
++    // The first pixel's weight has an implied 0 top bit.
++    if w[0] >= 8 {
++        std::mem::swap(&mut e0, &mut e1);
++        for v in &mut w {
++            *v = 15 - *v;
++        }
++    }
++    let mut bits = 0u128;
++    let mut at = 0;
++    let mut put = |v: u32, n: u32| {
++        bits |= u128::from(v & ((1 << n) - 1)) << at;
++        at += n;
++    };
++    put(1 << 6, 7);
++    for c in 0..4 {
++        put(u32::from(e0[c]), 7);
++        put(u32::from(e1[c]), 7);
++    }
++    put(0, 1);
++    put(0, 1);
++    put(w[0], 3);
++    for &v in &w[1..] {
++        put(v, 4);
++    }
++    bits.to_le_bytes()
++}
++
++enum Encoding {
++    Bc1,
++    Bc3,
++    Bc7,
++    Rgba,
++    Bgra,
++}
++
++fn encoding(format: DXGI_FORMAT) -> Option<Encoding> {
++    Some(match format {
++        DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB | DXGI_FORMAT_BC1_TYPELESS => Encoding::Bc1,
++        DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB | DXGI_FORMAT_BC3_TYPELESS => Encoding::Bc3,
++        DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB | DXGI_FORMAT_BC7_TYPELESS => Encoding::Bc7,
++        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_TYPELESS => Encoding::Rgba,
++        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_TYPELESS => Encoding::Bgra,
++        _ => return None,
++    })
++}
++
++/// The rows of a `w` x `h` level of `paint` in `format`: one per pixel row,
++/// or per row of 4x4 blocks.
++fn encode(paint: &Paint, w: u32, h: u32, format: DXGI_FORMAT) -> Option<Vec<Vec<u8>>> {
++    let e = encoding(format)?;
++    let (w, h) = (w.max(1), h.max(1));
++    let rgba = pixels(paint, w, h);
++    let at = |x: u32, y: u32| -> [u8; 4] {
++        let o = ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
++        rgba[o..o + 4].try_into().unwrap()
++    };
++    Some(match e {
++        Encoding::Rgba | Encoding::Bgra => (0..h)
++            .map(|y| {
++                (0..w)
++                    .flat_map(|x| {
++                        let p = at(x, y);
++                        if matches!(e, Encoding::Bgra) { [p[2], p[1], p[0], p[3]] } else { p }
++                    })
++                    .collect()
++            })
++            .collect(),
++        _ => (0..h.div_ceil(4))
++            .map(|by| {
++                let mut row = Vec::new();
++                for bx in 0..w.div_ceil(4) {
++                    let mut px = [[0u8; 4]; 16];
++                    for (i, p) in px.iter_mut().enumerate() {
++                        *p = at(bx * 4 + i as u32 % 4, by * 4 + i as u32 / 4);
++                    }
++                    match e {
++                        Encoding::Bc1 => row.extend_from_slice(&bc1_block(&px)),
++                        Encoding::Bc3 => {
++                            row.extend_from_slice(&bc3_alpha(&px));
++                            row.extend_from_slice(&bc1_block(&px));
++                        }
++                        _ => row.extend_from_slice(&bc7_block(&px)),
++                    }
++                }
++                row
++            })
++            .collect(),
++    })
++}
++
++/// Writes `paint` over a detiled piece in upload memory: a level `width` x
++/// `height` pixels, `rows` rows of `row_bytes` at `data + offset`, `pitch`
++/// apart, `depth` slices of `rows`.
++///
++/// # Safety
++/// The memory must hold the footprint (as the detiling just wrote it).
++#[allow(clippy::too_many_arguments)]
++pub(crate) unsafe fn fill(
++    data: *mut u8,
++    offset: u64,
++    pitch: u32,
++    width: u32,
++    height: u32,
++    rows: u32,
++    depth: u32,
++    row_bytes: u64,
++    format: DXGI_FORMAT,
++    paint: &Paint,
++) {
++    let Some(encoded) = encode(paint, width, height, format) else {
++        UNTINTED.fetch_add(1, Relaxed);
++        return;
++    };
++    for r in 0..u64::from(rows) * u64::from(depth) {
++        let Some(src) = encoded.get((r % u64::from(rows)) as usize) else { continue };
++        // SAFETY: inside the footprint, by the caller.
++        let row = unsafe { std::slice::from_raw_parts_mut(data.add((offset + r * u64::from(pitch)) as usize), row_bytes as usize) };
++        let n = row.len().min(src.len());
++        row[..n].copy_from_slice(&src[..n]);
++    }
++    TINTED.fetch_add(1, Relaxed);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn no_file(_: &str) -> Result<Image, String> {
++        Err("no file".into())
++    }
++
++    #[test]
++    fn rules_parse() {
++        let r = parse("*=ff00ff, eaf5b5ad=label ,eaf5b5ad:12=#0000ff,bad,zz=00,1:2=img:x.bmp", no_file);
++        assert_eq!(r, vec![
++            (Target::All, Rule::Solid([255, 0, 255])),
++            (Target::File(0xeaf5b5ad), Rule::Label),
++            (Target::One(0xeaf5b5ad, 12), Rule::Solid([0, 0, 255])),
++        ]);
++    }
++
++    #[test]
++    fn bc1_of_one_colour() {
++        let b = bc1_block(&[[255, 0, 0, 255]; 16]);
++        assert_eq!(b, [0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0]);
++    }
++
++    #[test]
++    fn bc1_two_colours_pick_their_endpoints() {
++        let mut px = [[0, 0, 0, 255]; 16];
++        px[5] = [255, 255, 255, 255];
++        let b = bc1_block(&px);
++        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 0xFFFF);
++        assert_eq!(u16::from_le_bytes([b[2], b[3]]), 0);
++        let idx = u32::from_le_bytes(b[4..8].try_into().unwrap());
++        assert_eq!(idx >> 10 & 3, 0); // white = colour0
++        assert_eq!(idx & 3, 1); // black = colour1
++    }
++
++    #[test]
++    fn bc7_mode6_header_and_anchor() {
++        let mut px = [[255, 255, 255, 255]; 16];
++        px[3] = [0, 0, 0, 255];
++        let v = u128::from_le_bytes(bc7_block(&px));
++        assert_eq!(v & 0x7F, 0x40);
++        // Anchor weight (3 bits at 65) is below 8 by construction.
++        let w0 = (v >> 65) & 7;
++        let w3 = (v >> (68 + 4 * 2)) & 15;
++        assert_ne!(w0, w3);
++    }
++
++    #[test]
++    fn label_draws_black_on_white() {
++        let c = Content { path: 0xeaf5b5ad, index: 1234 };
++        let rgba = label(c, 128, 64);
++        assert!(rgba.chunks(4).any(|p| p[0] == 0));
++        assert!(rgba.chunks(4).filter(|p| p[0] == 255).count() > rgba.len() / 8);
++    }
++
++    #[test]
++    fn bmp_24_bit_bottom_up() {
++        // 2x1, blue then red (BGR), rows padded to 4.
++        let mut b = vec![0u8; 54];
++        b[0..2].copy_from_slice(b"BM");
++        b[10..14].copy_from_slice(&54u32.to_le_bytes());
++        b[18..22].copy_from_slice(&2i32.to_le_bytes());
++        b[22..26].copy_from_slice(&1i32.to_le_bytes());
++        b[28..30].copy_from_slice(&24u16.to_le_bytes());
++        b.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0]);
++        let i = bmp(&b).unwrap();
++        assert_eq!((i.width, i.height), (2, 1));
++        assert_eq!(i.rgba, vec![0, 0, 255, 255, 255, 0, 0, 255]);
++    }
++}
