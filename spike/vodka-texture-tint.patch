@@ -11,7 +11,7 @@ index fe576dc..745eddb 100644
  mod bufobj;
  /// The title's freed view slots, held back from its pool while lists in flight can name them.
 diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
-index 5551f51..e9020fd 100644
+index 5551f51..be84930 100644
 --- a/crates/larp-gpu/src/list.rs
 +++ b/crates/larp-gpu/src/list.rs
 @@ -1373,6 +1373,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
@@ -22,7 +22,7 @@ index 5551f51..e9020fd 100644
      } else if let (Some((to, a)), Some((from, b))) = (
          crate::resource::buffer_bytes(dst),
          crate::resource::buffer_bytes(src),
-@@ -1541,6 +1542,89 @@ extern "system" fn copy_texture_region(
+@@ -1541,6 +1542,111 @@ extern "system" fn copy_texture_region(
              host_box,
          )
      };
@@ -55,6 +55,28 @@ index 5551f51..e9020fd 100644
 +    let skip = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 +    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (desc.Flags.0 & skip.0) != 0 {
 +        return;
++    }
++    // Colour textures only (block-compressed, 128 or more on a side): plain
++    // and float ones the title copies are data (v6 broke the geometry).
++    use windows::Win32::Graphics::Dxgi::Common::*;
++    let colour = matches!(
++        desc.Format,
++        DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB | DXGI_FORMAT_BC1_TYPELESS | DXGI_FORMAT_BC2_UNORM
++            | DXGI_FORMAT_BC2_UNORM_SRGB | DXGI_FORMAT_BC2_TYPELESS | DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB
++            | DXGI_FORMAT_BC3_TYPELESS | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB | DXGI_FORMAT_BC7_TYPELESS
++    );
++    if !colour || desc.Width < 128 || desc.Height < 128 {
++        return;
++    }
++    // At most once a frame for each subresource (v6 painted every copy: 1 fps).
++    {
++        static LAST: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32), u64>>> = std::sync::Mutex::new(None);
++        let frame = crate::frame::current();
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        let last = last.get_or_insert_with(Default::default);
++        if last.insert((title as usize, sub.unwrap_or(u32::MAX)), frame) == Some(frame) {
++            return;
++        }
 +    }
 +    crate::tint::note_copied(title as usize as u64, desc.Width, desc.Height, desc.MipLevels, desc.Format);
 +    let all = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
