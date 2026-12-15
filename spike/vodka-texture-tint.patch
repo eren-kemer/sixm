@@ -1,5 +1,5 @@
 diff --git a/apps/larp/build.rs b/apps/larp/build.rs
-index bf8c9d1..53a8f36 100644
+index bf8c9d1..d887ff7 100644
 --- a/apps/larp/build.rs
 +++ b/apps/larp/build.rs
 @@ -36,6 +36,17 @@ fn main() {
@@ -9,7 +9,7 @@ index bf8c9d1..53a8f36 100644
 +        // EXPERIMENT (SixM texture spike): the live texture override
 +        // (`src/texture_api.rs`), under the runner-neutral names, and under
 +        // the older `vodka_` names for sixm.dll builds that look for those.
-+        let mut names = vec!["api_version".to_string(), "override".into(), "override_region".into(), "clear".into()];
++        let mut names = vec!["api_version".to_string(), "override".into(), "clear".into()];
 +        names.extend(["start", "range", "answer", "colours", "left", "stop"].map(|f| format!("pick_{f}")));
 +        for n in &names {
 +            println!("cargo:rustc-link-arg-bins=/EXPORT:larp_texture_{n}");
@@ -34,10 +34,10 @@ index 01cc0fe..6af67d1 100644
  mod first_person_fov;
 diff --git a/apps/larp/src/texture_api.rs b/apps/larp/src/texture_api.rs
 new file mode 100644
-index 0000000..1dd3174
+index 0000000..3f398b4
 --- /dev/null
 +++ b/apps/larp/src/texture_api.rs
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,107 @@
 +//! EXPERIMENT (SixM texture spike): the live texture override for mods,
 +//! exported by name (`build.rs`). A mod finds them with `GetProcAddress` on
 +//! the process's own module.
@@ -48,45 +48,11 @@ index 0000000..1dd3174
 +
 +use larp_gpu as gpu;
 +
-+/// The version of this interface: 1 = override, clear and the pick;
-+/// 2 = also `larp_texture_override_region`. A mod
++/// The version of this interface: 1 = override, clear and the pick. A mod
 +/// checks it before it calls anything else.
 +#[unsafe(no_mangle)]
 +pub extern "C" fn larp_texture_api_version() -> u32 {
-+    2
-+}
-+
-+/// Paints an image over part of streamed texture `path`:`index`, keeping the
-+/// rest of its texels (a far model's atlas holds the whole sign). `x`, `y`,
-+/// `w`, `h`: the part, in ten-thousandths of the texture's width and height.
-+/// Adds to the parts painted before; `larp_texture_clear` takes them all
-+/// away. Returns the number of textures on the card repainted now, or -1 if
-+/// refused.
-+///
-+/// # Safety
-+/// `rgba` points to `width * height * 4` readable bytes.
-+#[unsafe(no_mangle)]
-+#[allow(clippy::too_many_arguments)]
-+pub unsafe extern "C" fn larp_texture_override_region(
-+    path: u32,
-+    index: u32,
-+    rgba: *const u8,
-+    width: u32,
-+    height: u32,
-+    x: u32,
-+    y: u32,
-+    w: u32,
-+    h: u32,
-+) -> i32 {
-+    if rgba.is_null() || width == 0 || height == 0 || width > 8192 || height > 8192 {
-+        return -1;
-+    }
-+    // SAFETY: the caller's.
-+    let bytes = unsafe { std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4) };
-+    match gpu::texture_override_region(path, index, bytes, width, height, [x, y, w, h]) {
-+        Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
-+        None => -1,
-+    }
++    1
 +}
 +
 +/// Paints streamed texture `path`:`index` (the runner's content name: the mip
@@ -252,43 +218,8 @@ index 6071710..fc9d0f2 100644
  }
  
  /// Zero samples decode to green in YCoCg and two-channel normals. Give
-diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index d5abe93..d39b521 100644
---- a/crates/larp-gpu/src/host.rs
-+++ b/crates/larp-gpu/src/host.rs
-@@ -8981,7 +8981,7 @@ impl Host {
-         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
-         for (op_idx, op) in ops.iter().enumerate() {
-             match op {
--                Op::Upload { into, buffer, .. } => {
-+                Op::Upload { into, buffer, .. } | Op::UploadAt { into, buffer, .. } => {
-                     buffers.push(buffer.clone());
-                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
-                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
-@@ -9057,6 +9057,21 @@ impl Host {
-                                         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                     }
-                                 }
-+                                if let Op::UploadAt { buffer, copies, .. } = &ops[op_idx] {
-+                                    for &(subresource, footprint, x, y) in copies {
-+                                        let to = D3D12_TEXTURE_COPY_LOCATION {
-+                                            pResource: std::mem::transmute_copy(&seen[into].texture),
-+                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-+                                        };
-+                                        let from = D3D12_TEXTURE_COPY_LOCATION {
-+                                            pResource: std::mem::transmute_copy(buffer),
-+                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-+                                        };
-+                                        list.CopyTextureRegion(&to, x, y, 0, &from, None);
-+                                    }
-+                                }
-                             }
-                             ResolvedOp::GpuUpload { prepared, subresource, into } => {
-                                 let to = D3D12_TEXTURE_COPY_LOCATION {
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index fe576dc..6f647f0 100644
+index fe576dc..da1ce83 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
 @@ -44,6 +44,8 @@ pub mod pager;
@@ -296,7 +227,7 @@ index fe576dc..6f647f0 100644
  /// Streamed mip levels on the card, under handles (in the title's memory's place).
  pub mod mips;
 +pub(crate) mod tint;
-+pub use tint::{PICK_COLOURS, pick_answer, pick_colours, pick_left, pick_range, pick_start, pick_stop, texture_clear, texture_override, texture_override_region};
++pub use tint::{PICK_COLOURS, pick_answer, pick_colours, pick_left, pick_range, pick_start, pick_stop, texture_clear, texture_override};
  mod detile_gpu;
  mod bufobj;
  /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -425,20 +356,10 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..5c06a29 100644
+index 4d01a3f..54975c9 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
-@@ -673,6 +673,9 @@ pub(crate) enum Op {
-     /// Detiled levels into a change's texture: per subresource, the
-     /// footprint of its bytes in `buffer`.
-     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
-+    /// EXPERIMENT (`crate::tint` regions): as `Upload`, each footprint
-+    /// into a part of its subresource from (x, y).
-+    UploadAt { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u32)> },
-     /// Raw tiled bytes detiled by compute into a copy-ready footprint.
-     GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
-     /// Levels a change keeps, from the texture the handle showed into the
-@@ -1225,7 +1228,7 @@ pub fn landed(into: Destination, ok: bool) {
+@@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
      // The buffer, once all its bytes have landed, with what its change
      // needs for the detiling (or, a read for the check, the found texture).
      enum Work {
@@ -447,7 +368,7 @@ index 4d01a3f..5c06a29 100644
          Check(Box<Check>, Image),
      }
      type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
-@@ -1286,12 +1289,13 @@ pub fn landed(into: Destination, ok: bool) {
+@@ -1286,12 +1286,13 @@ pub fn landed(into: Destination, ok: bool) {
          let id = b.change?;
          let cpu = r.range.cpu_read;
          let origin = (r.range.kind, r.range.shifted);
@@ -462,7 +383,7 @@ index 4d01a3f..5c06a29 100644
          }
          // (Nothing to detile: the change goes on without it.)
          r.changes[pos].open -= 1;
-@@ -1319,14 +1323,14 @@ pub fn landed(into: Destination, ok: bool) {
+@@ -1319,14 +1320,14 @@ pub fn landed(into: Destination, ok: bool) {
      let (id, d, shape, new, origin) = match work {
          Work::Check(check, image) => {
              let image = shifted_image(image);
@@ -480,16 +401,7 @@ index 4d01a3f..5c06a29 100644
              if d.upload.is_some() || !d.gpu.is_empty() {
                  made_ahead(&hosted);
              }
-@@ -1401,7 +1405,7 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
-                 note(into);
-                 note(from);
-             }
--            Op::GpuUpload { into, .. } | Op::Upload { into, .. } => note(into),
-+            Op::GpuUpload { into, .. } | Op::Upload { into, .. } | Op::UploadAt { into, .. } => note(into),
-             Op::Shows { hosted, .. } => note(hosted),
-         }
-     }
-@@ -1922,6 +1926,313 @@ fn relocated(
+@@ -1922,6 +1923,236 @@ fn relocated(
      r
  }
  
@@ -550,12 +462,6 @@ index 4d01a3f..5c06a29 100644
 +            }
 +            let desc = *hosted.desc();
 +            let subs = subresources(&desc);
-+            if let crate::tint::Paint::Regions(regions) = paint {
-+                if let Some(op) = paint_regions(&hosted, &desc, subs, regions) {
-+                    ops.push(op);
-+                }
-+                continue;
-+            }
 +            let mut parts = Vec::new();
 +            let mut total = 0u64;
 +            for sub in 0..subs {
@@ -581,82 +487,11 @@ index 4d01a3f..5c06a29 100644
 +            ops.push(Op::Upload { into: hosted, buffer, copies });
 +        }
 +    }
-+    let n = ops.iter().filter(|o| matches!(o, Op::Upload { .. } | Op::UploadAt { .. })).count();
++    let n = ops.iter().filter(|o| matches!(o, Op::Upload { .. })).count();
 +    // Queued under the lock: a restore taking these copies queues after.
 +    queue(ops);
 +    drop(guard);
 +    n
-+}
-+
-+/// An upload of `regions` into their parts of every level of `hosted`
-+/// (block-aligned; levels too small for a block of their own are left).
-+fn paint_regions(hosted: &Arc<Hosted>, desc: &D3D12_RESOURCE_DESC, subs: u32, regions: &[crate::tint::Region]) -> Option<Op> {
-+    let b = crate::tint::block(desc.Format);
-+    let mips = u32::from(desc.MipLevels.max(1));
-+    // (subresource, footprint of a part, rows, row bytes, x, y)
-+    let mut parts = Vec::new();
-+    let mut total = 0u64;
-+    for sub in 0..subs {
-+        let level = sub % mips;
-+        let (w, h) = (((desc.Width >> level).max(1)) as u32, (desc.Height >> level).max(1));
-+        if w < 2 * b || h < 2 * b || w % b != 0 || h % b != 0 {
-+            continue;
-+        }
-+        for r in regions {
-+            let [rx, ry, rw, rh] = r.rect.map(u64::from);
-+            let edge = |at: u64, size: u32, up: bool| -> u32 {
-+                let v = at * u64::from(size);
-+                let v = if up { v.div_ceil(10_000) } else { v / 10_000 } as u32;
-+                let v = if up { v.next_multiple_of(b) } else { v / b * b };
-+                v.min(size)
-+            };
-+            let (x0, x1) = (edge(rx, w, false), edge(rx + rw, w, true));
-+            let (y0, y1) = (edge(ry, h, false), edge(ry + rh, h, true));
-+            if x1 <= x0 || y1 <= y0 {
-+                continue;
-+            }
-+            let part = D3D12_RESOURCE_DESC {
-+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-+                Width: u64::from(x1 - x0),
-+                Height: y1 - y0,
-+                DepthOrArraySize: 1,
-+                MipLevels: 1,
-+                Format: desc.Format,
-+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-+                ..Default::default()
-+            };
-+            let Some((mut f, rows, row_bytes, n)) = footprint(&part, 0) else { continue };
-+            total = total.next_multiple_of(PLACEMENT);
-+            f.Offset = total;
-+            total += n;
-+            parts.push((sub, f, rows, row_bytes, x0, y0, r.image.clone()));
-+        }
-+    }
-+    if parts.is_empty() {
-+        return None;
-+    }
-+    let (buffer, at, data) = crate::texevents::upload_memory(total)?;
-+    let mut copies = Vec::new();
-+    for (sub, mut f, rows, row_bytes, x, y, image) in parts {
-+        // SAFETY: the upload memory holds `total` bytes, every footprint.
-+        unsafe {
-+            crate::tint::fill(
-+                data,
-+                f.Offset,
-+                f.Footprint.RowPitch,
-+                f.Footprint.Width,
-+                f.Footprint.Height,
-+                rows,
-+                f.Footprint.Depth,
-+                row_bytes,
-+                desc.Format,
-+                &crate::tint::Paint::Image(image),
-+            );
-+        }
-+        f.Offset += at;
-+        copies.push((sub, f, x, y));
-+    }
-+    Some(Op::UploadAt { into: hosted.clone(), buffer, copies })
 +}
 +
 +/// Every complete texture of the contents `wanted` on the card: the ones
@@ -803,7 +638,7 @@ index 4d01a3f..5c06a29 100644
  /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
  /// range's image from `offset` (`bytes`) into upload memory, as uploads into
  /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
-@@ -1934,8 +2245,11 @@ fn relocated(
+@@ -1934,8 +2165,11 @@ fn relocated(
  /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
  /// The bytes detiled are counted in `count`. With `hashes`, each piece
  /// detiled is hashed ([`Detiled::hashes`]).
@@ -816,7 +651,7 @@ index 4d01a3f..5c06a29 100644
      shape: &Shape,
      hosted: &Arc<Hosted>,
      new: (u32, u32),
-@@ -1946,6 +2260,7 @@ fn detile(
+@@ -1946,6 +2180,7 @@ fn detile(
      count: usize,
      hashes: bool,
      gpu: bool,
@@ -824,7 +659,7 @@ index 4d01a3f..5c06a29 100644
  ) -> Detiled {
      let _zone = larp_tracy::zone!("mips: detile a read");
      let mut d = Detiled {
-@@ -2068,6 +2383,24 @@ fn detile(
+@@ -2068,6 +2303,24 @@ fn detile(
              continue;
          }
          for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -849,7 +684,7 @@ index 4d01a3f..5c06a29 100644
              d.done.push((level, slice));
              if hashes {
                  // SAFETY: the upload memory holds the footprint, written by
-@@ -2353,7 +2686,7 @@ fn complete(
+@@ -2353,7 +2606,7 @@ fn complete(
      if let Some((old, subresources, bytes)) = copy {
          add(CARD_COPIES, subresources.len() as u64);
          add(CARD_BYTES, bytes);
@@ -858,7 +693,7 @@ index 4d01a3f..5c06a29 100644
      }
      show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
      let hashes = kept_check().then(|| Arc::new(hashes));
-@@ -3270,7 +3603,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
+@@ -3270,7 +3523,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
  fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
      let layout = shape.layout();
      let mips = layout.desc.mips;
@@ -993,10 +828,10 @@ index 44288a3..3330479 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..27a16dd
+index 0000000..9399c6e
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1333 @@
+@@ -0,0 +1,1272 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `LARP_TEXTURE_TINT` (or the runner's own
 +//! `<RUNNER>_TEXTURE_TINT`, below), written where the
@@ -1119,18 +954,6 @@ index 0000000..27a16dd
 +    Solid([u8; 3]),
 +    Label(Tag),
 +    Image(Arc<Image>),
-+    /// Images over parts of the texture, the rest left as it is
-+    /// (`crate::mips` uploads only those parts).
-+    Regions(Arc<Vec<Region>>),
-+}
-+
-+/// An image over part of a texture: `rect` = x, y, width, height in
-+/// ten-thousandths of the texture's width and height (the same part of
-+/// every level).
-+#[derive(Clone, Debug)]
-+pub(crate) struct Region {
-+    pub(crate) rect: [u32; 4],
-+    pub(crate) image: Arc<Image>,
 +}
 +
 +static RULES: OnceLock<Vec<(Target, Rule)>> = OnceLock::new();
@@ -1144,7 +967,7 @@ index 0000000..27a16dd
 +fn watch_live() {
 +    static STARTED: std::sync::Once = std::sync::Once::new();
 +    STARTED.call_once(|| {
-+        let _ = std::thread::Builder::new().name("vodka-live-paint".into()).spawn(|| {
++        let _ = std::thread::Builder::new().name(format!("{}-live-paint", RUNNER.to_lowercase())).spawn(|| {
 +            loop {
 +                std::thread::sleep(std::time::Duration::from_millis(100));
 +                let paints: Vec<(Content, Paint)> = LIVE
@@ -1195,53 +1018,6 @@ index 0000000..27a16dd
 +    tracing::warn!("texture tint: live override {path:08x}:{index} cleared, {n} on the card given back");
 +    had
 +}
-+/// Paints `rgba` (`width` x `height`, top first) over part of streamed
-+/// texture `path`:`index`, keeping the rest of its texels: `rect` = x, y,
-+/// width, height in ten-thousandths of the texture (for an atlas, such as a
-+/// far model's, whose one texture holds a whole sign). Adds to the regions
-+/// already painted; a whole-texture override is given back first. The
-+/// number of textures repainted now, or none if refused.
-+pub fn texture_override_region(path: u32, index: u32, rgba: &[u8], width: u32, height: u32, rect: [u32; 4]) -> Option<usize> {
-+    if width == 0 || height == 0 || width > 8192 || height > 8192 || rgba.len() < (width * height * 4) as usize {
-+        return None;
-+    }
-+    let [x, y, w, h] = rect;
-+    if w == 0 || h == 0 || x >= 10_000 || y >= 10_000 {
-+        return None;
-+    }
-+    let rect = [x, y, w.min(10_000 - x), h.min(10_000 - y)];
-+    let region = Region { rect, image: Arc::new(Image { width, height, rgba: rgba[..(width * height * 4) as usize].to_vec() }) };
-+    let whole = matches!(live(Content { path, index }), Some(p) if !matches!(p, Paint::Regions(_)));
-+    if whole {
-+        texture_clear(path, index);
-+    }
-+    {
-+        let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
-+        let live = live.get_or_insert_with(Default::default);
-+        let mut regions = match live.get(&(path, index)) {
-+            Some(Paint::Regions(r)) => (**r).clone(),
-+            _ => Vec::new(),
-+        };
-+        regions.push(region.clone());
-+        live.insert((path, index), Paint::Regions(Arc::new(regions)));
-+    }
-+    if let Some(p) = PICK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-+        p.left.retain(|c| (c.path, c.index) != (path, index));
-+    }
-+    watch_live();
-+    let n = crate::mips::repaint(Content { path, index }, &Paint::Regions(Arc::new(vec![region])));
-+    tracing::warn!("texture tint: live region {path:08x}:{index} {rect:?} ({width}x{height}), {n} on the card repainted");
-+    Some(n)
-+}
-+
-+/// The size of a block of `format` (4 for block-compressed formats, else 1).
-+pub(crate) fn block(format: DXGI_FORMAT) -> u32 {
-+    match encoding(format) {
-+        Some(Encoding::Bc1 | Encoding::Bc2 | Encoding::Bc3 | Encoding::Bc4 | Encoding::Bc5 | Encoding::Bc6 | Encoding::Bc7) => 4,
-+        _ => 1,
-+    }
-+}
-+
 +/// EXPERIMENT: the pick, a texture found by looking at it. Every streamed
 +/// texture a handle shows now (at least `min` texels on a side) is painted
 +/// in one of four colours. The player says which colour the thing they look
@@ -1769,8 +1545,6 @@ index 0000000..27a16dd
 +        Paint::Solid(rgb) => [rgb[0], rgb[1], rgb[2], 255].repeat((w * h) as usize),
 +        Paint::Label(t) => label(*t, w, h),
 +        Paint::Image(i) => stretch(i, w, h),
-+        // Never filled whole (`crate::mips` paints each region as an image).
-+        Paint::Regions(_) => [255, 0, 255, 255].repeat((w * h) as usize),
 +    }
 +}
 +
