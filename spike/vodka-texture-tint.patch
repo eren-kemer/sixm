@@ -338,7 +338,7 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..f58b3c0 100644
+index 4d01a3f..4f079fe 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -383,7 +383,7 @@ index 4d01a3f..f58b3c0 100644
              if d.upload.is_some() || !d.gpu.is_empty() {
                  made_ahead(&hosted);
              }
-@@ -1922,6 +1923,201 @@ fn relocated(
+@@ -1922,6 +1923,214 @@ fn relocated(
      r
  }
  
@@ -409,6 +409,15 @@ index 4d01a3f..f58b3c0 100644
 +
 +/// [`repaint`] of many contents, the card looked through once.
 +pub(crate) fn repaint_many(paints: &[(Content, crate::tint::Paint)]) -> usize {
++    repaint_where(paints, false)
++}
++
++/// [`repaint_many`] of only the textures not painted yet (none copied aside).
++pub(crate) fn repaint_new(paints: &[(Content, crate::tint::Paint)]) -> usize {
++    repaint_where(paints, true)
++}
++
++fn repaint_where(paints: &[(Content, crate::tint::Paint)], only_new: bool) -> usize {
 +    let wanted: HashSet<Content> = paints.iter().map(|(c, _)| *c).collect();
 +    let mut card = on_card(&wanted);
 +    let mut ops = Vec::new();
@@ -422,7 +431,11 @@ index 4d01a3f..f58b3c0 100644
 +                continue;
 +            }
 +            // The title's texels first, for a clear ([`restore`]).
-+            if !backups.iter().any(|(h, _)| Arc::ptr_eq(h, &hosted)) {
++            if backups.iter().any(|(h, _)| Arc::ptr_eq(h, &hosted)) {
++                if only_new {
++                    continue;
++                }
++            } else {
 +                let twin = hosted.twin();
 +                let subs = subresources(hosted.desc());
 +                ops.push(Op::Copy { from: hosted.clone(), into: twin.clone(), subresources: (0..subs).map(|s| (s, s)).collect() });
@@ -585,7 +598,7 @@ index 4d01a3f..f58b3c0 100644
  /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
  /// range's image from `offset` (`bytes`) into upload memory, as uploads into
  /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
-@@ -1934,8 +2130,11 @@ fn relocated(
+@@ -1934,8 +2143,11 @@ fn relocated(
  /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
  /// The bytes detiled are counted in `count`. With `hashes`, each piece
  /// detiled is hashed ([`Detiled::hashes`]).
@@ -598,7 +611,7 @@ index 4d01a3f..f58b3c0 100644
      shape: &Shape,
      hosted: &Arc<Hosted>,
      new: (u32, u32),
-@@ -1946,6 +2145,7 @@ fn detile(
+@@ -1946,6 +2158,7 @@ fn detile(
      count: usize,
      hashes: bool,
      gpu: bool,
@@ -606,7 +619,7 @@ index 4d01a3f..f58b3c0 100644
  ) -> Detiled {
      let _zone = larp_tracy::zone!("mips: detile a read");
      let mut d = Detiled {
-@@ -2068,6 +2268,24 @@ fn detile(
+@@ -2068,6 +2281,24 @@ fn detile(
              continue;
          }
          for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -631,7 +644,7 @@ index 4d01a3f..f58b3c0 100644
              d.done.push((level, slice));
              if hashes {
                  // SAFETY: the upload memory holds the footprint, written by
-@@ -3270,7 +3488,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
+@@ -3270,7 +3501,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
  fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
      let layout = shape.layout();
      let mips = layout.desc.mips;
@@ -742,10 +755,10 @@ index 44288a3..3330479 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..68998f2
+index 0000000..ee94cd0
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1246 @@
+@@ -0,0 +1,1261 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -863,6 +876,31 @@ index 0000000..68998f2
 +/// Live overrides by (path hash, index).
 +static LIVE: std::sync::RwLock<Option<std::collections::HashMap<(u32, u32), Paint>>> = std::sync::RwLock::new(None);
 +
++/// Starts (once) the thread that paints live overrides onto textures of
++/// theirs that come onto the card later (a level set streamed in), each with
++/// a copy aside first, so that a clear gives every one of them back. Such a
++/// texture shows the title's texels for a moment before it is painted.
++fn watch_live() {
++    static STARTED: std::sync::Once = std::sync::Once::new();
++    STARTED.call_once(|| {
++        let _ = std::thread::Builder::new().name("vodka-live-paint".into()).spawn(|| {
++            loop {
++                std::thread::sleep(std::time::Duration::from_millis(100));
++                let paints: Vec<(Content, Paint)> = LIVE
++                    .read()
++                    .unwrap_or_else(|e| e.into_inner())
++                    .as_ref()
++                    .map(|m| m.iter().map(|(&(path, index), p)| (Content { path, index }, p.clone())).collect())
++                    .unwrap_or_default();
++                if !paints.is_empty() {
++                    crate::mips::repaint_new(&paints);
++                }
++            }
++        });
++    });
++}
++
++#[allow(dead_code)]
 +fn live(c: Content) -> Option<Paint> {
 +    LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(c.path, c.index)).cloned()
 +}
@@ -881,6 +919,7 @@ index 0000000..68998f2
 +    if let Some(p) = PICK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
 +        p.left.retain(|c| (c.path, c.index) != (path, index));
 +    }
++    watch_live();
 +    let n = crate::mips::repaint(Content { path, index }, &Paint::Image(image));
 +    tracing::warn!("VODKA_TEXTURE_TINT: live override {path:08x}:{index} ({width}x{height}), {n} on the card repainted");
 +    Some(n)
@@ -931,19 +970,14 @@ index 0000000..68998f2
 +    g
 +}
 +
-+/// Paints the groups: later uploads at once (the live paints), the textures
-+/// on the card in batches on a thread. The textures to paint.
++/// Paints the groups' textures on the card, in batches on a thread. Never
++/// later uploads: those have no copy aside, so a give-back can't undo them
++/// (v13 left decals streamed in during a pick magenta). The textures to paint.
 +fn paint_groups(groups: &[Vec<Content>]) -> usize {
 +    let mut all = Vec::new();
-+    {
-+        let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
-+        let live = live.get_or_insert_with(Default::default);
-+        for (g, cs) in groups.iter().enumerate() {
-+            for c in cs {
-+                let paint = Paint::Solid(PICK_COLOURS[g]);
-+                live.insert((c.path, c.index), paint.clone());
-+                all.push((*c, paint));
-+            }
++    for (g, cs) in groups.iter().enumerate() {
++        for c in cs {
++            all.push((*c, Paint::Solid(PICK_COLOURS[g])));
 +        }
 +    }
 +    // Neighbours in the list are in different colours: batches mix them.
@@ -975,11 +1009,6 @@ index 0000000..68998f2
 +fn give_back(cs: &[Content]) -> usize {
 +    PICK_STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 +    let _held = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
-+    if let Some(live) = LIVE.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
-+        for c in cs {
-+            live.remove(&(c.path, c.index));
-+        }
-+    }
 +    crate::mips::restore_many(cs)
 +}
 +
@@ -1181,9 +1210,8 @@ index 0000000..68998f2
 +/// The paint for a texture of this content, if a rule names it (the most
 +/// specific rule wins).
 +pub(crate) fn colour(content: Option<Content>, texinfo: usize) -> Option<Paint> {
-+    if let Some(p) = content.and_then(live) {
-+        return Some(p);
-+    }
++    // Live overrides are not painted at upload ([`watch_live`] paints the
++    // new texture once it is on the card, with a copy aside for a clear).
 +    let rules = rules();
 +    if rules.is_empty() {
 +        return None;
