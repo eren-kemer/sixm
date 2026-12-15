@@ -159,6 +159,7 @@ pub fn stop() {
         let _ = clearing.join();
     }
     mouse::stop();
+    crate::render_camera::stop();
     sixm_egui::uninstall();
     let old = ui().take();
     if let Some(mut previous) = old {
@@ -889,9 +890,16 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     let dir = m.data_dir();
     #[cfg(windows)]
     let badge = crate::voice::badge();
+    // The resources' shapes pinned to the world, and the screen's size in
+    // points: laid out with the rest, each made a primitive of its own below.
+    let mut pinned = Vec::new();
+    let mut whole = egui::Rect::NOTHING;
     let output = context.run_ui(raw, |ui| {
+        whole = ui.max_rect();
+        pinned.clear();
         // Not with a page open: the names would lie over its text.
         if !screen {
+            pinned = drawings::pinned(ui, u.drawings());
             drawings::paint(ui, u.drawings());
             plates::paint(ui, u.plates());
         }
@@ -952,11 +960,22 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
         }
     }
     drop(clipboard);
-    let primitives = context.tessellate(output.shapes, output.pixels_per_point);
+    // Pinned shapes first (under everything), each a primitive of its own
+    // that the presents move to where its place is in the frame shown.
+    let (mut primitives, mut pins) = (Vec::new(), Vec::new());
+    for p in pinned {
+        let shape = egui::epaint::ClippedShape::new(whole, egui::Shape::Vec(p.shapes));
+        for primitive in context.tessellate(vec![shape], output.pixels_per_point) {
+            pins.push(sixm_egui::Pin { primitive: primitives.len(), world: p.world, at: p.at });
+            primitives.push(primitive);
+        }
+    }
+    primitives.extend(context.tessellate(output.shapes, output.pixels_per_point));
     sixm_egui::submit(sixm_egui::Frame {
         primitives,
         textures: output.textures_delta,
         pixels_per_point: output.pixels_per_point,
+        pins,
     });
     #[cfg(windows)]
     if badge { crate::voice::submitted(sixm_egui::status().drawn); }

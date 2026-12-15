@@ -276,6 +276,10 @@ pub fn resolve(
 ) -> Vec<Drawing> {
     let mut out = Vec::with_capacity(shapes.len());
     for s in shapes {
+        let world = match s.at {
+            Pos::World(p) => Some(p),
+            Pos::Screen(..) => None,
+        };
         let (at, scale) = match s.at {
             Pos::Screen(x, y) => ((x, y), 1.0),
             Pos::World(p) => {
@@ -341,6 +345,7 @@ pub fn resolve(
             shape,
             off: s.off,
             scale,
+            world,
         });
     }
     out

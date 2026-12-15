@@ -131,6 +131,7 @@ mod markers;
 #[path = "../../larp-freemode/src/roam.rs"]
 mod roam;
 mod resources;
+mod render_camera;
 mod script_draw;
 mod script_map;
 mod tp;
@@ -767,6 +768,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "blips" => Ok(resources::player_blips_report(m)),
         "marker" => script_markers::command(m, w),
         "drawlead" => script_draw::lead_command(w),
+        "drawcam" => render_camera::command(m),
         "notice" => game_notice::command(w),
         "blipstyle" => race::style_command(m, w),
         "listmenu" => list_menu::command(m, w),
