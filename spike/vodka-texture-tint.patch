@@ -1,3 +1,64 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index bf8c9d1..53efd73 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -36,6 +36,9 @@ fn main() {
+     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
++        // EXPERIMENT (SixM texture spike): the live texture override.
++        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_override");
++        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_clear");
+     }
+     replacements();
+     build_id();
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 01cc0fe..6af67d1 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -4,6 +4,7 @@
+ //! the user's cache directory (outside the repository).
+ 
+ mod agility;
++mod texture_api;
+ mod census;
+ mod copyback;
+ mod first_person_fov;
+diff --git a/apps/larp/src/texture_api.rs b/apps/larp/src/texture_api.rs
+new file mode 100644
+index 0000000..77bcb3f
+--- /dev/null
++++ b/apps/larp/src/texture_api.rs
+@@ -0,0 +1,29 @@
++//! EXPERIMENT (SixM texture spike): the live texture override for mods,
++//! exported by name (`build.rs`). A mod finds them with `GetProcAddress` on
++//! the process's own module.
++
++/// Paints streamed texture `path`:`index` (Vodka's content name: the mip
++/// file's path hash and the texinfo's index) with an image, now and at every
++/// later upload. `rgba`: `width` x `height` RGBA rows, top first. Returns the
++/// number of textures on the card repainted now, or -1 if refused.
++///
++/// # Safety
++/// `rgba` points to `width * height * 4` readable bytes.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn vodka_texture_override(path: u32, index: u32, rgba: *const u8, width: u32, height: u32) -> i32 {
++    if rgba.is_null() || width == 0 || height == 0 || width > 8192 || height > 8192 {
++        return -1;
++    }
++    // SAFETY: the caller's.
++    let bytes = unsafe { std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4) };
++    match larp_gpu::texture_override(path, index, bytes, width, height) {
++        Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
++        None => -1,
++    }
++}
++
++/// Takes an override away: 1 if there was one, else 0.
++#[unsafe(no_mangle)]
++pub extern "C" fn vodka_texture_clear(path: u32, index: u32) -> i32 {
++    i32::from(larp_gpu::texture_clear(path, index))
++}
 diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
 index 6071710..fc9d0f2 100644
 --- a/crates/larp-gpu/src/descriptor/host.rs
@@ -72,14 +133,15 @@ index 6071710..fc9d0f2 100644
  
  /// Zero samples decode to green in YCoCg and two-channel normals. Give
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index fe576dc..745eddb 100644
+index fe576dc..a0b1a0c 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
-@@ -44,6 +44,7 @@ pub mod pager;
+@@ -44,6 +44,8 @@ pub mod pager;
  pub mod pieces;
  /// Streamed mip levels on the card, under handles (in the title's memory's place).
  pub mod mips;
 +pub(crate) mod tint;
++pub use tint::{texture_clear, texture_override};
  mod detile_gpu;
  mod bufobj;
  /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -208,7 +270,7 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..f53ae92 100644
+index 4d01a3f..2905afc 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -253,10 +315,62 @@ index 4d01a3f..f53ae92 100644
              if d.upload.is_some() || !d.gpu.is_empty() {
                  made_ahead(&hosted);
              }
-@@ -1922,6 +1923,23 @@ fn relocated(
+@@ -1922,6 +1923,75 @@ fn relocated(
      r
  }
  
++/// EXPERIMENT (`crate::tint`, live overrides): writes `paint` over every
++/// texture on the card that a handle of content `content` shows, by an upload
++/// ahead of the next submission. The number of textures queued.
++pub(crate) fn repaint(content: Content, paint: &crate::tint::Paint) -> usize {
++    let shown: Vec<Arc<Hosted>> = with_mips_read(|m| {
++        let mut out: Vec<Arc<Hosted>> = Vec::new();
++        for slot in m.map(|m| m.slots.as_slice()).unwrap_or_default() {
++            let Some(r) = &slot.record else { continue };
++            if r.range.content != Some(content) {
++                continue;
++            }
++            if let Some((_, _, hosted)) = &r.shown
++                && !out.iter().any(|h| Arc::ptr_eq(h, hosted))
++            {
++                out.push(hosted.clone());
++            }
++        }
++        out
++    });
++    let mut ops = Vec::new();
++    for hosted in shown {
++        let desc = *hosted.desc();
++        let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++        let mut parts = Vec::new();
++        let mut total = 0u64;
++        for sub in 0..subs.min(64) {
++            let Some((mut f, rows, row_bytes, n)) = footprint(&desc, sub) else { continue };
++            total = total.next_multiple_of(PLACEMENT);
++            f.Offset = total;
++            total += n;
++            parts.push((sub, f, rows, row_bytes));
++        }
++        if parts.is_empty() {
++            continue;
++        }
++        let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else { continue };
++        let mut copies = Vec::new();
++        for (sub, mut f, rows, row_bytes) in parts {
++            // SAFETY: the upload memory holds `total` bytes, every footprint.
++            unsafe {
++                crate::tint::fill(data, f.Offset, f.Footprint.RowPitch, f.Footprint.Width, f.Footprint.Height, rows, f.Footprint.Depth, row_bytes, desc.Format, paint);
++            }
++            f.Offset += at;
++            copies.push((sub, f));
++        }
++        ops.push(Op::Upload { into: hosted, buffer, copies });
++    }
++    let n = ops.len();
++    queue(ops);
++    n
++}
++
 +/// [`detile_tinted`] with no tint.
 +#[allow(clippy::too_many_arguments)]
 +fn detile(
@@ -277,7 +391,7 @@ index 4d01a3f..f53ae92 100644
  /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
  /// range's image from `offset` (`bytes`) into upload memory, as uploads into
  /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
-@@ -1934,8 +1952,11 @@ fn relocated(
+@@ -1934,8 +2004,11 @@ fn relocated(
  /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
  /// The bytes detiled are counted in `count`. With `hashes`, each piece
  /// detiled is hashed ([`Detiled::hashes`]).
@@ -290,7 +404,7 @@ index 4d01a3f..f53ae92 100644
      shape: &Shape,
      hosted: &Arc<Hosted>,
      new: (u32, u32),
-@@ -1946,6 +1967,7 @@ fn detile(
+@@ -1946,6 +2019,7 @@ fn detile(
      count: usize,
      hashes: bool,
      gpu: bool,
@@ -298,7 +412,7 @@ index 4d01a3f..f53ae92 100644
  ) -> Detiled {
      let _zone = larp_tracy::zone!("mips: detile a read");
      let mut d = Detiled {
-@@ -2068,6 +2090,24 @@ fn detile(
+@@ -2068,6 +2142,24 @@ fn detile(
              continue;
          }
          for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -323,7 +437,7 @@ index 4d01a3f..f53ae92 100644
              d.done.push((level, slice));
              if hashes {
                  // SAFETY: the upload memory holds the footprint, written by
-@@ -3270,7 +3310,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
+@@ -3270,7 +3362,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
  fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
      let layout = shape.layout();
      let mips = layout.desc.mips;
@@ -421,10 +535,10 @@ index 44288a3..0739225 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..279475a
+index 0000000..ae66534
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1035 @@
+@@ -0,0 +1,1070 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -471,6 +585,11 @@ index 0000000..279475a
 +//! and high (smaller textures and far mips keep their pixels), and each
 +//! labelled texture is logged once with its exact name, the first time a
 +//! level that large is labelled.
++//! Live overrides (v10): [`texture_override`] / [`texture_clear`], exported
++//! by vodka.exe as `vodka_texture_override` and `vodka_texture_clear` for a
++//! mod (sixm.dll's `tex replace`) to call at run time. An override wins over
++//! every env rule for its texture, paints the copies on the card now
++//! (`crate::mips::repaint`) and every later upload.
 +//! v3 adds BC2/BC4/BC5 and logs each format it can't paint once. v4 adds
 +//! BC6H (unsigned, one region) and the plain R8/A8/R8G8/R16/R16F/R16G16F/
 +//! R32F/R10G10B10A2/R16G16B16A16F formats (float ones linear).
@@ -534,6 +653,33 @@ index 0000000..279475a
 +}
 +
 +static RULES: OnceLock<Vec<(Target, Rule)>> = OnceLock::new();
++/// Live overrides by (path hash, index).
++static LIVE: std::sync::RwLock<Option<std::collections::HashMap<(u32, u32), Arc<Image>>>> = std::sync::RwLock::new(None);
++
++fn live(c: Content) -> Option<Arc<Image>> {
++    LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(c.path, c.index)).cloned()
++}
++
++/// Sets a live override of streamed texture `path`:`index` to an image
++/// (`rgba`: `width` x `height` RGBA rows, top first) and repaints the copies
++/// on the card now. The number of textures repainted, or none if the image
++/// is not one.
++pub fn texture_override(path: u32, index: u32, rgba: &[u8], width: u32, height: u32) -> Option<usize> {
++    if width == 0 || height == 0 || width > 8192 || height > 8192 || rgba.len() < (width * height * 4) as usize {
++        return None;
++    }
++    let image = Arc::new(Image { width, height, rgba: rgba[..(width * height * 4) as usize].to_vec() });
++    LIVE.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((path, index), image.clone());
++    let n = crate::mips::repaint(Content { path, index }, &Paint::Image(image));
++    tracing::warn!("VODKA_TEXTURE_TINT: live override {path:08x}:{index} ({width}x{height}), {n} on the card repainted");
++    Some(n)
++}
++
++/// Takes the live override of `path`:`index` away (later uploads are the
++/// title's again; what is on the card stays until it is uploaded again).
++pub fn texture_clear(path: u32, index: u32) -> bool {
++    LIVE.write().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|m| m.remove(&(path, index)).is_some())
++}
 +/// Levels painted, and levels of a format this does not write.
 +pub(crate) static TINTED: AtomicU64 = AtomicU64::new(0);
 +pub(crate) static UNTINTED: AtomicU64 = AtomicU64::new(0);
@@ -663,6 +809,9 @@ index 0000000..279475a
 +/// The paint for a texture of this content, if a rule names it (the most
 +/// specific rule wins).
 +pub(crate) fn colour(content: Option<Content>, texinfo: usize) -> Option<Paint> {
++    if let Some(i) = content.and_then(live) {
++        return Some(Paint::Image(i));
++    }
 +    let rules = rules();
 +    if rules.is_empty() {
 +        return None;

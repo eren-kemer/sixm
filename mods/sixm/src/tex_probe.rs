@@ -7,6 +7,10 @@
 //! The offsets are one build's (`larp_game::mips` and
 //! `larp_game::hooks::Viewports` for BLAKE3 b99f876b..., checked against
 //! them in the tests), used only once [`pool::title`] found that build.
+//!
+//! `tex replace` and `tex clear` are the exception: they hand pixels to the
+//! runner's texture override export (the Vodka tint build), which paints the
+//! texture where the runner uploads it. Nothing in title memory changes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -55,7 +59,7 @@ const MOST_HASHES: usize = 4_000_000;
 const MOST_NODES: usize = 6000;
 const MOST_LINES: usize = 80;
 
-pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only)";
+pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index> <file.bmp> | tex clear <path:index> (Vodka tint build only)";
 
 fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut v = vec![0; len];
@@ -203,10 +207,13 @@ fn slots(title: usize, from: usize, count: usize) -> Result<String, String> {
 struct Names {
     at: HashMap<u64, (usize, usize, u32)>,
     files: usize,
+    /// Each file's path hash (record +0x24), the runner's name for it.
+    paths: HashMap<usize, u32>,
 }
 
 fn names(title: usize) -> Names {
     let mut at = HashMap::new();
+    let mut paths = HashMap::new();
     let mut files = 0;
     for f in 0..MOST_FILES {
         let Some(record) = u64_at(title + FILES + f * 8)
@@ -226,13 +233,151 @@ fn names(title: usize) -> Names {
             continue;
         };
         files += 1;
+        paths.insert(f, u32::from_le_bytes(b[0x24..0x28].try_into().unwrap()));
         for k in 0..count {
             let hash = u64::from_le_bytes(h[k * 8..k * 8 + 8].try_into().unwrap());
             let group = u32::from_le_bytes(i[k * 8..k * 8 + 4].try_into().unwrap());
             at.entry(hash).or_insert((f, k, group));
         }
     }
-    Names { at, files }
+    Names { at, files, paths }
+}
+
+/// The runner's id of a registered texture name: `<path hash>:<index>`
+/// (Vodka's `Content`: the file's path hash and the texinfo's index).
+fn id_of(n: &Names, hash: u64) -> Option<String> {
+    let (f, k, _) = n.at.get(&hash)?;
+    Some(format!("{:08x}:{k}", n.paths.get(f)?))
+}
+
+/// The texture ids of every registered name hash reachable from `start`
+/// (as `walk`, three levels deep), each once.
+fn ids(title: usize, start: usize) -> String {
+    let n = names(title);
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    let mut queue = VecDeque::from([(start, 0usize)]);
+    let mut nodes = 0;
+    while let Some((at, d)) = queue.pop_front() {
+        if nodes >= MOST_NODES || !seen.insert(at) {
+            continue;
+        }
+        let Some(b) = read(at, 0x200) else { continue };
+        nodes += 1;
+        for o in (0..0x200).step_by(8) {
+            let q = u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+            if let Some(id) = id_of(&n, q) {
+                if !found.contains(&id) {
+                    found.push(id);
+                }
+            }
+            let p = q as usize;
+            if d < 3 && heap(p, title) {
+                queue.push_back((p, d + 1));
+            }
+        }
+    }
+    if found.is_empty() {
+        return format!("no texture names found from {start:#x} ({nodes} objects read)");
+    }
+    format!(
+        "{} texture ids from {start:#x}: {}",
+        found.len(),
+        found.join(" ")
+    )
+}
+
+/// `<path hex>:<index>`.
+fn parse_id(text: &str) -> Option<(u32, u32)> {
+    let (p, i) = text.split_once(':')?;
+    Some((
+        u32::from_str_radix(p.trim_start_matches("0x"), 16).ok()?,
+        i.parse().ok()?,
+    ))
+}
+
+/// An uncompressed 24- or 32-bit BMP as RGBA rows, top first.
+fn bmp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let u16_ = |o: usize| {
+        bytes
+            .get(o..o + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_ = |o: usize| {
+        bytes
+            .get(o..o + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    if bytes.get(0..2) != Some(b"BM") {
+        return Err("not a BMP".into());
+    }
+    let start = u32_(10).ok_or("short")? as usize;
+    let width = u32_(18).ok_or("short")? as i32;
+    let height = u32_(22).ok_or("short")? as i32;
+    let bits = u16_(28).ok_or("short")?;
+    let compression = u32_(30).ok_or("short")?;
+    if !(bits == 24 || bits == 32) || !(compression == 0 || (compression == 3 && bits == 32)) {
+        return Err(format!(
+            "{bits}-bit, compression {compression}: only uncompressed 24/32-bit BMPs"
+        ));
+    }
+    let (w, h) = (width.unsigned_abs(), height.unsigned_abs());
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(format!("{w}x{h}: 1 to 8192 a side"));
+    }
+    let px = usize::from(bits / 8);
+    let row = (w as usize * px).next_multiple_of(4);
+    let mut rgba = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        let src_y = if height > 0 { h as usize - 1 - y } else { y };
+        let line = bytes
+            .get(start + src_y * row..start + src_y * row + w as usize * px)
+            .ok_or("pixels cut short")?;
+        for x in 0..w as usize {
+            let p = &line[x * px..x * px + px];
+            let o = (y * w as usize + x) * 4;
+            rgba[o..o + 4].copy_from_slice(&[p[2], p[1], p[0], if px == 4 { p[3] } else { 255 }]);
+        }
+    }
+    Ok((w, h, rgba))
+}
+
+/// The runner's texture override exports (the Vodka tint build:
+/// `vodka_texture_override`, `vodka_texture_clear`), if the process has them.
+mod runner {
+    type Override = unsafe extern "C" fn(u32, u32, *const u8, u32, u32) -> i32;
+    type Clear = unsafe extern "C" fn(u32, u32) -> i32;
+
+    fn find(name: &[u8]) -> Option<usize> {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        // SAFETY: the process's own module; a NUL-terminated name.
+        unsafe {
+            let exe = GetModuleHandleW(std::ptr::null());
+            GetProcAddress(exe, name.as_ptr()).map(|f| f as usize)
+        }
+    }
+
+    pub(super) fn replace(
+        path: u32,
+        index: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<i32, String> {
+        let f = find(b"vodka_texture_override\0")
+            .ok_or("this runner has no texture override (needs the Vodka tint build)")?;
+        // SAFETY: the export's signature; `rgba` holds width * height * 4 bytes.
+        let f: Override = unsafe { std::mem::transmute(f) };
+        Ok(unsafe { f(path, index, rgba.as_ptr(), width, height) })
+    }
+
+    pub(super) fn clear(path: u32, index: u32) -> Result<i32, String> {
+        let f = find(b"vodka_texture_clear\0")
+            .ok_or("this runner has no texture override (needs the Vodka tint build)")?;
+        // SAFETY: the export's signature.
+        let f: Clear = unsafe { std::mem::transmute(f) };
+        Ok(unsafe { f(path, index) })
+    }
 }
 
 fn heap(p: usize, title: usize) -> bool {
@@ -365,6 +510,35 @@ fn start_of(m: &Mod, what: &str, title: usize) -> Result<usize, String> {
 
 pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Result<String, String> {
     let what = w.next();
+    match what {
+        Some("replace") => {
+            let (path, index) = w.next().and_then(parse_id).ok_or(USAGE)?;
+            let file = w.collect::<Vec<_>>().join(" ");
+            let file = file.trim().trim_matches('"');
+            if file.is_empty() {
+                return Err(USAGE.into());
+            }
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let (wd, ht, rgba) = bmp(&bytes).map_err(|e| format!("{file}: {e}"))?;
+            let n = runner::replace(path, index, wd, ht, &rgba)?;
+            return if n < 0 {
+                Err(format!("the runner refused {path:08x}:{index} ({n})"))
+            } else {
+                Ok(format!(
+                    "{path:08x}:{index} -> {file} ({wd}x{ht}): {n} texture(s) on screen repainted now, later loads painted too"
+                ))
+            };
+        }
+        Some("clear") => {
+            let (path, index) = w.next().and_then(parse_id).ok_or(USAGE)?;
+            let n = runner::clear(path, index)?;
+            return Ok(format!(
+                "{path:08x}:{index}: override {} (pixels already shown stay until the texture reloads)",
+                if n > 0 { "removed" } else { "wasn't set" }
+            ));
+        }
+        _ => {}
+    }
     let title = pool::title().ok_or("not the build these addresses are for")?;
     let first = w.next();
     let second = w.next();
@@ -397,6 +571,7 @@ pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Resu
             Ok(format!("{} texture names in {} files", n.at.len(), n.files))
         }
         Some("find") => find(title, first.ok_or(USAGE)?),
+        Some("ids") => Ok(ids(title, start_of(m, first.ok_or(USAGE)?, title)?)),
         Some("walk") => {
             let start = start_of(m, first.ok_or(USAGE)?, title)?;
             Ok(walk(
@@ -462,6 +637,23 @@ mod tests {
         assert!(!heap(0x1_2824_e091, title));
         assert!(!heap(0x500, title));
         assert!(!heap(0xC4A9_C59F_29BB_24DD, title));
+    }
+
+    #[test]
+    fn ids_and_bmps_parse() {
+        assert_eq!(parse_id("d0078bc8:12116"), Some((0xd007_8bc8, 12116)));
+        assert_eq!(parse_id("d0078bc8"), None);
+        let mut b = vec![0u8; 54];
+        b[0..2].copy_from_slice(b"BM");
+        b[10..14].copy_from_slice(&54u32.to_le_bytes());
+        b[18..22].copy_from_slice(&2i32.to_le_bytes());
+        b[22..26].copy_from_slice(&1i32.to_le_bytes());
+        b[28..30].copy_from_slice(&24u16.to_le_bytes());
+        b.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0]);
+        assert_eq!(
+            bmp(&b).unwrap(),
+            (2, 1, vec![0, 0, 255, 255, 255, 0, 0, 255])
+        );
     }
 
     #[test]
