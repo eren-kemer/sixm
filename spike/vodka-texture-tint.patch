@@ -421,10 +421,10 @@ index 44288a3..0739225 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..f6950a3
+index 0000000..279475a
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1009 @@
+@@ -0,0 +1,1035 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -467,6 +467,10 @@ index 0000000..f6950a3
 +//! 1280x720 that is not depth, `s<W>x<H>` every one of that size,
 +//! `s<W>x<H>f<format>` of that size and DXGI format. The paint given is
 +//! ignored (magenta). Each distinct size and format is logged once.
++//! `VODKA_TEXTURE_TINT_MIN=<px>`: labels only on levels at least that wide
++//! and high (smaller textures and far mips keep their pixels), and each
++//! labelled texture is logged once with its exact name, the first time a
++//! level that large is labelled.
 +//! v3 adds BC2/BC4/BC5 and logs each format it can't paint once. v4 adds
 +//! BC6H (unsigned, one region) and the plain R8/A8/R8G8/R16/R16F/R16G16F/
 +//! R32F/R10G10B10A2/R16G16B16A16F formats (float ones linear).
@@ -497,7 +501,7 @@ index 0000000..f6950a3
 +}
 +
 +/// What a label shows.
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 +pub(crate) enum Tag {
 +    Streamed(Content),
 +    Loaded(u64),
@@ -1270,6 +1274,28 @@ index 0000000..f6950a3
 +    paint: &Paint,
 +    key: Option<u64>,
 +) {
++    if let Paint::Label(tag) = paint {
++        static MIN: OnceLock<u32> = OnceLock::new();
++        let min = *MIN.get_or_init(|| std::env::var("VODKA_TEXTURE_TINT_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
++        if width < min || height < min {
++            return;
++        }
++        if min > 0 {
++            static SEEN: std::sync::Mutex<Option<std::collections::HashSet<Tag>>> = std::sync::Mutex::new(None);
++            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++            let seen = seen.get_or_insert_with(Default::default);
++            if seen.len() < 5000 && seen.insert(*tag) {
++                let name = match *tag {
++                    Tag::Streamed(c) => format!("{:08x}:{}", c.path, c.index),
++                    Tag::Loaded(n) => format!("n{n:016x}"),
++                    Tag::Unnamed(a) => format!("u{a:x}"),
++                    Tag::Placed(n) => format!("h{n:016x}"),
++                    Tag::Copied(n) => format!("g{n:x}"),
++                };
++                tracing::warn!("VODKA_TEXTURE_TINT: labelled {name} ({width}x{height}, format {})", format.0);
++            }
++        }
++    }
 +    let full = key.map(|k| (k, width, height, format.0));
 +    let kept = full.and_then(|f| KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(m, _)| m.get(&f).cloned()));
 +    let encoded = match kept {
