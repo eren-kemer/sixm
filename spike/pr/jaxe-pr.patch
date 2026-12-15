@@ -1,0 +1,1275 @@
+From 4f45a0b7921d7d435996636478e9102f26c457bb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:38:22 +0000
+Subject: [PATCH] Live texture overrides for native mods (larp_texture_*
+ exports)
+
+Adds four C exports (larp_texture_api_version, larp_texture_list,
+larp_texture_override, larp_texture_clear) so a native mod can paint a
+streamed texture, named by its mip file's path hash and texinfo index,
+with an RGBA image, and give it back. The texels are copied aside on the
+card before the first paint; later copies of the texture are painted by
+a thread, 192 per 40 ms. texture_override.rs is the same file in every
+larp-based runner that takes it, so one mod works on all of them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013f6pyHLe3EpEbetLHAUwzD
+---
+ apps/jaxe/build.rs                      |   4 +
+ apps/jaxe/src/main.rs                   |   1 +
+ apps/jaxe/src/texture_api.rs            | 129 ++++
+ crates/jaxe-gpu/src/lib.rs              |   2 +
+ crates/jaxe-gpu/src/mips.rs             | 252 +++++++-
+ crates/jaxe-gpu/src/texevents.rs        |  20 +
+ crates/jaxe-gpu/src/texture_override.rs | 748 ++++++++++++++++++++++++
+ 7 files changed, 1154 insertions(+), 2 deletions(-)
+ create mode 100644 apps/jaxe/src/texture_api.rs
+ create mode 100644 crates/jaxe-gpu/src/texture_override.rs
+
+diff --git a/apps/jaxe/build.rs b/apps/jaxe/build.rs
+index d0e3b2c..b3232e2 100644
+--- a/apps/jaxe/build.rs
++++ b/apps/jaxe/build.rs
+@@ -32,6 +32,10 @@ fn main() {
+     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
++        // Live texture overrides for native mods (`src/texture_api.rs`).
++        for f in ["api_version", "list", "override", "clear"] {
++            println!("cargo:rustc-link-arg-bins=/EXPORT:larp_texture_{f}");
++        }
+         // Exports from an executable need no import library: none is
+         // written (link.exe's "Creating library" line, a build warning
+         // where the tools' messages are not in English).
+diff --git a/apps/jaxe/src/main.rs b/apps/jaxe/src/main.rs
+index c994ca7..e96c405 100644
+--- a/apps/jaxe/src/main.rs
++++ b/apps/jaxe/src/main.rs
+@@ -18,6 +18,7 @@ mod pieces;
+ mod run;
+ mod shader;
+ mod subrender;
++mod texture_api;
+ mod translate;
+ mod weather;
+ mod ziplogs;
+diff --git a/apps/jaxe/src/texture_api.rs b/apps/jaxe/src/texture_api.rs
+new file mode 100644
+index 0000000..dcc40fa
+--- /dev/null
++++ b/apps/jaxe/src/texture_api.rs
+@@ -0,0 +1,129 @@
++//! Live texture overrides for native mods (`jaxe_gpu::texture_override`),
++//! exported by name (`build.rs`): a mod finds them with `GetProcAddress` on
++//! the process's own module.
++//!
++//! The same exports, under the same names, in every larp-based runner that
++//! takes them, so one mod works on all of them. A texture is named by its
++//! content: `path`, the hash of its mip file's path (the file record's
++//! +0x24), and `index`, its texinfo's index in that file. An id list is
++//! `count` (path, index) pairs, `2 * count` u32s.
++
++use jaxe_gpu::texture_override as tex;
++
++/// The version of these exports. A mod checks it before it calls anything
++/// else, and leaves them alone if it is not one it knows.
++pub const VERSION: u32 = 2;
++
++/// The version of these exports ([`VERSION`]). 1 was a test build's
++/// one-texture form, never released.
++#[unsafe(no_mangle)]
++pub extern "C" fn larp_texture_api_version() -> u32 {
++    VERSION
++}
++
++/// One texture of [`larp_texture_list`].
++#[repr(C)]
++pub struct LarpTexture {
++    pub path: u32,
++    pub index: u32,
++    pub width: u32,
++    pub height: u32,
++    /// Its DXGI format.
++    pub format: u32,
++    /// 1 if an override paints it now.
++    pub overridden: u32,
++}
++
++/// The id list `ids` of `count` pairs, or none if it can't be one.
++///
++/// # Safety
++/// `ids` points to `2 * count` readable u32s.
++unsafe fn id_list(ids: *const u32, count: u32) -> Option<Vec<(u32, u32)>> {
++    if ids.is_null() || count > 1 << 20 {
++        return None;
++    }
++    // SAFETY: the caller's.
++    let flat = unsafe { std::slice::from_raw_parts(ids, 2 * count as usize) };
++    Some(flat.chunks_exact(2).map(|p| (p[0], p[1])).collect())
++}
++
++/// Writes the streamed textures on the card now that an override can paint
++/// (plain 2D textures), `min` to `max` texels on their longer side, to `out`
++/// (at most `most` of them), sorted by (path, index). The number there are,
++/// which may be more than `most`.
++///
++/// # Safety
++/// `out` points to `most` writable [`LarpTexture`]s (or is null with `most` 0).
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn larp_texture_list(
++    min: u32,
++    max: u32,
++    out: *mut LarpTexture,
++    most: u32,
++) -> i32 {
++    let all = tex::texture_list(min, max);
++    if !out.is_null() {
++        for (i, t) in all.iter().take(most as usize).enumerate() {
++            // SAFETY: the caller's.
++            unsafe {
++                out.add(i).write(LarpTexture {
++                    path: t.path,
++                    index: t.index,
++                    width: t.width,
++                    height: t.height,
++                    format: t.format,
++                    overridden: u32::from(t.overridden),
++                });
++            }
++        }
++    }
++    i32::try_from(all.len()).unwrap_or(i32::MAX)
++}
++
++/// Paints the `count` streamed textures `ids` with an image, now and whenever
++/// a copy of them comes onto the card, until [`larp_texture_clear`]. `rgba`:
++/// `width` x `height` RGBA rows, top first (a 1x1 image paints one colour).
++/// Up to 192 ids are painted now; more are painted over the next frames. The
++/// number of textures on the card painted now, or -1 if refused.
++///
++/// # Safety
++/// `ids` points to `2 * count` readable u32s, `rgba` to `width * height * 4`
++/// readable bytes.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn larp_texture_override(
++    ids: *const u32,
++    count: u32,
++    rgba: *const u8,
++    width: u32,
++    height: u32,
++) -> i32 {
++    if rgba.is_null() || width == 0 || height == 0 || width > 8192 || height > 8192 {
++        return -1;
++    }
++    // SAFETY: the caller's.
++    let Some(ids) = (unsafe { id_list(ids, count) }) else {
++        return -1;
++    };
++    // SAFETY: the caller's.
++    let bytes =
++        unsafe { std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4) };
++    match tex::texture_override(&ids, bytes, width, height) {
++        Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
++        None => -1,
++    }
++}
++
++/// Takes the overrides of the `count` textures `ids` away; the textures on
++/// the card get their own texels back. The number of them that had one, or
++/// -1 if refused.
++///
++/// # Safety
++/// `ids` points to `2 * count` readable u32s.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn larp_texture_clear(ids: *const u32, count: u32) -> i32 {
++    // SAFETY: the caller's.
++    let Some(ids) = (unsafe { id_list(ids, count) }) else {
++        return -1;
++    };
++    i32::try_from(tex::texture_clear(&ids)).unwrap_or(i32::MAX)
++}
+diff --git a/crates/jaxe-gpu/src/lib.rs b/crates/jaxe-gpu/src/lib.rs
+index 5ffc13b..50444f9 100644
+--- a/crates/jaxe-gpu/src/lib.rs
++++ b/crates/jaxe-gpu/src/lib.rs
+@@ -73,6 +73,8 @@ mod made;
+ mod minmax_watch;
+ /// Streamed mip levels on the card, under handles (in the title's memory's place).
+ pub mod mips;
++/// Live texture overrides for native mods (exported by the exe as `larp_texture_*`).
++pub mod texture_override;
+ mod ownedslab;
+ pub mod pager;
+ /// What ends the host's render passes, counted.
+diff --git a/crates/jaxe-gpu/src/mips.rs b/crates/jaxe-gpu/src/mips.rs
+index 21bd715..d50e03c 100644
+--- a/crates/jaxe-gpu/src/mips.rs
++++ b/crates/jaxe-gpu/src/mips.rs
+@@ -226,7 +226,7 @@
+ //! store; levels detiled again that differ from what filled the found
+ //! texture (`JAXE_KEPT_CHECK`); no budget reported for the card.
+ 
+-use std::collections::{BTreeMap, BTreeSet, VecDeque};
++use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex};
+ 
+@@ -515,6 +515,12 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+     f(g.get_or_insert_with(Mips::default))
+ }
+ 
++/// A look at the handles, none before the first (`crate::texture_override`).
++fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
++    let g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
++    f(g.as_ref())
++}
++
+ /// Buffers registered and not landed: with none, a request's destination
+ /// is title memory, with no look at the map ([`destination`]).
+ static BUFFERS: AtomicU64 = AtomicU64::new(0);
+@@ -1430,6 +1436,248 @@ fn relocated(
+     r
+ }
+ 
++/// Subresources of a texture of description `d`: a volume's depth is no
++/// array.
++fn subresources(d: &D3D12_RESOURCE_DESC) -> u32 {
++    let arrays = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
++        1
++    } else {
++        u32::from(d.DepthOrArraySize.max(1))
++    };
++    u32::from(d.MipLevels.max(1)) * arrays
++}
++
++/// A texture the live paints may write and copy aside: one this encodes,
++/// a plain 2D texture (no samples, no planes beyond one).
++fn repaintable(d: &D3D12_RESOURCE_DESC) -> bool {
++    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++        && d.SampleDesc.Count <= 1
++        && crate::texture_override::paintable(d.Format)
++        && subresources(d) <= 64
++}
++
++/// Writes each paint over every texture on the card that a handle of its
++/// content shows (copied aside first), by an upload ahead of the next
++/// submission, the card looked through once. The number of textures queued.
++pub(crate) fn repaint_many(paints: &[(Content, crate::texture_override::Paint)]) -> usize {
++    repaint_where(paints, false)
++}
++
++/// [`repaint_many`] of only the textures not painted yet (none copied aside).
++pub(crate) fn repaint_new(paints: &[(Content, crate::texture_override::Paint)]) -> usize {
++    repaint_where(paints, true)
++}
++
++fn repaint_where(paints: &[(Content, crate::texture_override::Paint)], only_new: bool) -> usize {
++    let wanted: HashSet<Content> = paints.iter().map(|(c, _)| *c).collect();
++    let mut card = on_card(&wanted);
++    let mut ops = Vec::new();
++    let mut guard = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
++    let backups = guard.get_or_insert_with(Default::default);
++    for (content, paint) in paints {
++        let shown = card.remove(content).unwrap_or_default();
++        let backups = backups.entry((content.path, content.index)).or_default();
++        for hosted in shown {
++            if !repaintable(hosted.desc()) {
++                continue;
++            }
++            // The title's texels first, for a clear ([`restore_many`]).
++            if backups.iter().any(|(h, _)| Arc::ptr_eq(h, &hosted)) {
++                if only_new {
++                    continue;
++                }
++            } else {
++                let twin = hosted.twin();
++                let subs = subresources(hosted.desc());
++                ops.push(Op::Copy {
++                    from: hosted.clone(),
++                    into: twin.clone(),
++                    subresources: (0..subs).map(|s| (s, s)).collect(),
++                });
++                with_twins(|t| t.insert(Arc::as_ptr(&hosted) as usize, twin.clone()));
++                backups.push((hosted.clone(), twin));
++            }
++            let desc = *hosted.desc();
++            let subs = subresources(&desc);
++            let mut parts = Vec::new();
++            let mut total = 0u64;
++            for sub in 0..subs {
++                let Some((mut f, rows, row_bytes, n)) = footprint(&desc, sub) else {
++                    continue;
++                };
++                total = total.next_multiple_of(PLACEMENT);
++                f.Offset = total;
++                total += n;
++                parts.push((sub, f, rows, row_bytes));
++            }
++            if parts.is_empty() {
++                continue;
++            }
++            let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
++                continue;
++            };
++            let mut copies = Vec::new();
++            for (sub, mut f, rows, row_bytes) in parts {
++                // SAFETY: the upload memory holds `total` bytes, every footprint.
++                unsafe {
++                    crate::texture_override::fill(
++                        data,
++                        f.Offset,
++                        f.Footprint.RowPitch,
++                        f.Footprint.Width,
++                        f.Footprint.Height,
++                        rows,
++                        f.Footprint.Depth,
++                        row_bytes,
++                        desc.Format,
++                        paint,
++                    );
++                }
++                f.Offset += at;
++                copies.push((sub, f));
++            }
++            ops.push(Op::Upload {
++                into: hosted,
++                buffer,
++                copies,
++            });
++        }
++    }
++    let n = ops
++        .iter()
++        .filter(|o| matches!(o, Op::Upload { .. }))
++        .count();
++    // Queued under the lock: a restore taking these copies queues after.
++    queue(ops);
++    drop(guard);
++    n
++}
++
++/// Every complete texture of the contents `wanted` on the card: the ones
++/// handles show, and the kept ones (a level set shown before, which a handle
++/// going back to it shows again without an upload).
++fn on_card(wanted: &HashSet<Content>) -> HashMap<Content, Vec<Arc<Hosted>>> {
++    with_mips_read(|m| {
++        let mut out: HashMap<Content, Vec<Arc<Hosted>>> = HashMap::new();
++        let mut add = |c: Content, h: &Arc<Hosted>| {
++            let v = out.entry(c).or_default();
++            if h.ready() && !v.iter().any(|o| Arc::ptr_eq(o, h)) {
++                v.push(h.clone());
++            }
++        };
++        let Some(m) = m else { return HashMap::new() };
++        for slot in &m.slots {
++            let Some(r) = &slot.record else { continue };
++            if let Some(c) = r.range.content
++                && wanted.contains(&c)
++                && let Some((_, _, hosted)) = &r.shown
++            {
++                add(c, hosted);
++            }
++        }
++        for (name, stored) in &m.store.by_name {
++            let c = Content {
++                path: name.path,
++                index: name.index,
++            };
++            if wanted.contains(&c) {
++                add(c, &stored.hosted);
++            }
++        }
++        out
++    })
++}
++
++/// The streamed textures a handle shows now that an override can paint
++/// ([`crate::texture_override::texture_list`]), `min` to `max` texels on their longer
++/// side: content, width, height and DXGI format.
++pub(crate) fn listed(min: u32, max: u32) -> Vec<(Content, u32, u32, i32)> {
++    with_mips_read(|m| {
++        let Some(m) = m else { return Vec::new() };
++        let mut out: HashMap<Content, (u32, u32, i32)> = HashMap::new();
++        for slot in &m.slots {
++            let Some(r) = &slot.record else { continue };
++            if let Some(c) = r.range.content
++                && let Some((_, _, hosted)) = &r.shown
++                && hosted.ready()
++                && repaintable(hosted.desc())
++            {
++                let d = hosted.desc();
++                let (w, h) = (d.Width as u32, d.Height);
++                if (min..=max).contains(&w.max(h)) {
++                    out.insert(c, (w, h, d.Format.0));
++                }
++            }
++        }
++        out.into_iter().map(|(c, (w, h, f))| (c, w, h, f)).collect()
++    })
++}
++
++/// The title's texels of overridden textures, copied aside before the first
++/// paint: (the texture, its copy), by (path, index).
++type Backups = HashMap<(u32, u32), Vec<(Arc<Hosted>, Arc<Hosted>)>>;
++static BACKUPS: Mutex<Option<Backups>> = Mutex::new(None);
++/// The copy aside of each painted texture, by its address: a copy out of a
++/// painted texture into a new one (a level set changing, a move to another
++/// heap) reads the copy instead, so the paint never spreads to a texture
++/// with no copy aside.
++static TWINS: Mutex<Option<HashMap<usize, Arc<Hosted>>>> = Mutex::new(None);
++
++fn with_twins<R>(f: impl FnOnce(&mut HashMap<usize, Arc<Hosted>>) -> R) -> R {
++    f(TWINS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .get_or_insert_with(HashMap::new))
++}
++
++/// What a copy out of `hosted` into a new texture reads: the title's texels.
++pub(crate) fn source_of(hosted: &Arc<Hosted>) -> Arc<Hosted> {
++    with_twins(|t| t.get(&(Arc::as_ptr(hosted) as usize)).cloned())
++        .unwrap_or_else(|| hosted.clone())
++}
++
++/// Copies given back, kept a while so that no texture goes while a copy may
++/// read it (frames end well inside it).
++static RETIRED: Mutex<Vec<(std::time::Instant, Arc<Hosted>)>> = Mutex::new(Vec::new());
++const RETIRE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
++
++/// Overrides of `contents` are gone: the textures they painted on the card
++/// get the title's texels back from their copies aside. The number given back.
++pub(crate) fn restore_many(contents: &[Content]) -> usize {
++    // Held to the queueing: a repaint's copies aside are queued before.
++    let mut b = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
++    let mut taken = Vec::new();
++    if let Some(b) = b.as_mut() {
++        for c in contents {
++            taken.extend(b.remove(&(c.path, c.index)).unwrap_or_default());
++        }
++    }
++    let mut ops = Vec::new();
++    let now = std::time::Instant::now();
++    // Old copies go after the locks are let go (COM releases can enter the driver).
++    let old: Vec<(std::time::Instant, Arc<Hosted>)>;
++    {
++        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
++        let cut = retired.partition_point(|(at, _)| now.duration_since(*at) >= RETIRE_FOR);
++        let keep = retired.split_off(cut);
++        old = std::mem::replace(&mut *retired, keep);
++        for (hosted, twin) in taken {
++            with_twins(|t| t.remove(&(Arc::as_ptr(&hosted) as usize)));
++            let subs = subresources(hosted.desc());
++            ops.push(Op::Copy {
++                from: twin.clone(),
++                into: hosted,
++                subresources: (0..subs).map(|s| (s, s)).collect(),
++            });
++            retired.push((now, twin));
++        }
++    }
++    let n = ops.len();
++    queue(ops);
++    drop(b);
++    drop(old);
++    n
++}
+ /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
+ /// range's image from `offset` (`bytes`) into upload memory, as uploads into
+ /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
+@@ -1733,7 +1981,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+                 add(CARD_BYTES, bytes);
+                 if !subresources.is_empty() {
+                     ops.push(Op::Copy {
+-                        from: old.clone(),
++                        from: source_of(&old),
+                         into: hosted.clone(),
+                         subresources,
+                     });
+diff --git a/crates/jaxe-gpu/src/texevents.rs b/crates/jaxe-gpu/src/texevents.rs
+index 702440a..493dcb4 100644
+--- a/crates/jaxe-gpu/src/texevents.rs
++++ b/crates/jaxe-gpu/src/texevents.rs
+@@ -588,6 +588,26 @@ impl Hosted {
+         Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+     }
+ 
++    /// A texture of the same description, not made yet: where a texture's
++    /// texels are kept before an override paints it
++    /// (`crate::mips::repaint_many`).
++    pub(crate) fn twin(&self) -> Arc<Hosted> {
++        Arc::new(Hosted {
++            desc: self.desc,
++            title: self.title,
++            made: OnceLock::new(),
++            kind: self.kind,
++            ready: AtomicBool::new(false),
++            sent: AtomicU64::new(0),
++            queued: Default::default(),
++            left: AtomicBool::new(false),
++            entries: Default::default(),
++            rest: SHADER_READ,
++            #[cfg(feature = "diagnostics")]
++            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
++        })
++    }
++
+     /// For a loaded handle's texture of `shape` (`crate::mips`): as
+     /// [`Hosted::for_handle`], resting in the shader-read and copy-source
+     /// states together, which a view and a copy out of it both read with
+diff --git a/crates/jaxe-gpu/src/texture_override.rs b/crates/jaxe-gpu/src/texture_override.rs
+new file mode 100644
+index 0000000..108248a
+--- /dev/null
++++ b/crates/jaxe-gpu/src/texture_override.rs
+@@ -0,0 +1,748 @@
++//! Live texture overrides for native mods: a mod names a streamed texture by
++//! its content (the mip file's path hash and the texinfo's index in that
++//! file, [`Content`]) and gives an RGBA image; every copy of that texture on
++//! the card shows the image, encoded in the texture's own format and
++//! stretched to each level, until the mod clears it. The exe exports this as
++//! C functions (`larp_texture_*`, `apps/<runner>/src/texture_api.rs`), the
++//! same in every larp-based runner that takes it, so one mod works on all of
++//! them.
++//!
++//! Each texture's own texels are copied aside before its first paint
++//! (`crate::mips::repaint_many`), so a clear gives every painted copy back. A copy
++//! that comes onto the card later (a level set streamed in) is painted by a
++//! thread within about a tenth of a second, also with a copy aside; until
++//! then it shows the title's texels. The thread paints at most [`BATCH`]
++//! textures per [`GAP`], so that no submission carries thousands of copies
++//! (one that did lost the device).
++//!
++//! Formats written: BC1-BC7 (simple encoders: one subset, one region) and
++//! the plain 8/16/32-bit ones in [`encoding`]. Only plain 2D textures are
++//! painted. The same texture is shared by every model that uses it.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::{Arc, Mutex, RwLock};
++use std::time::Duration;
++
++use windows::Win32::Graphics::Dxgi::Common::*;
++
++use crate::mips::Content;
++
++/// An image, RGBA rows top to bottom.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct Image {
++    width: u32,
++    height: u32,
++    rgba: Vec<u8>,
++}
++
++/// What an overridden texture is painted with.
++pub(crate) type Paint = Arc<Image>;
++
++/// The largest image side taken.
++const MOST_SIDE: u32 = 8192;
++/// Textures painted at once, and the wait between such batches.
++const BATCH: usize = 192;
++const GAP: Duration = Duration::from_millis(40);
++/// How often the thread looks for new copies of overridden textures.
++const LOOK: Duration = Duration::from_millis(100);
++
++/// The overrides, by (path, index).
++static LIVE: RwLock<Option<HashMap<(u32, u32), Paint>>> = RwLock::new(None);
++/// Overrides set or changed and not painted yet: the thread paints them
++/// (over textures painted before, too).
++static DIRTY: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
++/// Held by every paint and every clear, so that a paint never lands after
++/// the clear of its texture (which would leave it painted with no override).
++static PAINTING: Mutex<()> = Mutex::new(());
++
++fn live() -> std::sync::RwLockReadGuard<'static, Option<HashMap<(u32, u32), Paint>>> {
++    LIVE.read().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The paints of `ids` that are still overridden.
++fn paints_of(ids: &[(u32, u32)]) -> Vec<(Content, Paint)> {
++    let live = live();
++    let Some(m) = live.as_ref() else {
++        return Vec::new();
++    };
++    ids.iter()
++        .filter_map(|&(path, index)| {
++            m.get(&(path, index))
++                .map(|p| (Content { path, index }, p.clone()))
++        })
++        .collect()
++}
++
++/// Starts (once) the thread that paints queued overrides in batches, and
++/// new copies of overridden textures as they come onto the card.
++fn watch() {
++    static STARTED: std::sync::Once = std::sync::Once::new();
++    STARTED.call_once(|| {
++        let _ = std::thread::Builder::new()
++            .name("texture-override".into())
++            .spawn(|| {
++                let mut since_look = Duration::ZERO;
++                loop {
++                    std::thread::sleep(GAP);
++                    since_look += GAP;
++                    let batch: Vec<(u32, u32)> = {
++                        let mut d = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
++                        let n = d.len().min(BATCH);
++                        d.drain(..n).collect()
++                    };
++                    if !batch.is_empty() {
++                        let _held = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
++                        crate::mips::repaint_many(&paints_of(&batch));
++                        continue;
++                    }
++                    if since_look < LOOK {
++                        continue;
++                    }
++                    since_look = Duration::ZERO;
++                    let ids: Vec<(u32, u32)> = live()
++                        .as_ref()
++                        .map(|m| m.keys().copied().collect())
++                        .unwrap_or_default();
++                    for chunk in ids.chunks(BATCH) {
++                        let painted = {
++                            let _held = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
++                            crate::mips::repaint_new(&paints_of(chunk))
++                        };
++                        if painted > 0 {
++                            std::thread::sleep(GAP);
++                        }
++                    }
++                }
++            });
++    });
++}
++
++/// Overrides the streamed textures `ids` with an image (`rgba`: `width` x
++/// `height` RGBA rows, top first), replacing an earlier override of them.
++/// Up to [`BATCH`] ids are painted on the card now; more are painted by the
++/// thread, [`BATCH`] per [`GAP`]. The number of textures on the card painted
++/// now (0 when the thread paints them), or none if the image is not one.
++pub fn texture_override(ids: &[(u32, u32)], rgba: &[u8], width: u32, height: u32) -> Option<usize> {
++    let bytes = (width as usize) * (height as usize) * 4;
++    if width == 0 || height == 0 || width > MOST_SIDE || height > MOST_SIDE || rgba.len() < bytes {
++        return None;
++    }
++    if ids.is_empty() {
++        return Some(0);
++    }
++    let image = Arc::new(Image {
++        width,
++        height,
++        rgba: rgba[..bytes].to_vec(),
++    });
++    watch();
++    let _held = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
++    {
++        let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
++        let live = live.get_or_insert_with(Default::default);
++        for &id in ids {
++            live.insert(id, image.clone());
++        }
++    }
++    if ids.len() > BATCH {
++        DIRTY
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .extend_from_slice(ids);
++        tracing::info!(
++            "texture override: {} textures ({width}x{height}) queued",
++            ids.len()
++        );
++        return Some(0);
++    }
++    let paints: Vec<(Content, Paint)> = ids
++        .iter()
++        .map(|&(path, index)| (Content { path, index }, image.clone()))
++        .collect();
++    let n = crate::mips::repaint_many(&paints);
++    tracing::info!(
++        "texture override: {} textures ({width}x{height}), {n} on the card painted",
++        ids.len()
++    );
++    Some(n)
++}
++
++/// Takes the overrides of `ids` away: the textures they painted on the card
++/// get the title's texels back. The number of `ids` that had an override.
++pub fn texture_clear(ids: &[(u32, u32)]) -> usize {
++    let _held = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
++    let gone: HashSet<(u32, u32)> = ids.iter().copied().collect();
++    DIRTY
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .retain(|id| !gone.contains(id));
++    let had = {
++        let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
++        live.as_mut().map_or(0, |m| {
++            ids.iter().filter(|id| m.remove(id).is_some()).count()
++        })
++    };
++    let contents: Vec<Content> = ids
++        .iter()
++        .map(|&(path, index)| Content { path, index })
++        .collect();
++    let n = crate::mips::restore_many(&contents);
++    tracing::info!(
++        "texture override: {} cleared, {n} on the card given back",
++        ids.len()
++    );
++    had
++}
++
++/// A streamed texture on the card now ([`texture_list`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Listed {
++    pub path: u32,
++    pub index: u32,
++    pub width: u32,
++    pub height: u32,
++    /// Its DXGI format.
++    pub format: u32,
++    /// An override paints it now.
++    pub overridden: bool,
++}
++
++/// The streamed textures a handle shows now that an override can paint,
++/// `min` to `max` texels on their longer side, by (path, index).
++pub fn texture_list(min: u32, max: u32) -> Vec<Listed> {
++    let mut out: Vec<Listed> = {
++        let live = live();
++        crate::mips::listed(min, max)
++            .into_iter()
++            .map(|(c, width, height, format)| Listed {
++                path: c.path,
++                index: c.index,
++                width,
++                height,
++                format: format as u32,
++                overridden: live
++                    .as_ref()
++                    .is_some_and(|m| m.contains_key(&(c.path, c.index))),
++            })
++            .collect()
++    };
++    out.sort_by_key(|l| (l.path, l.index));
++    out
++}
++
++/// Writes `paint` over a piece in upload memory: a level `width` x `height`
++/// pixels, `rows` rows of `row_bytes` at `data + offset`, `pitch` apart,
++/// `depth` slices of `rows`. Formats [`paintable`] leaves out are left as
++/// they are.
++///
++/// # Safety
++/// The memory must hold the footprint.
++#[allow(clippy::too_many_arguments)]
++pub(crate) unsafe fn fill(
++    data: *mut u8,
++    offset: u64,
++    pitch: u32,
++    width: u32,
++    height: u32,
++    rows: u32,
++    depth: u32,
++    row_bytes: u64,
++    format: DXGI_FORMAT,
++    paint: &Paint,
++) {
++    let Some(encoded) = encode(paint, width, height, format) else {
++        return;
++    };
++    for r in 0..u64::from(rows) * u64::from(depth) {
++        let Some(src) = encoded.get((r % u64::from(rows)) as usize) else {
++            continue;
++        };
++        // SAFETY: inside the footprint, by the caller.
++        let row = unsafe {
++            std::slice::from_raw_parts_mut(
++                data.add((offset + r * u64::from(pitch)) as usize),
++                row_bytes as usize,
++            )
++        };
++        let n = row.len().min(src.len());
++        row[..n].copy_from_slice(&src[..n]);
++    }
++}
++
++/// `image` stretched to `w` x `h` (nearest texel).
++fn stretch(image: &Image, w: u32, h: u32) -> Vec<u8> {
++    let mut out = vec![0u8; (w * h * 4) as usize];
++    for y in 0..h {
++        let sy = (u64::from(y) * u64::from(image.height) / u64::from(h)) as u32;
++        for x in 0..w {
++            let sx = (u64::from(x) * u64::from(image.width) / u64::from(w)) as u32;
++            let s = ((sy * image.width + sx) * 4) as usize;
++            let o = ((y * w + x) * 4) as usize;
++            out[o..o + 4].copy_from_slice(&image.rgba[s..s + 4]);
++        }
++    }
++    out
++}
++
++fn rgb565(p: [u8; 3]) -> u16 {
++    (u16::from(p[0]) >> 3) << 11 | (u16::from(p[1]) >> 2) << 5 | u16::from(p[2]) >> 3
++}
++
++fn from565(c: u16) -> [i32; 3] {
++    let (r, g, b) = (
++        i32::from(c >> 11 & 31),
++        i32::from(c >> 5 & 63),
++        i32::from(c & 31),
++    );
++    [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
++}
++
++/// One 4x4 block of RGBA pixels as BC1 (endpoints the per-channel extremes,
++/// four colours, no transparency).
++fn bc1_block(px: &[[u8; 4]; 16]) -> [u8; 8] {
++    let mut lo = [255u8; 3];
++    let mut hi = [0u8; 3];
++    for p in px {
++        for c in 0..3 {
++            lo[c] = lo[c].min(p[c]);
++            hi[c] = hi[c].max(p[c]);
++        }
++    }
++    let (mut c0, mut c1) = (rgb565(hi), rgb565(lo));
++    if c0 < c1 {
++        std::mem::swap(&mut c0, &mut c1);
++    }
++    let mut out = [0u8; 8];
++    out[0..2].copy_from_slice(&c0.to_le_bytes());
++    out[2..4].copy_from_slice(&c1.to_le_bytes());
++    if c0 == c1 {
++        return out;
++    }
++    let (a, b) = (from565(c0), from565(c1));
++    let palette = [
++        a,
++        b,
++        [0, 1, 2].map(|c| (2 * a[c] + b[c]) / 3),
++        [0, 1, 2].map(|c| (a[c] + 2 * b[c]) / 3),
++    ];
++    let mut indices = 0u32;
++    for (i, p) in px.iter().enumerate() {
++        let best = (0..4)
++            .min_by_key(|&k| {
++                (0..3)
++                    .map(|c| (i32::from(p[c]) - palette[k][c]).pow(2))
++                    .sum::<i32>()
++            })
++            .unwrap() as u32;
++        indices |= best << (2 * i);
++    }
++    out[4..8].copy_from_slice(&indices.to_le_bytes());
++    out
++}
++
++/// An sRGB byte as linear light.
++fn linear(v: u8) -> f32 {
++    (f32::from(v) / 255.0).powf(2.2)
++}
++
++/// A float in [0, 1] as a half (no denormals).
++fn half(v: f32) -> u16 {
++    if v <= 0.0 {
++        return 0;
++    }
++    let b = v.min(65504.0).to_bits();
++    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
++    if exp <= 0 {
++        return 0;
++    }
++    (exp as u16) << 10 | ((b >> 13) & 0x3ff) as u16
++}
++
++/// One pixel in a plain (non-block) format.
++fn px_bytes(f: DXGI_FORMAT, p: [u8; 4]) -> Vec<u8> {
++    let l = ((u32::from(p[0]) * 77 + u32::from(p[1]) * 150 + u32::from(p[2]) * 29) >> 8) as u8;
++    let lin = |c: u8| half(linear(c)).to_le_bytes();
++    match f {
++        DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_A8_UNORM => vec![l],
++        DXGI_FORMAT_R8G8_UNORM => vec![l, l],
++        DXGI_FORMAT_R16_UNORM => (u16::from(l) * 257).to_le_bytes().to_vec(),
++        DXGI_FORMAT_R16_FLOAT => lin(l).to_vec(),
++        DXGI_FORMAT_R16G16_FLOAT => [lin(l), lin(l)].concat(),
++        DXGI_FORMAT_R32_FLOAT => linear(l).to_le_bytes().to_vec(),
++        DXGI_FORMAT_R10G10B10A2_UNORM => {
++            let c = |v: u8| u32::from(v) * 1023 / 255;
++            (c(p[0]) | c(p[1]) << 10 | c(p[2]) << 20 | 3 << 30)
++                .to_le_bytes()
++                .to_vec()
++        }
++        _ => [lin(p[0]), lin(p[1]), lin(p[2]), half(1.0).to_le_bytes()].concat(),
++    }
++}
++
++/// One block as BC6H unsigned mode 11 (one region, 10-bit endpoints, 4-bit
++/// weights), the colours linear.
++fn bc6_block(px: &[[u8; 4]; 16]) -> [u8; 16] {
++    // A half `h` decodes from a 10-bit endpoint q as about q * 31.
++    let q = |c: u8| (u32::from(half(linear(c))) / 31).min(1023) as i32;
++    let qs: Vec<[i32; 3]> = px.iter().map(|p| [q(p[0]), q(p[1]), q(p[2])]).collect();
++    let mut e0 = [1023i32; 3];
++    let mut e1 = [0i32; 3];
++    for p in &qs {
++        for c in 0..3 {
++            e0[c] = e0[c].min(p[c]);
++            e1[c] = e1[c].max(p[c]);
++        }
++    }
++    let span: Vec<i64> = (0..3).map(|c| i64::from(e1[c] - e0[c])).collect();
++    let len: i64 = span.iter().map(|s| s * s).sum();
++    let mut w: Vec<u32> = qs
++        .iter()
++        .map(|p| {
++            if len == 0 {
++                return 0;
++            }
++            let dot: i64 = (0..3).map(|c| i64::from(p[c] - e0[c]) * span[c]).sum();
++            ((dot * 15 + len / 2) / len).clamp(0, 15) as u32
++        })
++        .collect();
++    if w[0] >= 8 {
++        std::mem::swap(&mut e0, &mut e1);
++        for v in &mut w {
++            *v = 15 - *v;
++        }
++    }
++    let mut bits = 0u128;
++    let mut at = 0;
++    let mut put = |v: u32, n: u32| {
++        bits |= u128::from(v & ((1 << n) - 1)) << at;
++        at += n;
++    };
++    put(3, 5);
++    for c in 0..3 {
++        put(e0[c] as u32, 10);
++    }
++    for c in 0..3 {
++        put(e1[c] as u32, 10);
++    }
++    put(w[0], 3);
++    for &v in &w[1..] {
++        put(v, 4);
++    }
++    bits.to_le_bytes()
++}
++
++/// BC2's alpha block: 4 bits a pixel.
++fn bc2_alpha(px: &[[u8; 4]; 16]) -> [u8; 8] {
++    let mut bits = 0u64;
++    for (i, p) in px.iter().enumerate() {
++        bits |= u64::from(p[3] >> 4) << (4 * i);
++    }
++    bits.to_le_bytes()
++}
++
++/// The pixels with their luminance in alpha (for BC4/BC5, which reuse the
++/// BC3 alpha block).
++fn luma(px: &[[u8; 4]; 16]) -> [[u8; 4]; 16] {
++    px.map(|p| {
++        let l = ((u32::from(p[0]) * 77 + u32::from(p[1]) * 150 + u32::from(p[2]) * 29) >> 8) as u8;
++        [l, l, l, l]
++    })
++}
++
++/// BC3's alpha block: the extremes and eight steps.
++fn bc3_alpha(px: &[[u8; 4]; 16]) -> [u8; 8] {
++    let a0 = px.iter().map(|p| p[3]).max().unwrap();
++    let a1 = px.iter().map(|p| p[3]).min().unwrap();
++    let mut out = [0u8; 8];
++    out[0] = a0;
++    out[1] = a1;
++    if a0 == a1 {
++        return out;
++    }
++    let (f0, f1) = (i32::from(a0), i32::from(a1));
++    let palette: Vec<i32> = (0..8)
++        .map(|k| match k {
++            0 => f0,
++            1 => f1,
++            k => ((8 - k) * f0 + (k - 1) * f1) / 7,
++        })
++        .collect();
++    let mut bits = 0u64;
++    for (i, p) in px.iter().enumerate() {
++        let best = (0..8)
++            .min_by_key(|&k| (i32::from(p[3]) - palette[k]).abs())
++            .unwrap() as u64;
++        bits |= best << (3 * i);
++    }
++    out[2..8].copy_from_slice(&bits.to_le_bytes()[..6]);
++    out
++}
++
++/// One block as BC7 mode 6: RGBA endpoints the per-channel extremes (7 bits,
++/// p-bits 0), each pixel's 4-bit weight its place between them.
++fn bc7_block(px: &[[u8; 4]; 16]) -> [u8; 16] {
++    let mut lo = [255u8; 4];
++    let mut hi = [0u8; 4];
++    for p in px {
++        for c in 0..4 {
++            lo[c] = lo[c].min(p[c]);
++            hi[c] = hi[c].max(p[c]);
++        }
++    }
++    let (mut e0, mut e1) = (lo.map(|v| v >> 1), hi.map(|v| v >> 1));
++    let span: Vec<i32> = (0..4)
++        .map(|c| i32::from(e1[c]) - i32::from(e0[c]))
++        .collect();
++    let len: i32 = span.iter().map(|s| s * s).sum();
++    let mut w: Vec<u32> = px
++        .iter()
++        .map(|p| {
++            if len == 0 {
++                return 0;
++            }
++            let dot: i32 = (0..4)
++                .map(|c| (i32::from(p[c] >> 1) - i32::from(e0[c])) * span[c])
++                .sum();
++            ((dot * 15 + len / 2) / len).clamp(0, 15) as u32
++        })
++        .collect();
++    // The first pixel's weight has an implied 0 top bit.
++    if w[0] >= 8 {
++        std::mem::swap(&mut e0, &mut e1);
++        for v in &mut w {
++            *v = 15 - *v;
++        }
++    }
++    let mut bits = 0u128;
++    let mut at = 0;
++    let mut put = |v: u32, n: u32| {
++        bits |= u128::from(v & ((1 << n) - 1)) << at;
++        at += n;
++    };
++    put(1 << 6, 7);
++    for c in 0..4 {
++        put(u32::from(e0[c]), 7);
++        put(u32::from(e1[c]), 7);
++    }
++    put(0, 1);
++    put(0, 1);
++    put(w[0], 3);
++    for &v in &w[1..] {
++        put(v, 4);
++    }
++    bits.to_le_bytes()
++}
++
++enum Encoding {
++    Bc1,
++    Bc2,
++    Bc3,
++    Bc4,
++    Bc5,
++    Bc6,
++    Px(DXGI_FORMAT),
++    Bc7,
++    Rgba,
++    Bgra,
++}
++
++/// This writes `format` ([`fill`] leaves others as they are).
++pub(crate) fn paintable(format: DXGI_FORMAT) -> bool {
++    encoding(format).is_some()
++}
++
++fn encoding(format: DXGI_FORMAT) -> Option<Encoding> {
++    Some(match format {
++        DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB | DXGI_FORMAT_BC1_TYPELESS => {
++            Encoding::Bc1
++        }
++        DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB | DXGI_FORMAT_BC2_TYPELESS => {
++            Encoding::Bc2
++        }
++        DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB | DXGI_FORMAT_BC3_TYPELESS => {
++            Encoding::Bc3
++        }
++        DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_TYPELESS => Encoding::Bc4,
++        DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_TYPELESS => Encoding::Bc5,
++        DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB | DXGI_FORMAT_BC7_TYPELESS => {
++            Encoding::Bc7
++        }
++        DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_TYPELESS => Encoding::Bc6,
++        DXGI_FORMAT_R8_UNORM
++        | DXGI_FORMAT_A8_UNORM
++        | DXGI_FORMAT_R8G8_UNORM
++        | DXGI_FORMAT_R16_UNORM
++        | DXGI_FORMAT_R16_FLOAT
++        | DXGI_FORMAT_R16G16_FLOAT
++        | DXGI_FORMAT_R32_FLOAT
++        | DXGI_FORMAT_R10G10B10A2_UNORM
++        | DXGI_FORMAT_R16G16B16A16_FLOAT => Encoding::Px(format),
++        DXGI_FORMAT_R8G8B8A8_UNORM
++        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
++        | DXGI_FORMAT_R8G8B8A8_TYPELESS => Encoding::Rgba,
++        DXGI_FORMAT_B8G8R8A8_UNORM
++        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
++        | DXGI_FORMAT_B8G8R8A8_TYPELESS => Encoding::Bgra,
++        _ => return None,
++    })
++}
++
++/// The rows of a `w` x `h` level of `image` in `format`: one per pixel row,
++/// or per row of 4x4 blocks.
++fn encode(image: &Image, w: u32, h: u32, format: DXGI_FORMAT) -> Option<Vec<Vec<u8>>> {
++    let e = encoding(format)?;
++    let (w, h) = (w.max(1), h.max(1));
++    let rgba = stretch(image, w, h);
++    let at = |x: u32, y: u32| -> [u8; 4] {
++        let o = ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
++        rgba[o..o + 4].try_into().unwrap()
++    };
++    Some(match e {
++        Encoding::Px(f) => (0..h)
++            .map(|y| (0..w).flat_map(|x| px_bytes(f, at(x, y))).collect())
++            .collect(),
++        Encoding::Rgba | Encoding::Bgra => (0..h)
++            .map(|y| {
++                (0..w)
++                    .flat_map(|x| {
++                        let p = at(x, y);
++                        if matches!(e, Encoding::Bgra) {
++                            [p[2], p[1], p[0], p[3]]
++                        } else {
++                            p
++                        }
++                    })
++                    .collect()
++            })
++            .collect(),
++        _ => (0..h.div_ceil(4))
++            .map(|by| {
++                let mut row = Vec::new();
++                for bx in 0..w.div_ceil(4) {
++                    let mut px = [[0u8; 4]; 16];
++                    for (i, p) in px.iter_mut().enumerate() {
++                        *p = at(bx * 4 + i as u32 % 4, by * 4 + i as u32 / 4);
++                    }
++                    match e {
++                        Encoding::Bc1 => row.extend_from_slice(&bc1_block(&px)),
++                        Encoding::Bc2 => {
++                            row.extend_from_slice(&bc2_alpha(&px));
++                            row.extend_from_slice(&bc1_block(&px));
++                        }
++                        Encoding::Bc3 => {
++                            row.extend_from_slice(&bc3_alpha(&px));
++                            row.extend_from_slice(&bc1_block(&px));
++                        }
++                        // One channel (the luminance) in BC4; BC5 the same in
++                        // both, so a normal map reads flat-ish but shows the image.
++                        Encoding::Bc4 => row.extend_from_slice(&bc3_alpha(&luma(&px))),
++                        Encoding::Bc5 => {
++                            let l = bc3_alpha(&luma(&px));
++                            row.extend_from_slice(&l);
++                            row.extend_from_slice(&l);
++                        }
++                        Encoding::Bc6 => row.extend_from_slice(&bc6_block(&px)),
++                        _ => row.extend_from_slice(&bc7_block(&px)),
++                    }
++                }
++                row
++            })
++            .collect(),
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn bc4_and_bc5_sizes() {
++        let p = Image {
++            width: 1,
++            height: 1,
++            rgba: vec![200, 100, 50, 255],
++        };
++        assert_eq!(
++            encode(&p, 8, 8, DXGI_FORMAT_BC4_UNORM).unwrap()[0].len(),
++            16
++        );
++        assert_eq!(
++            encode(&p, 8, 8, DXGI_FORMAT_BC5_UNORM).unwrap()[0].len(),
++            32
++        );
++        assert_eq!(
++            encode(&p, 8, 8, DXGI_FORMAT_BC2_UNORM).unwrap()[0].len(),
++            32
++        );
++        assert_eq!(
++            encode(&p, 8, 8, DXGI_FORMAT_BC6H_UF16).unwrap()[0].len(),
++            32
++        );
++        for (f, n) in [
++            (DXGI_FORMAT_R8_UNORM, 1),
++            (DXGI_FORMAT_A8_UNORM, 1),
++            (DXGI_FORMAT_R8G8_UNORM, 2),
++            (DXGI_FORMAT_R16_UNORM, 2),
++            (DXGI_FORMAT_R16_FLOAT, 2),
++            (DXGI_FORMAT_R16G16_FLOAT, 4),
++            (DXGI_FORMAT_R32_FLOAT, 4),
++            (DXGI_FORMAT_R10G10B10A2_UNORM, 4),
++            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8),
++        ] {
++            assert_eq!(encode(&p, 4, 2, f).unwrap()[0].len(), 4 * n, "{f:?}");
++        }
++    }
++
++    #[test]
++    fn halves_and_bc6_header() {
++        assert_eq!(half(1.0), 0x3C00);
++        assert_eq!(half(0.5), 0x3800);
++        let v = u128::from_le_bytes(bc6_block(&[[255, 255, 255, 255]; 16]));
++        assert_eq!(v & 31, 3);
++        // White: endpoint about 0x3C00 / 31.
++        assert_eq!((v >> 5) & 1023, 495);
++    }
++
++    #[test]
++    fn bc1_of_one_colour() {
++        let b = bc1_block(&[[255, 0, 0, 255]; 16]);
++        assert_eq!(b, [0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0]);
++    }
++
++    #[test]
++    fn bc1_two_colours_pick_their_endpoints() {
++        let mut px = [[0, 0, 0, 255]; 16];
++        px[5] = [255, 255, 255, 255];
++        let b = bc1_block(&px);
++        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 0xFFFF);
++        assert_eq!(u16::from_le_bytes([b[2], b[3]]), 0);
++        let idx = u32::from_le_bytes(b[4..8].try_into().unwrap());
++        assert_eq!(idx >> 10 & 3, 0); // white = colour0
++        assert_eq!(idx & 3, 1); // black = colour1
++    }
++
++    #[test]
++    fn bc7_mode6_header_and_anchor() {
++        let mut px = [[255, 255, 255, 255]; 16];
++        px[3] = [0, 0, 0, 255];
++        let v = u128::from_le_bytes(bc7_block(&px));
++        assert_eq!(v & 0x7F, 0x40);
++        // Anchor weight (3 bits at 65) is below 8 by construction.
++        let w0 = (v >> 65) & 7;
++        let w3 = (v >> (68 + 4 * 2)) & 15;
++        assert_ne!(w0, w3);
++    }
++
++    #[test]
++    fn stretch_nearest() {
++        let i = Image {
++            width: 2,
++            height: 1,
++            rgba: vec![1, 1, 1, 1, 2, 2, 2, 2],
++        };
++        assert_eq!(
++            stretch(&i, 4, 1),
++            vec![1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2]
++        );
++    }
++}
+-- 
+2.43.0
+
