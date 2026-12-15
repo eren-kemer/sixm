@@ -20,8 +20,9 @@ without a file asks for visibility and name, then writes the setup.
 | `introduce` | boolean | false | true/false: act as an introducer for other servers. Leave off for normal hosting. | `false` |
 | `bind` | string | all IPv4 interfaces, UDP 30120 | Local address or resolvable host, optional port 0–65535 (0 lets the system choose). Without a public override a busy nonzero port can move up by at most nine. | `"localhost:30120"` |
 | `max_players` | integer | 64 | Nonnegative, fits the host's unsigned pointer size and TOML integer (0 admits nobody). Use 1–1024 for the supplied list. | `32` |
-| `min_build` | integer | server BUILD | 0–4294967295, capped at this server's build. Zero disables the build check only. | `0` |
-| `old_builds` | string | `"warn"` | `"warn"` privately or `"refuse"` clients below the minimum or without a build. See [updates](updates.md). | `"refuse"` |
+| `same_build` | boolean | true, or false when `min_build` is set | true: only games on this server's build get in; a game on another build, newer or older, changes to it by itself and joins again. False lets other builds in by the two settings below. See [updates](updates.md). | `false` |
+| `min_build` | integer | server BUILD | 0–4294967295, capped at this server's build. Zero disables the build check only. Setting it turns `same_build` off unless that is set too. | `0` |
+| `old_builds` | string | `"warn"` | `"warn"` privately or `"refuse"` clients below the minimum or without a build. Says nothing while `same_build` is on. See [updates](updates.md). | `"refuse"` |
 | `welcome` | string | empty | Private stock chat greeting at join. | `"Welcome, {name}!"` |
 | `name_filter` | boolean | false | Enable additional whole-word refusals from `names.txt`. | `true` |
 | `first_join` | boolean | false | true/false: require unique saved character names across both modes. | `true` |
@@ -29,6 +30,7 @@ without a file asks for visibility and name, then writes the setup.
 | `minute_ms` | integer | 2000 | 0–4294967295 real milliseconds per game minute; 0 freezes time. | `3000` |
 | `weather` | string | cycle | Blank or `"cycle"` for shared changes; `"none"` for local weather. Otherwise a name or `0x` hex value up to FFFFFFFF. Names are hashed, not checked against a list. | `"rain"` |
 | `ambient` | boolean | true | true/false: game pedestrians and traffic. With `false`, parked cars already there are cleared too. | `false` |
+| `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
 | `people` | number | 1.0 | Free roam pedestrian cap, 0 to 1 (`--people`). Both caps need updated clients and servers. `ambient = false` overrides them. | `0.8` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |
