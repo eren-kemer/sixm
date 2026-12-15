@@ -455,8 +455,12 @@ fn pick_line(left: i32) -> Result<String, String> {
     }
     if left == 1 {
         let (path, index) = runner::pick_left(1)?.first().copied().ok_or("pick ended")?;
+        // The game's hash is what a resource should use: it stays the same
+        // when a game update renumbers the stores.
+        let key = hash_of_id(path, index)
+            .map_or_else(|| format!("{path:08x}:{index}"), |h| format!("{h:#018x}"));
         return Ok(format!(
-            "found {} (magenta now). Next: tex replace {path:08x}:{index} <file.bmp>, or tex pick stop to give it back",
+            "found {} (magenta now). Next: tex replace {key} <file.bmp>, or tex pick stop to give it back",
             named(path, index)
         ));
     }
