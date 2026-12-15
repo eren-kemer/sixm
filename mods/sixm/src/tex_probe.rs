@@ -59,7 +59,7 @@ const MOST_HASHES: usize = 4_000_000;
 const MOST_NODES: usize = 6000;
 const MOST_LINES: usize = 80;
 
-pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index> <file.bmp> | tex clear <path:index> | tex pick [min px, 128] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; Vodka tint build only)";
+pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index> <file.bmp> | tex clear <path:index> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; Vodka tint build only)";
 
 fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut v = vec![0; len];
@@ -294,18 +294,25 @@ const PICK_COLOURS: [&str; 4] = ["magenta", "green", "cyan", "yellow"];
 /// What a `tex pick` word asks for.
 #[derive(Debug, PartialEq)]
 enum PickWord {
-    Start(u32),
+    /// Sizes from, to (longer side, texels).
+    Start(u32, u32),
     Colour(i32),
     Stop,
 }
 
 fn pick_word(word: Option<&str>) -> Option<PickWord> {
     let Some(w) = word else {
-        return Some(PickWord::Start(128));
+        return Some(PickWord::Start(128, u32::MAX));
     };
     let w = w.to_ascii_lowercase();
     if let Ok(min) = w.parse::<u32>() {
-        return Some(PickWord::Start(min));
+        return Some(PickWord::Start(min, u32::MAX));
+    }
+    if let Some((a, b)) = w.split_once('-')
+        && let (Ok(min), Ok(max)) = (a.parse::<u32>(), b.parse::<u32>())
+        && min <= max
+    {
+        return Some(PickWord::Start(min, max));
     }
     Some(match w.as_str() {
         "m" | "magenta" | "pink" | "purple" => PickWord::Colour(0),
@@ -321,7 +328,7 @@ fn pick_word(word: Option<&str>) -> Option<PickWord> {
 /// The line after a pick step: `left` textures in the pick.
 fn pick_line(left: i32) -> Result<String, String> {
     if left <= 0 {
-        return Ok("pick ended, every colour given back (the thing isn't a streamed texture of that size: try `tex pick 32`, or it isn't streamed at all)".into());
+        return Ok("pick ended, every colour given back (the thing isn't a streamed texture of that size: try another size, e.g. `tex pick 64-255`, or it isn't streamed at all)".into());
     }
     if left == 1 {
         let (path, index) = runner::pick_left(1)?.first().copied().ok_or("pick ended")?;
@@ -435,9 +442,14 @@ mod runner {
         Ok(unsafe { std::mem::transmute_copy(&f) })
     }
 
-    pub(super) fn pick_start(min: u32) -> Result<i32, String> {
-        let f: unsafe extern "C" fn(u32) -> i32 = pick_fn(b"vodka_texture_pick_start\0")?;
-        Ok(unsafe { f(min) })
+    pub(super) fn pick_start(min: u32, max: u32) -> Result<i32, String> {
+        if max == u32::MAX {
+            let f: unsafe extern "C" fn(u32) -> i32 = pick_fn(b"vodka_texture_pick_start\0")?;
+            return Ok(unsafe { f(min) });
+        }
+        let f: unsafe extern "C" fn(u32, u32) -> i32 = pick_fn(b"vodka_texture_pick_range\0")
+            .map_err(|_| "this runner has no size range for the pick (needs tint v14+)")?;
+        Ok(unsafe { f(min, max) })
     }
 
     pub(super) fn pick_answer(colour: i32) -> Result<i32, String> {
@@ -623,16 +635,25 @@ pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Resu
         }
         Some("pick") => {
             return match pick_word(w.next()).ok_or(USAGE)? {
-                PickWord::Start(min) => {
-                    let n = runner::pick_start(min)?;
+                PickWord::Start(min, max) => {
+                    let n = runner::pick_start(min, max)?;
+                    let sizes = if max == u32::MAX {
+                        format!("{min}+")
+                    } else {
+                        format!("{min}-{max}")
+                    };
                     if n < 0 {
                         Err(format!(
-                            "{} textures of {min}+ on screen: too many to paint at once, try tex pick {}",
+                            "{} textures of {sizes} px on screen: too many to paint at once, narrow it, e.g. tex pick {min}-{}",
                             -n,
-                            min * 2
+                            if max == u32::MAX {
+                                min * 2 - 1
+                            } else {
+                                (min + max) / 2
+                            }
                         ))
                     } else if n == 0 {
-                        Err(format!("no streamed texture of {min}+ on screen"))
+                        Err(format!("no streamed texture of {sizes} px on screen"))
                     } else {
                         pick_line(n)
                     }
@@ -756,8 +777,10 @@ mod tests {
 
     #[test]
     fn pick_words_parse() {
-        assert_eq!(pick_word(None), Some(PickWord::Start(128)));
-        assert_eq!(pick_word(Some("64")), Some(PickWord::Start(64)));
+        assert_eq!(pick_word(None), Some(PickWord::Start(128, u32::MAX)));
+        assert_eq!(pick_word(Some("64")), Some(PickWord::Start(64, u32::MAX)));
+        assert_eq!(pick_word(Some("128-255")), Some(PickWord::Start(128, 255)));
+        assert_eq!(pick_word(Some("255-128")), None);
         assert_eq!(pick_word(Some("Magenta")), Some(PickWord::Colour(0)));
         assert_eq!(pick_word(Some("y")), Some(PickWord::Colour(3)));
         assert_eq!(pick_word(Some("none")), Some(PickWord::Colour(-1)));

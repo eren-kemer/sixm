@@ -1,5 +1,5 @@
 diff --git a/apps/larp/build.rs b/apps/larp/build.rs
-index bf8c9d1..f952a17 100644
+index bf8c9d1..ea6cc5b 100644
 --- a/apps/larp/build.rs
 +++ b/apps/larp/build.rs
 @@ -36,6 +36,12 @@ fn main() {
@@ -9,7 +9,7 @@ index bf8c9d1..f952a17 100644
 +        // EXPERIMENT (SixM texture spike): the live texture override.
 +        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_override");
 +        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_clear");
-+        for f in ["start", "answer", "colours", "left", "stop"] {
++        for f in ["start", "range", "answer", "colours", "left", "stop"] {
 +            println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_pick_{f}");
 +        }
      }
@@ -29,10 +29,10 @@ index 01cc0fe..6af67d1 100644
  mod first_person_fov;
 diff --git a/apps/larp/src/texture_api.rs b/apps/larp/src/texture_api.rs
 new file mode 100644
-index 0000000..b783c68
+index 0000000..46bfe2c
 --- /dev/null
 +++ b/apps/larp/src/texture_api.rs
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,94 @@
 +//! EXPERIMENT (SixM texture spike): the live texture override for mods,
 +//! exported by name (`build.rs`). A mod finds them with `GetProcAddress` on
 +//! the process's own module.
@@ -70,6 +70,16 @@ index 0000000..b783c68
 +#[unsafe(no_mangle)]
 +pub extern "C" fn vodka_texture_pick_start(min: u32) -> i32 {
 +    match larp_gpu::pick_start(min) {
++        Ok(n) => i32::try_from(n).unwrap_or(i32::MAX),
++        Err(n) => -i32::try_from(n).unwrap_or(i32::MAX),
++    }
++}
++
++/// As `vodka_texture_pick_start`, of textures from `min` to `max` texels on
++/// their longer side.
++#[unsafe(no_mangle)]
++pub extern "C" fn vodka_texture_pick_range(min: u32, max: u32) -> i32 {
++    match larp_gpu::pick_range(min, max) {
 +        Ok(n) => i32::try_from(n).unwrap_or(i32::MAX),
 +        Err(n) => -i32::try_from(n).unwrap_or(i32::MAX),
 +    }
@@ -191,7 +201,7 @@ index 6071710..fc9d0f2 100644
  
  /// Zero samples decode to green in YCoCg and two-channel normals. Give
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index fe576dc..b6118b8 100644
+index fe576dc..da1ce83 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
 @@ -44,6 +44,8 @@ pub mod pager;
@@ -199,7 +209,7 @@ index fe576dc..b6118b8 100644
  /// Streamed mip levels on the card, under handles (in the title's memory's place).
  pub mod mips;
 +pub(crate) mod tint;
-+pub use tint::{PICK_COLOURS, pick_answer, pick_colours, pick_left, pick_start, pick_stop, texture_clear, texture_override};
++pub use tint::{PICK_COLOURS, pick_answer, pick_colours, pick_left, pick_range, pick_start, pick_stop, texture_clear, texture_override};
  mod detile_gpu;
  mod bufobj;
  /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -328,7 +338,7 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..573a011 100644
+index 4d01a3f..f58b3c0 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -485,8 +495,8 @@ index 4d01a3f..573a011 100644
 +}
 +
 +/// EXPERIMENT (`crate::tint`, the pick): the contents a handle shows now, of
-+/// textures at least `min` texels on their longer side.
-+pub(crate) fn shown_now(min: u32) -> Vec<Content> {
++/// textures `min` to `max` texels on their longer side.
++pub(crate) fn shown_now(min: u32, max: u32) -> Vec<Content> {
 +    with_mips_read(|m| {
 +        let Some(m) = m else { return Vec::new() };
 +        let mut out = HashSet::new();
@@ -497,7 +507,7 @@ index 4d01a3f..573a011 100644
 +                && hosted.ready()
 +                && repaintable(hosted.desc())
 +                && crate::tint::colour_format(hosted.desc().Format)
-+                && hosted.desc().Width.max(u64::from(hosted.desc().Height)) >= u64::from(min)
++                && (u64::from(min)..=u64::from(max)).contains(&hosted.desc().Width.max(u64::from(hosted.desc().Height)))
 +            {
 +                out.insert(c);
 +            }
@@ -732,10 +742,10 @@ index 44288a3..3330479 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..463ccae
+index 0000000..68998f2
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1241 @@
+@@ -0,0 +1,1246 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -899,10 +909,10 @@ index 0000000..463ccae
 +/// Magenta, green, cyan, yellow.
 +pub const PICK_COLOURS: [[u8; 3]; 4] = [[255, 0, 255], [0, 255, 0], [0, 255, 255], [255, 255, 0]];
 +/// More than this is too much to paint (and copy aside): a larger `min`.
-+const PICK_MOST: usize = 4_000;
++const PICK_MOST: usize = 12_000;
 +/// Textures painted per batch, and the wait between batches, so that no
 +/// one submission carries thousands of copies (v12 lost the device so).
-+const PICK_BATCH: usize = 128;
++const PICK_BATCH: usize = 192;
 +const PICK_GAP: std::time::Duration = std::time::Duration::from_millis(40);
 +/// The pick's painting: a step's batches run on a thread while this is the
 +/// step's number; a newer step or an end stops them.
@@ -976,19 +986,24 @@ index 0000000..463ccae
 +/// Starts a pick (ending one that runs). The textures in it, or `Err` with
 +/// the number if there are more than this paints at once.
 +pub fn pick_start(min: u32) -> Result<usize, usize> {
++    pick_range(min, u32::MAX)
++}
++
++/// [`pick_start`] of textures from `min` to `max` texels on their longer side.
++pub fn pick_range(min: u32, max: u32) -> Result<usize, usize> {
 +    pick_stop();
 +    let user: std::collections::HashSet<(u32, u32)> =
 +        LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
-+    let mut left: Vec<Content> = crate::mips::shown_now(min).into_iter().filter(|c| !user.contains(&(c.path, c.index))).collect();
++    let mut left: Vec<Content> = crate::mips::shown_now(min, max).into_iter().filter(|c| !user.contains(&(c.path, c.index))).collect();
 +    left.sort_by_key(|c| (c.path, c.index));
 +    if left.len() > PICK_MOST {
-+        tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures (min {min}) refused", left.len());
++        tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures ({min}-{max}) refused", left.len());
 +        return Err(left.len());
 +    }
 +    let groups = groups(&left);
 +    PICK_STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 +    let n = paint_groups(&groups);
-+    tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures (min {min}), {n} being painted", left.len());
++    tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures ({min}-{max}), {n} being painted", left.len());
 +    let count = left.len();
 +    *PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pick { groups, left });
 +    Ok(count)
