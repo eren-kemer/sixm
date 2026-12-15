@@ -9,7 +9,7 @@
 //! them in the tests), used only once [`pool::title`] found that build.
 //!
 //! `tex replace` and `tex clear` are the exception: they hand pixels to the
-//! runner's texture override export (the Vodka tint build), which paints the
+//! runner's texture override export (`larp_texture_*`: Vodka or Jaxe with the patch), which paints the
 //! texture where the runner uploads it. Nothing in title memory changes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -59,7 +59,7 @@ const MOST_HASHES: usize = 4_000_000;
 const MOST_NODES: usize = 6000;
 const MOST_LINES: usize = 80;
 
-pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index> <file.bmp> | tex clear <path:index> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; Vodka tint build only)";
+pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index> <file.bmp> | tex clear <path:index> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; needs a runner with the texture override patch)";
 
 fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut v = vec![0; len];
@@ -407,19 +407,24 @@ fn bmp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, rgba))
 }
 
-/// The runner's texture override exports (the Vodka tint build:
-/// `vodka_texture_override`, `vodka_texture_clear`), if the process has them.
+/// The runner's texture override exports, if the process has them: the
+/// runner-neutral `larp_texture_*` names that every runner taking the patch
+/// exports (Vodka, Jaxe), else the first Vodka tint builds' `vodka_texture_*`.
 mod runner {
     type Override = unsafe extern "C" fn(u32, u32, *const u8, u32, u32) -> i32;
     type Clear = unsafe extern "C" fn(u32, u32) -> i32;
 
-    fn find(name: &[u8]) -> Option<usize> {
+    /// `larp_texture_<what>`, else `vodka_texture_<what>`.
+    fn find(what: &str) -> Option<usize> {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-        // SAFETY: the process's own module; a NUL-terminated name.
-        unsafe {
-            let exe = GetModuleHandleW(std::ptr::null());
-            GetProcAddress(exe, name.as_ptr()).map(|f| f as usize)
-        }
+        ["larp", "vodka"].iter().find_map(|runner| {
+            let name = format!("{runner}_texture_{what}\0");
+            // SAFETY: the process's own module; a NUL-terminated name.
+            unsafe {
+                let exe = GetModuleHandleW(std::ptr::null());
+                GetProcAddress(exe, name.as_ptr()).map(|f| f as usize)
+            }
+        })
     }
 
     pub(super) fn replace(
@@ -429,16 +434,18 @@ mod runner {
         height: u32,
         rgba: &[u8],
     ) -> Result<i32, String> {
-        let f = find(b"vodka_texture_override\0")
-            .ok_or("this runner has no texture override (needs the Vodka tint build)")?;
+        let f = find("override").ok_or(
+            "this runner has no texture override (needs a runner with the texture override patch)",
+        )?;
         // SAFETY: the export's signature; `rgba` holds width * height * 4 bytes.
         let f: Override = unsafe { std::mem::transmute(f) };
         Ok(unsafe { f(path, index, rgba.as_ptr(), width, height) })
     }
 
-    const NO_PICK: &str = "this runner has no texture pick (needs the Vodka tint build v12+)";
+    const NO_PICK: &str =
+        "this runner has no texture pick (needs a runner with the texture override patch, v12+)";
 
-    fn pick_fn<T: Copy>(name: &[u8]) -> Result<T, String> {
+    fn pick_fn<T: Copy>(name: &str) -> Result<T, String> {
         let f = find(name).ok_or(NO_PICK)?;
         // SAFETY: T is the export's fn type; same size as a pointer.
         Ok(unsafe { std::mem::transmute_copy(&f) })
@@ -446,26 +453,26 @@ mod runner {
 
     pub(super) fn pick_start(min: u32, max: u32) -> Result<i32, String> {
         if max == u32::MAX {
-            let f: unsafe extern "C" fn(u32) -> i32 = pick_fn(b"vodka_texture_pick_start\0")?;
+            let f: unsafe extern "C" fn(u32) -> i32 = pick_fn("pick_start")?;
             return Ok(unsafe { f(min) });
         }
-        let f: unsafe extern "C" fn(u32, u32) -> i32 = pick_fn(b"vodka_texture_pick_range\0")
+        let f: unsafe extern "C" fn(u32, u32) -> i32 = pick_fn("pick_range")
             .map_err(|_| "this runner has no size range for the pick (needs tint v14+)")?;
         Ok(unsafe { f(min, max) })
     }
 
     pub(super) fn pick_answer(colour: i32) -> Result<i32, String> {
-        let f: unsafe extern "C" fn(i32) -> i32 = pick_fn(b"vodka_texture_pick_answer\0")?;
+        let f: unsafe extern "C" fn(i32) -> i32 = pick_fn("pick_answer")?;
         Ok(unsafe { f(colour) })
     }
 
     pub(super) fn pick_colours() -> Result<i32, String> {
-        let f: unsafe extern "C" fn() -> i32 = pick_fn(b"vodka_texture_pick_colours\0")?;
+        let f: unsafe extern "C" fn() -> i32 = pick_fn("pick_colours")?;
         Ok(unsafe { f() })
     }
 
     pub(super) fn pick_left(most: usize) -> Result<Vec<(u32, u32)>, String> {
-        let f: unsafe extern "C" fn(*mut u32, u32) -> i32 = pick_fn(b"vodka_texture_pick_left\0")?;
+        let f: unsafe extern "C" fn(*mut u32, u32) -> i32 = pick_fn("pick_left")?;
         let mut out = vec![0u32; 2 * most];
         // SAFETY: `out` holds 2 * most u32s.
         let n = unsafe { f(out.as_mut_ptr(), most as u32) }.clamp(0, most as i32) as usize;
@@ -473,13 +480,14 @@ mod runner {
     }
 
     pub(super) fn pick_stop() -> Result<i32, String> {
-        let f: unsafe extern "C" fn() -> i32 = pick_fn(b"vodka_texture_pick_stop\0")?;
+        let f: unsafe extern "C" fn() -> i32 = pick_fn("pick_stop")?;
         Ok(unsafe { f() })
     }
 
     pub(super) fn clear(path: u32, index: u32) -> Result<i32, String> {
-        let f = find(b"vodka_texture_clear\0")
-            .ok_or("this runner has no texture override (needs the Vodka tint build)")?;
+        let f = find("clear").ok_or(
+            "this runner has no texture override (needs a runner with the texture override patch)",
+        )?;
         // SAFETY: the export's signature.
         let f: Clear = unsafe { std::mem::transmute(f) };
         Ok(unsafe { f(path, index) })

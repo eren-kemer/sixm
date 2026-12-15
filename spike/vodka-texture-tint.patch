@@ -1,16 +1,21 @@
 diff --git a/apps/larp/build.rs b/apps/larp/build.rs
-index bf8c9d1..ea6cc5b 100644
+index bf8c9d1..d887ff7 100644
 --- a/apps/larp/build.rs
 +++ b/apps/larp/build.rs
-@@ -36,6 +36,12 @@ fn main() {
+@@ -36,6 +36,17 @@ fn main() {
      if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
          println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
          println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
-+        // EXPERIMENT (SixM texture spike): the live texture override.
-+        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_override");
-+        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_clear");
-+        for f in ["start", "range", "answer", "colours", "left", "stop"] {
-+            println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_pick_{f}");
++        // EXPERIMENT (SixM texture spike): the live texture override
++        // (`src/texture_api.rs`), under the runner-neutral names, and under
++        // the older `vodka_` names for sixm.dll builds that look for those.
++        let mut names = vec!["api_version".to_string(), "override".into(), "clear".into()];
++        names.extend(["start", "range", "answer", "colours", "left", "stop"].map(|f| format!("pick_{f}")));
++        for n in &names {
++            println!("cargo:rustc-link-arg-bins=/EXPORT:larp_texture_{n}");
++            if n != "api_version" {
++                println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_{n}=larp_texture_{n}");
++            }
 +        }
      }
      replacements();
@@ -29,15 +34,28 @@ index 01cc0fe..6af67d1 100644
  mod first_person_fov;
 diff --git a/apps/larp/src/texture_api.rs b/apps/larp/src/texture_api.rs
 new file mode 100644
-index 0000000..46bfe2c
+index 0000000..3f398b4
 --- /dev/null
 +++ b/apps/larp/src/texture_api.rs
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,107 @@
 +//! EXPERIMENT (SixM texture spike): the live texture override for mods,
 +//! exported by name (`build.rs`). A mod finds them with `GetProcAddress` on
 +//! the process's own module.
++//!
++//! The same file goes into every larp-based runner that takes the patch, so
++//! one mod works on all of them: the names are `larp_texture_*` whatever the
++//! runner is called. Only the `use` line below names this runner's GPU crate.
 +
-+/// Paints streamed texture `path`:`index` (Vodka's content name: the mip
++use larp_gpu as gpu;
++
++/// The version of this interface: 1 = override, clear and the pick. A mod
++/// checks it before it calls anything else.
++#[unsafe(no_mangle)]
++pub extern "C" fn larp_texture_api_version() -> u32 {
++    1
++}
++
++/// Paints streamed texture `path`:`index` (the runner's content name: the mip
 +/// file's path hash and the texinfo's index) with an image, now and at every
 +/// later upload. `rgba`: `width` x `height` RGBA rows, top first. Returns the
 +/// number of textures on the card repainted now, or -1 if refused.
@@ -45,13 +63,13 @@ index 0000000..46bfe2c
 +/// # Safety
 +/// `rgba` points to `width * height * 4` readable bytes.
 +#[unsafe(no_mangle)]
-+pub unsafe extern "C" fn vodka_texture_override(path: u32, index: u32, rgba: *const u8, width: u32, height: u32) -> i32 {
++pub unsafe extern "C" fn larp_texture_override(path: u32, index: u32, rgba: *const u8, width: u32, height: u32) -> i32 {
 +    if rgba.is_null() || width == 0 || height == 0 || width > 8192 || height > 8192 {
 +        return -1;
 +    }
 +    // SAFETY: the caller's.
 +    let bytes = unsafe { std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4) };
-+    match larp_gpu::texture_override(path, index, bytes, width, height) {
++    match gpu::texture_override(path, index, bytes, width, height) {
 +        Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
 +        None => -1,
 +    }
@@ -59,8 +77,8 @@ index 0000000..46bfe2c
 +
 +/// Takes an override away: 1 if there was one, else 0.
 +#[unsafe(no_mangle)]
-+pub extern "C" fn vodka_texture_clear(path: u32, index: u32) -> i32 {
-+    i32::from(larp_gpu::texture_clear(path, index))
++pub extern "C" fn larp_texture_clear(path: u32, index: u32) -> i32 {
++    i32::from(gpu::texture_clear(path, index))
 +}
 +
 +/// Starts a pick: every streamed texture shown now with a side of at least
@@ -68,18 +86,18 @@ index 0000000..46bfe2c
 +/// yellow). The textures in it, or minus that number when there are too many
 +/// to paint at once (a larger `min`).
 +#[unsafe(no_mangle)]
-+pub extern "C" fn vodka_texture_pick_start(min: u32) -> i32 {
-+    match larp_gpu::pick_start(min) {
++pub extern "C" fn larp_texture_pick_start(min: u32) -> i32 {
++    match gpu::pick_start(min) {
 +        Ok(n) => i32::try_from(n).unwrap_or(i32::MAX),
 +        Err(n) => -i32::try_from(n).unwrap_or(i32::MAX),
 +    }
 +}
 +
-+/// As `vodka_texture_pick_start`, of textures from `min` to `max` texels on
++/// As `larp_texture_pick_start`, of textures from `min` to `max` texels on
 +/// their longer side.
 +#[unsafe(no_mangle)]
-+pub extern "C" fn vodka_texture_pick_range(min: u32, max: u32) -> i32 {
-+    match larp_gpu::pick_range(min, max) {
++pub extern "C" fn larp_texture_pick_range(min: u32, max: u32) -> i32 {
++    match gpu::pick_range(min, max) {
 +        Ok(n) => i32::try_from(n).unwrap_or(i32::MAX),
 +        Err(n) => -i32::try_from(n).unwrap_or(i32::MAX),
 +    }
@@ -89,15 +107,15 @@ index 0000000..46bfe2c
 +/// 3 yellow), or -1 for none of them (ends the pick). The textures left:
 +/// 1 means found, 0 means the pick ended.
 +#[unsafe(no_mangle)]
-+pub extern "C" fn vodka_texture_pick_answer(colour: i32) -> i32 {
++pub extern "C" fn larp_texture_pick_answer(colour: i32) -> i32 {
 +    let colour = usize::try_from(colour).ok();
-+    i32::try_from(larp_gpu::pick_answer(colour)).unwrap_or(i32::MAX)
++    i32::try_from(gpu::pick_answer(colour)).unwrap_or(i32::MAX)
 +}
 +
 +/// The colours in use now (fewer than four near the end).
 +#[unsafe(no_mangle)]
-+pub extern "C" fn vodka_texture_pick_colours() -> i32 {
-+    larp_gpu::pick_colours() as i32
++pub extern "C" fn larp_texture_pick_colours() -> i32 {
++    gpu::pick_colours() as i32
 +}
 +
 +/// Writes up to `most` (path, index) pairs of the textures still in the pick
@@ -106,11 +124,11 @@ index 0000000..46bfe2c
 +/// # Safety
 +/// `out` points to `2 * most` writable u32s.
 +#[unsafe(no_mangle)]
-+pub unsafe extern "C" fn vodka_texture_pick_left(out: *mut u32, most: u32) -> i32 {
++pub unsafe extern "C" fn larp_texture_pick_left(out: *mut u32, most: u32) -> i32 {
 +    if out.is_null() {
 +        return 0;
 +    }
-+    let left = larp_gpu::pick_left(most as usize);
++    let left = gpu::pick_left(most as usize);
 +    for (i, (path, index)) in left.iter().enumerate() {
 +        // SAFETY: the caller's.
 +        unsafe {
@@ -124,8 +142,8 @@ index 0000000..46bfe2c
 +/// Ends the pick: every texture it painted gets its texels back. The number
 +/// given back.
 +#[unsafe(no_mangle)]
-+pub extern "C" fn vodka_texture_pick_stop() -> i32 {
-+    i32::try_from(larp_gpu::pick_stop()).unwrap_or(i32::MAX)
++pub extern "C" fn larp_texture_pick_stop() -> i32 {
++    i32::try_from(gpu::pick_stop()).unwrap_or(i32::MAX)
 +}
 diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
 index 6071710..fc9d0f2 100644
@@ -810,15 +828,16 @@ index 44288a3..3330479 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..ee94cd0
+index 0000000..be2f7d7
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1261 @@
+@@ -0,0 +1,1272 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
-+//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
++//! other pixels, chosen at start by `LARP_TEXTURE_TINT` (or the runner's own
++//! `<RUNNER>_TEXTURE_TINT`, below), written where the
 +//! layer uploads them.
 +//!
-+//! `VODKA_TEXTURE_TINT` is a comma-separated list of `<target>=<paint>`.
++//! `LARP_TEXTURE_TINT` is a comma-separated list of `<target>=<paint>`.
 +//! Targets: `*` every streamed texture, `<path hash hex>` every texture of one
 +//! mip file (the file record's +36), `<path hash hex>:<index>` one texture
 +//! (its texinfo's index in that file). Paints: `RRGGBB` one colour, `label`
@@ -856,12 +875,12 @@ index 0000000..ee94cd0
 +//! 1280x720 that is not depth, `s<W>x<H>` every one of that size,
 +//! `s<W>x<H>f<format>` of that size and DXGI format. The paint given is
 +//! ignored (magenta). Each distinct size and format is logged once.
-+//! `VODKA_TEXTURE_TINT_MIN=<px>`: labels only on levels at least that wide
++//! `LARP_TEXTURE_TINT_MIN=<px>`: labels only on levels at least that wide
 +//! and high (smaller textures and far mips keep their pixels), and each
 +//! labelled texture is logged once with its exact name, the first time a
 +//! level that large is labelled.
 +//! Live overrides (v10): [`texture_override`] / [`texture_clear`], exported
-+//! by vodka.exe as `vodka_texture_override` and `vodka_texture_clear` for a
++//! by the runner's exe as `larp_texture_override` and `larp_texture_clear` for a
 +//! mod (sixm.dll's `tex replace`) to call at run time. An override wins over
 +//! every env rule for its texture, paints the copies on the card now
 +//! (`crate::mips::repaint`) and every later upload.
@@ -875,6 +894,16 @@ index 0000000..ee94cd0
 +use windows::Win32::Graphics::Dxgi::Common::*;
 +
 +use crate::mips::Content;
++
++/// This runner's name in its own variables: `<RUNNER>_TEXTURE_TINT` is read
++/// where `LARP_TEXTURE_TINT` is unset. The one line that differs between the
++/// runners that take this patch.
++const RUNNER: &str = "VODKA";
++
++/// `LARP_TEXTURE_<what>`, else `<RUNNER>_TEXTURE_<what>`.
++fn env(what: &str) -> Result<String, std::env::VarError> {
++    std::env::var(format!("LARP_TEXTURE_{what}")).or_else(|_| std::env::var(format!("{RUNNER}_TEXTURE_{what}")))
++}
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +enum Target {
@@ -976,7 +1005,7 @@ index 0000000..ee94cd0
 +    }
 +    watch_live();
 +    let n = crate::mips::repaint(Content { path, index }, &Paint::Image(image));
-+    tracing::warn!("VODKA_TEXTURE_TINT: live override {path:08x}:{index} ({width}x{height}), {n} on the card repainted");
++    tracing::warn!("texture tint: live override {path:08x}:{index} ({width}x{height}), {n} on the card repainted");
 +    Some(n)
 +}
 +
@@ -986,7 +1015,7 @@ index 0000000..ee94cd0
 +pub fn texture_clear(path: u32, index: u32) -> bool {
 +    let had = LIVE.write().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|m| m.remove(&(path, index)).is_some());
 +    let n = crate::mips::restore(Content { path, index });
-+    tracing::warn!("VODKA_TEXTURE_TINT: live override {path:08x}:{index} cleared, {n} on the card given back");
++    tracing::warn!("texture tint: live override {path:08x}:{index} cleared, {n} on the card given back");
 +    had
 +}
 +/// EXPERIMENT: the pick, a texture found by looking at it. Every streamed
@@ -1050,7 +1079,7 @@ index 0000000..ee94cd0
 +            }
 +            std::thread::sleep(PICK_GAP);
 +        }
-+        tracing::warn!("VODKA_TEXTURE_TINT: pick painted {painted} on the card");
++        tracing::warn!("texture tint: pick painted {painted} on the card");
 +    };
 +    if cfg!(test) {
 +        run();
@@ -1081,13 +1110,13 @@ index 0000000..ee94cd0
 +    let mut left: Vec<Content> = crate::mips::shown_now(min, max).into_iter().filter(|c| !user.contains(&(c.path, c.index))).collect();
 +    left.sort_by_key(|c| (c.path, c.index));
 +    if left.len() > PICK_MOST {
-+        tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures ({min}-{max}) refused", left.len());
++        tracing::warn!("texture tint: pick of {} textures ({min}-{max}) refused", left.len());
 +        return Err(left.len());
 +    }
 +    let groups = groups(&left);
 +    PICK_STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 +    let n = paint_groups(&groups);
-+    tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures ({min}-{max}), {n} being painted", left.len());
++    tracing::warn!("texture tint: pick of {} textures ({min}-{max}), {n} being painted", left.len());
 +    let count = left.len();
 +    *PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pick { groups, left });
 +    Ok(count)
@@ -1113,7 +1142,7 @@ index 0000000..ee94cd0
 +    drop(g);
 +    let back = give_back(&gone);
 +    let n = paint_groups(&groups);
-+    tracing::warn!("VODKA_TEXTURE_TINT: pick: {left} left ({back} given back, {n} being repainted)");
++    tracing::warn!("texture tint: pick: {left} left ({back} given back, {n} being repainted)");
 +    left
 +}
 +
@@ -1132,7 +1161,7 @@ index 0000000..ee94cd0
 +    let taken = PICK.lock().unwrap_or_else(|e| e.into_inner()).take();
 +    let Some(p) = taken else { return 0 };
 +    let n = give_back(&p.left);
-+    tracing::warn!("VODKA_TEXTURE_TINT: pick ended, {n} given back");
++    tracing::warn!("texture tint: pick ended, {n} given back");
 +    n
 +}
 +
@@ -1194,7 +1223,7 @@ index 0000000..ee94cd0
 +            match load(path) {
 +                Ok(image) => Rule::Image(Arc::new(image)),
 +                Err(e) => {
-+                    tracing::warn!("VODKA_TEXTURE_TINT: {path}: {e}");
++                    tracing::warn!("texture tint: {path}: {e}");
 +                    continue;
 +                }
 +            }
@@ -1254,9 +1283,9 @@ index 0000000..ee94cd0
 +fn rules() -> &'static [(Target, Rule)] {
 +    RULES.get_or_init(|| {
 +        let load = |path: &str| std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| bmp(&b));
-+        let r = std::env::var("VODKA_TEXTURE_TINT").map(|t| parse(&t, load)).unwrap_or_default();
++        let r = env("TINT").map(|t| parse(&t, load)).unwrap_or_default();
 +        if !r.is_empty() {
-+            tracing::warn!("VODKA_TEXTURE_TINT: {} rule(s), streamed textures are painted (experiment)", r.len());
++            tracing::warn!("texture tint: {} rule(s), streamed textures are painted (experiment)", r.len());
 +        }
 +        r
 +    })
@@ -1273,7 +1302,7 @@ index 0000000..ee94cd0
 +    }
 +    let Some(c) = content else {
 +        static TOLD: std::sync::Once = std::sync::Once::new();
-+        TOLD.call_once(|| tracing::warn!("VODKA_TEXTURE_TINT: a streamed texture with no file record (texinfo {texinfo:#x})"));
++        TOLD.call_once(|| tracing::warn!("texture tint: a streamed texture with no file record (texinfo {texinfo:#x})"));
 +        let pick = |want: Target| rules.iter().find(|(t, _)| *t == want).map(|(_, r)| r.clone());
 +        let rule = pick(Target::Texinfo(texinfo as u64)).or_else(|| pick(Target::Unnamed))?;
 +        return Some(match rule {
@@ -1311,7 +1340,7 @@ index 0000000..ee94cd0
 +        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
 +        let seen = seen.get_or_insert_with(Default::default);
 +        if seen.len() < 500 && seen.insert((w, height, format, flags)) {
-+            tracing::warn!("VODKA_TEXTURE_TINT: view s{w}x{height}f{format} (flags {flags:#x})");
++            tracing::warn!("texture tint: view s{w}x{height}f{format} (flags {flags:#x})");
 +        }
 +    }
 +    let depth = matches!(format, 19 | 20 | 39 | 40 | 44 | 45 | 53 | 55);
@@ -1329,7 +1358,7 @@ index 0000000..ee94cd0
 +    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
 +    let seen = seen.get_or_insert_with(Default::default);
 +    if seen.len() < 400 && seen.insert(resource) {
-+        tracing::warn!("VODKA_TEXTURE_TINT: copied texture g{resource:x}: {width}x{height}, {mips} mips, format {}", format.0);
++        tracing::warn!("texture tint: copied texture g{resource:x}: {width}x{height}, {mips} mips, format {}", format.0);
 +    }
 +}
 +
@@ -1891,7 +1920,7 @@ index 0000000..ee94cd0
 +) {
 +    if let Paint::Label(tag) = paint {
 +        static MIN: OnceLock<u32> = OnceLock::new();
-+        let min = *MIN.get_or_init(|| std::env::var("VODKA_TEXTURE_TINT_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
++        let min = *MIN.get_or_init(|| env("TINT_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
 +        if width < min || height < min {
 +            return;
 +        }
@@ -1907,7 +1936,7 @@ index 0000000..ee94cd0
 +                    Tag::Placed(n) => format!("h{n:016x}"),
 +                    Tag::Copied(n) => format!("g{n:x}"),
 +                };
-+                tracing::warn!("VODKA_TEXTURE_TINT: labelled {name} ({width}x{height}, format {})", format.0);
++                tracing::warn!("texture tint: labelled {name} ({width}x{height}, format {})", format.0);
 +            }
 +        }
 +    }
@@ -1935,7 +1964,7 @@ index 0000000..ee94cd0
 +        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
 +        if !told.contains(&format.0) {
 +            told.push(format.0);
-+            tracing::warn!("VODKA_TEXTURE_TINT: format {} ({width}x{height}) is not painted", format.0);
++            tracing::warn!("texture tint: format {} ({width}x{height}) is not painted", format.0);
 +        }
 +        return;
 +    };
