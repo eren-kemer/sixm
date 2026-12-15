@@ -26,14 +26,23 @@ register_command("texdemo", function(_src, args)
 		report(n, why, "near only")
 	elseif what == "list" then
 		-- A plain list of ids.
-		local n, why = texture.replace({ farm.near, farm.far }, "far.bmp.b64")
+		local ids = { farm.near }
+		if type(farm.far) == "table" then
+			for _, id in ipairs(farm.far) do
+				table.insert(ids, id)
+			end
+		elseif farm.far then
+			table.insert(ids, farm.far)
+		end
+		local n, why = texture.replace(ids, "far.bmp.b64")
 		report(n, why, "list of ids, FAR on both")
 	elseif what == "off" then
 		local n, why = texture.clear()
 		say(n and (n .. " texture(s) given back") or ("failed: " .. tostring(why)))
 	elseif what == "signs" then
 		for name, s in pairs(texture.signs()) do
-			say(name .. ": near " .. s.near .. ", far " .. tostring(s.far))
+			local far = type(s.far) == "table" and table.concat(s.far, ", ") or tostring(s.far)
+			say(name .. ": near " .. s.near .. ", far " .. far)
 		end
 	else
 		say("usage: /texdemo on|pair|near|list|off|signs")

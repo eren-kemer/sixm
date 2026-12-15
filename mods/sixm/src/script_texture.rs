@@ -20,13 +20,11 @@ use mlua::{Lua, Table, Value};
 
 use crate::tex_probe::{bmp, parse_id, runner};
 
-/// Signs known by name: (name, near id, far id). A far model can hold the
-/// whole sign in one texture, so a replace of it covers posts and frame too.
-pub(crate) const SIGNS: &[(&str, &str, Option<&str>)] = &[(
-    "sweet_taylor_farms",
-    "d0078bc8:12116",
-    Some("e9236582:14228"),
-)];
+/// Signs known by name: (name, near id, far ids from nearest to farthest).
+/// A far model can hold the whole sign in one texture, so a replace of it
+/// covers posts and frame too. A sign can have several far models.
+pub(crate) const SIGNS: &[(&str, &str, &[&str])] =
+    &[("sweet_taylor_farms", "d0078bc8:12116", &["e9236582:14228"])];
 
 /// Textures one resource may hold painted at once.
 const MOST_IDS: usize = 64;
@@ -54,11 +52,11 @@ fn id(text: &str) -> Result<(u32, u32), String> {
 /// A sign by name (`sign:` and any case).
 pub(crate) fn sign(name: &str) -> Option<Ids> {
     let name = name.strip_prefix("sign:").unwrap_or(name);
-    let (_, near, far) = SIGNS
+    let (_, near, fars) = SIGNS
         .iter()
         .find(|(n, _, _)| n.eq_ignore_ascii_case(name))?;
     let mut v = vec![(parse_id(near)?, "near")];
-    if let Some(far) = far {
+    for far in *fars {
         v.push((parse_id(far)?, "far"));
     }
     Some(Ids(v))
@@ -82,14 +80,27 @@ fn target(v: &Value) -> Result<Ids, String> {
         Value::String(s) => target_text(&s.to_str().map_err(|e| e.to_string())?),
         Value::Table(t) => {
             let near: Option<String> = t.get("near").map_err(|e| e.to_string())?;
-            let far: Option<String> = t.get("far").map_err(|e| e.to_string())?;
-            if near.is_some() || far.is_some() {
+            let far: Value = t.get("far").map_err(|e| e.to_string())?;
+            if near.is_some() || !far.is_nil() {
                 let mut out = Vec::new();
                 if let Some(n) = near {
                     out.push((id(&n)?, "near"));
                 }
-                if let Some(f) = far {
-                    out.push((id(&f)?, "far"));
+                // One far model's id, or a list of them (a sign with several).
+                match far {
+                    Value::Nil => {}
+                    Value::String(f) => {
+                        out.push((id(&f.to_str().map_err(|e| e.to_string())?)?, "far"))
+                    }
+                    Value::Table(fs) => {
+                        for f in fs.sequence_values::<String>() {
+                            out.push((id(&f.map_err(|e| e.to_string())?)?, "far"));
+                        }
+                    }
+                    _ => return Err("far is an id or a list of ids".into()),
+                }
+                if out.len() > MOST_IDS {
+                    return Err(format!("more than {MOST_IDS} textures"));
                 }
                 return Ok(Ids(out));
             }
@@ -229,11 +240,14 @@ pub(crate) fn clear(lua: &Lua, owner: &str, t: Value) -> mlua::Result<mlua::Mult
 /// `texture.signs()`.
 pub(crate) fn signs(lua: &Lua) -> mlua::Result<Table> {
     let t: Table = lua.create_table()?;
-    for (name, near, far) in SIGNS {
+    for (name, near, fars) in SIGNS {
         let s = lua.create_table()?;
         s.set("near", *near)?;
-        if let Some(far) = far {
+        // Every far model's id, nearest first; `far` alone when there is one.
+        if let [far] = fars {
             s.set("far", *far)?;
+        } else if !fars.is_empty() {
+            s.set("far", lua.create_sequence_from(fars.iter().copied())?)?;
         }
         t.set(*name, s)?;
     }
@@ -297,6 +311,11 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(target(&pair).unwrap().0.len(), 2);
+        let lods: Value = lua
+            .load(r#"return {near = "d0078bc8:12116", far = {"e9236582:14228", "0ef4382c:2095"}}"#)
+            .eval()
+            .unwrap();
+        assert_eq!(target(&lods).unwrap().0[2], ((0x0ef4_382c, 2095), "far"));
         let list: Value = lua
             .load(r#"return {"d0078bc8:12116", "0ef4382c:2095"}"#)
             .eval()
