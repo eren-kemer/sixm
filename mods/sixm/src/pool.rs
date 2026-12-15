@@ -293,6 +293,44 @@ pub fn with_item<T>(ped: Guid, f: impl FnOnce(usize) -> T) -> Option<T> {
 }
 
 
+/// The address of `entity`'s pool item (pool 2 vehicles, 3 peds), found
+/// under the lock natives take. Only for read-only looks: the item can be
+/// freed once the lock is let go.
+pub(crate) fn item_address(vehicle: bool, entity: Guid) -> Option<usize> {
+    let base = title()?;
+    let which = if vehicle { VEHICLES } else { PEDS };
+    // SAFETY: as `with_item`: this build's functions, the pool walked under
+    // the lock natives take, and bounded.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK.0);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.0);
+        let guid_of: extern "system" fn(usize, *mut u64, u32) = std::mem::transmute(base + GUID_OF.0);
+        lock(base + NATIVE_LOCK);
+        let mut found = None;
+        let pool = *((base + POOLS + which * 8) as *const usize);
+        if pool != 0 {
+            let items = *(pool as *const usize);
+            let size = *((pool + 8) as *const u32) as usize;
+            let capacity = (*((pool + 12) as *const u32) as usize).min(MOST);
+            let flags = *((pool + 40) as *const *const u32);
+            let mask = *((pool + 48) as *const u32);
+            for i in 0..capacity {
+                if *flags.add(i) & mask != mask {
+                    continue;
+                }
+                let mut guid = [0u64; 2];
+                guid_of(items + i * size, guid.as_mut_ptr(), 2);
+                if guid[0] == entity.low && guid[1] == entity.high {
+                    found = Some(items + i * size);
+                    break;
+                }
+            }
+        }
+        unlock(base + NATIVE_LOCK);
+        found
+    }
+}
+
 /// Runs `f(title base)` with the title's native lock held (the lock natives
 /// run under). `None` when the title or its lock functions do not check out.
 pub(crate) fn with_native_lock<T>(f: impl FnOnce(usize) -> T) -> Option<T> {

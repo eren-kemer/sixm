@@ -8,7 +8,11 @@
 //! `larp_game::hooks::Viewports` for BLAKE3 b99f876b..., checked against
 //! them in the tests), used only once [`pool::title`] found that build.
 
-use crate::pool;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use larp_mod_api::Mod;
+
+use crate::{game, pool, world};
 
 /// `g_frame_viewports_q`: records of `RECORD` bytes; the two dwords that
 /// pick the record in use (other threads, the threads that draw); in a
@@ -41,8 +45,17 @@ const SLOTS: usize = 0x9C3_E108;
 const LOADED_VTABLE: usize = 0x61E_0370;
 
 const MOST: usize = 512;
+/// Texture objects start with one of these vtables (the second is the
+/// loaded texture's); a texture's own view, at texture+0x50, with the third.
+const TEXTURE_VTABLES: [usize; 2] = [0x61E_CDB0, LOADED_VTABLE];
+const VIEW_VTABLE: usize = 0x61E_CDA0;
+/// A texinfo's file index is a byte.
+const MOST_FILES: usize = 256;
+const MOST_HASHES: usize = 4_000_000;
+const MOST_NODES: usize = 6000;
+const MOST_LINES: usize = 80;
 
-pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] (read-only)";
+pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only)";
 
 fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut v = vec![0; len];
@@ -185,28 +198,201 @@ fn slots(title: usize, from: usize, count: usize) -> Result<String, String> {
     ))
 }
 
-pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String, String> {
+/// Where each registered texture name hash is: file, index, group (the
+/// texinfo's low dword, likely its dictionary).
+struct Names {
+    at: HashMap<u64, (usize, usize, u32)>,
+    files: usize,
+}
+
+fn names(title: usize) -> Names {
+    let mut at = HashMap::new();
+    let mut files = 0;
+    for f in 0..MOST_FILES {
+        let Some(record) = u64_at(title + FILES + f * 8)
+            .map(|r| r as usize)
+            .filter(|&r| r != 0)
+        else {
+            continue;
+        };
+        let Some(b) = read(record, 56) else { continue };
+        let q = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
+        let (infos, hashes) = (q(0), q(0x10));
+        let count = u32::from_le_bytes(b[0x20..0x24].try_into().unwrap()) as usize;
+        if count == 0 || count > 200_000 || at.len() + count > MOST_HASHES {
+            continue;
+        }
+        let (Some(h), Some(i)) = (read(hashes, count * 8), read(infos, count * 8)) else {
+            continue;
+        };
+        files += 1;
+        for k in 0..count {
+            let hash = u64::from_le_bytes(h[k * 8..k * 8 + 8].try_into().unwrap());
+            let group = u32::from_le_bytes(i[k * 8..k * 8 + 4].try_into().unwrap());
+            at.entry(hash).or_insert((f, k, group));
+        }
+    }
+    Names { at, files }
+}
+
+fn heap(p: usize, title: usize) -> bool {
+    p > 0x1_0000 && p < 0x7FFF_FFFF_0000 && p % 8 == 0 && !(p >= title && p < title + 0x1000_0000)
+}
+
+/// What a texture object says about itself (layout read from the probe's
+/// first run: +8 bytes, +0x10 flags, +0x38 width, height, depth, +0x3E
+/// levels?, +0x3F format?).
+fn texture_line(t: usize, title: usize) -> String {
+    let Some(b) = read(t, 0x50) else {
+        return format!("{t:#x} unreadable");
+    };
+    let u16_ = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
+    let vt = (u64::from_le_bytes(b[0..8].try_into().unwrap()) as usize).wrapping_sub(title);
+    format!(
+        "{t:#x} vt title+{vt:x} bytes {} flags {:#x} w {} h {} d {} lv {} fmt {:#x}",
+        u32::from_le_bytes(b[8..12].try_into().unwrap()),
+        u16_(0x10),
+        u16_(0x38),
+        u16_(0x3A),
+        u16_(0x3C),
+        b[0x3E],
+        b[0x3F]
+    )
+}
+
+fn find(title: usize, text: &str) -> Result<String, String> {
+    let hash = u64::from_str_radix(text.trim_start_matches("0x"), 16).map_err(|_| USAGE)?;
+    let n = names(title);
+    Ok(match n.at.get(&hash) {
+        Some((f, k, g)) => format!(
+            "{hash:#018x}: file {f} index {k} group {g:#x} ({} names in {} files)",
+            n.at.len(),
+            n.files
+        ),
+        None => format!(
+            "{hash:#018x}: not a registered texture name ({} names in {} files)",
+            n.at.len(),
+            n.files
+        ),
+    })
+}
+
+/// Pointers followed from `start` up to `depth`, `span` bytes of each
+/// object: texture objects found on the way and registered name hashes
+/// seen, with the path to each.
+fn walk(title: usize, start: usize, depth: usize, span: usize) -> String {
+    let n = names(title);
+    let textures: Vec<usize> = TEXTURE_VTABLES.iter().map(|v| title + v).collect();
+    let mut lines = vec![format!(
+        "walk {start:#x} depth {depth} span {span:#x} ({} names known)",
+        n.at.len()
+    )];
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([(start, 0usize, String::from("@"))]);
+    let (mut nodes, mut found) = (0, 0);
+    while let Some((at, d, path)) = queue.pop_front() {
+        if nodes >= MOST_NODES || !seen.insert(at) {
+            continue;
+        }
+        let Some(b) = read(at, span) else { continue };
+        nodes += 1;
+        for o in (0..span).step_by(8) {
+            let q = u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+            let here = format!("{path}+{o:x}");
+            if let Some((f, k, g)) = n.at.get(&q) {
+                found += 1;
+                if lines.len() < MOST_LINES {
+                    lines.push(format!(
+                        "NAME {q:#018x} at {here} (file {f} index {k} group {g:#x})"
+                    ));
+                }
+            }
+            let p = q as usize;
+            if !heap(p, title) {
+                continue;
+            }
+            let Some(vt) = u64_at(p).map(|v| v as usize) else {
+                continue;
+            };
+            if textures.contains(&vt) {
+                found += 1;
+                if seen.insert(p) && lines.len() < MOST_LINES {
+                    lines.push(format!("TEXTURE at {here} -> {}", texture_line(p, title)));
+                }
+            } else if vt == title + VIEW_VTABLE {
+                let t = u64_at(p + 8).unwrap_or(0) as usize;
+                found += 1;
+                if seen.insert(p) && lines.len() < MOST_LINES {
+                    lines.push(format!(
+                        "VIEW at {here} -> {p:#x} of {}",
+                        texture_line(t, title)
+                    ));
+                }
+            } else if d < depth {
+                queue.push_back((p, d + 1, here));
+            }
+        }
+    }
+    lines.push(format!(
+        "{nodes} objects read, {found} finds{}",
+        if lines.len() >= MOST_LINES {
+            " (list cut)"
+        } else {
+            ""
+        }
+    ));
+    lines.join("\n")
+}
+
+fn start_of(m: &Mod, what: &str, title: usize) -> Result<usize, String> {
+    match what {
+        "me" => {
+            let me = game::player_ped(m).ok_or("no player")?;
+            pool::item_address(false, me).ok_or_else(|| "the player isn't in the ped pool".into())
+        }
+        "veh" => {
+            let me = game::player_ped(m).ok_or("no player")?;
+            let car = world::vehicle_of(m, me)
+                .or_else(|| {
+                    game::coords(m, me).and_then(|at| world::closest_vehicle(m, at, 15.0, 0))
+                })
+                .ok_or("no car within 15 m")?;
+            pool::item_address(true, car).ok_or_else(|| "that car isn't in the vehicle pool".into())
+        }
+        other => address(other, title).ok_or_else(|| USAGE.into()),
+    }
+}
+
+pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Result<String, String> {
     let what = w.next();
     let title = pool::title().ok_or("not the build these addresses are for")?;
     let first = w.next();
-    let second = w.next().and_then(|t| t.parse::<usize>().ok());
+    let second = w.next();
+    let third = w.next().and_then(|t| number(t));
+    let num = |t: Option<&str>| t.and_then(|t| t.parse::<usize>().ok());
     match what {
         Some("cam") => cam(title),
         Some("known") => known(title),
         Some("default") => default_view(title),
-        Some("files") => files(
-            title,
-            first.and_then(|t| t.parse().ok()).unwrap_or(0),
-            second.unwrap_or(8),
-        ),
-        Some("slots") => slots(
-            title,
-            first.and_then(|t| t.parse().ok()).unwrap_or(0),
-            second.unwrap_or(8),
-        ),
+        Some("files") => files(title, num(first).unwrap_or(0), num(second).unwrap_or(8)),
+        Some("slots") => slots(title, num(first).unwrap_or(0), num(second).unwrap_or(8)),
+        Some("count") => {
+            let n = names(title);
+            Ok(format!("{} texture names in {} files", n.at.len(), n.files))
+        }
+        Some("find") => find(title, first.ok_or(USAGE)?),
+        Some("walk") => {
+            let start = start_of(m, first.ok_or(USAGE)?, title)?;
+            Ok(walk(
+                title,
+                start,
+                num(second).unwrap_or(2).clamp(1, 4),
+                third.unwrap_or(0x200).clamp(8, 0x800) & !7,
+            ))
+        }
         Some("mem") => {
             let at = first.and_then(|t| address(t, title)).ok_or(USAGE)?;
-            let len = second.unwrap_or(64).clamp(1, MOST);
+            let len = num(second).unwrap_or(64).clamp(1, MOST);
             let b = read(at, len).ok_or_else(|| format!("{at:#x}: {len} bytes can't be read"))?;
             Ok(dump(at, &b, title))
         }
@@ -251,6 +437,16 @@ mod tests {
     }
 
     const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn only_heap_pointers_are_followed() {
+        let title = 0x1_4000_0000usize;
+        assert!(heap(0x1_2824_e090, title));
+        assert!(!heap(title + 0x61E_CDB0, title));
+        assert!(!heap(0x1_2824_e091, title));
+        assert!(!heap(0x500, title));
+        assert!(!heap(0xC4A9_C59F_29BB_24DD, title));
+    }
 
     #[test]
     fn hex_and_title_addresses() {
