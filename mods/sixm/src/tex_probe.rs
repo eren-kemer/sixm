@@ -59,7 +59,7 @@ const MOST_HASHES: usize = 4_000_000;
 const MOST_NODES: usize = 6000;
 const MOST_LINES: usize = 80;
 
-pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index> <file.bmp> [x y w h in %, a part only] | tex grid <path:index> (numbered 10% grid, to find a part) | tex clear <path:index> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; needs a runner with the texture override patch)";
+pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index|sign:name> <file.bmp> [x y w h in %, a part only] | tex grid <path:index> (numbered 10% grid, to find a part) | tex clear <path:index> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; needs a runner with the texture override patch)";
 
 fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut v = vec![0; len];
@@ -416,7 +416,7 @@ fn grid() -> Vec<([u32; 4], (u32, u32, Vec<u8>))> {
     out
 }
 
-fn parse_id(text: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_id(text: &str) -> Option<(u32, u32)> {
     let (p, i) = text.split_once(':')?;
     Some((
         u32::from_str_radix(p.trim_start_matches("0x"), 16).ok()?,
@@ -425,7 +425,7 @@ fn parse_id(text: &str) -> Option<(u32, u32)> {
 }
 
 /// An uncompressed 24- or 32-bit BMP as RGBA rows, top first.
-fn bmp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn bmp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let u16_ = |o: usize| {
         bytes
             .get(o..o + 2)
@@ -473,7 +473,7 @@ fn bmp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 /// The runner's texture override exports, if the process has them: the
 /// runner-neutral `larp_texture_*` names that every runner taking the patch
 /// exports (Vodka, Jaxe), else the first Vodka tint builds' `vodka_texture_*`.
-mod runner {
+pub(crate) mod runner {
     type Override = unsafe extern "C" fn(u32, u32, *const u8, u32, u32) -> i32;
     type Clear = unsafe extern "C" fn(u32, u32) -> i32;
 
@@ -490,7 +490,7 @@ mod runner {
         })
     }
 
-    pub(super) fn replace(
+    pub(crate) fn replace(
         path: u32,
         index: u32,
         width: u32,
@@ -566,7 +566,7 @@ mod runner {
         Ok(unsafe { f() })
     }
 
-    pub(super) fn clear(path: u32, index: u32) -> Result<i32, String> {
+    pub(crate) fn clear(path: u32, index: u32) -> Result<i32, String> {
         let f = find("clear").ok_or(
             "this runner has no texture override (needs a runner with the texture override patch)",
         )?;
@@ -704,9 +704,33 @@ fn start_of(m: &Mod, what: &str, title: usize) -> Result<usize, String> {
     }
 }
 
-pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Result<String, String> {
+pub(crate) fn command<'a>(
+    m: &Mod,
+    mut w: impl Iterator<Item = &'a str> + Clone,
+) -> Result<String, String> {
     let what = w.next();
     match what {
+        Some("replace") if w.clone().next().is_some_and(|t| t.starts_with("sign:")) => {
+            // A named sign: its near and far textures, the same picture.
+            let ids = crate::script_texture::target_text(w.next().unwrap_or_default())?;
+            let file = w.collect::<Vec<_>>().join(" ");
+            let file = file.trim().trim_matches('"');
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let (wd, ht, rgba) = bmp(&bytes).map_err(|e| format!("{file}: {e}"))?;
+            let mut lines = Vec::new();
+            for ((path, index), role) in ids.0 {
+                let n = runner::replace(path, index, wd, ht, &rgba)?;
+                lines.push(format!("{role} {path:08x}:{index}: {n} repainted"));
+            }
+            return Ok(lines.join("; "));
+        }
+        Some("clear") if w.clone().next().is_some_and(|t| t.starts_with("sign:")) => {
+            let ids = crate::script_texture::target_text(w.next().unwrap_or_default())?;
+            for ((path, index), _) in &ids.0 {
+                runner::clear(*path, *index)?;
+            }
+            return Ok(format!("{} texture(s) given back", ids.0.len()));
+        }
         Some("replace") => {
             let (path, index) = w.next().and_then(parse_id).ok_or(USAGE)?;
             let words: Vec<&str> = w.collect();

@@ -74,6 +74,7 @@ mod direct_create;
 mod direct_car;
 mod pool;
 mod tex_probe;
+mod script_texture;
 // Poses carry their rig (model, shared bones, parents print) and go only on
 // a puppet of the same rig.
 mod pose;
