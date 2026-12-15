@@ -1,3 +1,76 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 6071710..fc9d0f2 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -4515,6 +4515,26 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
+                     }
+                 }
+                 let mut desc = desc.as_ref().map(srv_desc);
++                // EXPERIMENT (`crate::tint::probe_view`): a 2D view the probe
++                // names shows one magenta texel instead.
++                if shape.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++                    && desc.as_ref().is_none_or(|d| d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D)
++                    && crate::tint::probe_view(shape.Width, shape.Height, shape.Format.0, shape.Flags.0)
++                    && let Some(probe) = probe_texture(host)
++                {
++                    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
++                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
++                        },
++                    };
++                    // SAFETY: a live texture and a slot of our heap.
++                    unsafe { device.CreateShaderResourceView(probe, Some(&view), at) };
++                    crate::shows::wrote(at, Some(probe), "probe texel (tint experiment)");
++                    return Ok(Some((Some(probe.clone()), 0, 2, None)));
++                }
+                 if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
+                     return Ok(None);
+                 }
+@@ -4919,18 +4939,27 @@ pub(crate) mod texture_check {
+ 
+ /// A shared gray texel for 2D texture views waiting for their uploads.
+ fn neutral_texture(host: &crate::host::Host) -> Option<&'static ID3D12Resource> {
++    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
++    TEXTURE.get_or_init(|| one_texel(host, [0x80; 4])).as_ref()
++}
++
++/// EXPERIMENT (`crate::tint::probe_view`): one magenta texel.
++fn probe_texture(host: &crate::host::Host) -> Option<&'static ID3D12Resource> {
++    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
++    TEXTURE.get_or_init(|| one_texel(host, [0xFF, 0x00, 0xFF, 0xFF])).as_ref()
++}
++
++/// A 1x1 RGBA texture holding `texel`, uploaded and waited for.
++fn one_texel(host: &crate::host::Host, texel: [u8; 4]) -> Option<ID3D12Resource> {
+     use std::mem::ManuallyDrop;
+-    use std::sync::OnceLock;
+     use windows::core::Interface;
+-
+-    static TEXTURE: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+-    TEXTURE.get_or_init(|| {
++    {
+         let device = &host.device;
+         let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Textures, 256)?;
+         // SAFETY: the upload mapping holds the texel. The copy queue and
+         // both resources stay live until the fence signals.
+         unsafe {
+-            std::ptr::write_bytes(data, 0x80, 4);
++            std::ptr::copy_nonoverlapping(texel.as_ptr(), data, 4);
+             let mut texture: Option<ID3D12Resource> = None;
+             device.CreateCommittedResource(
+                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+@@ -4990,7 +5019,7 @@ fn neutral_texture(host: &crate::host::Host) -> Option<&'static ID3D12Resource>
+             fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+             Some(texture)
+         }
+-    }).as_ref()
++    }
+ }
+ 
+ /// Zero samples decode to green in YCoCg and two-channel normals. Give
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
 index fe576dc..745eddb 100644
 --- a/crates/larp-gpu/src/lib.rs
@@ -348,10 +421,10 @@ index 44288a3..0739225 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..9359982
+index 0000000..f6950a3
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,952 @@
+@@ -0,0 +1,1009 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -388,6 +461,12 @@ index 0000000..9359982
 +//! painted over by a copy of ours recorded right after the title's: target
 +//! `g*` every one, `g<title resource address hex>` one (this run only).
 +//! Their label is `g` and the address.
++//! Draw side: shader views of the title's resource objects (whatever fills
++//! them: copies, renders, compute) can be pointed at one magenta texel
++//! instead. Target `s*` every 2D view of a texture from 64x64 to below
++//! 1280x720 that is not depth, `s<W>x<H>` every one of that size,
++//! `s<W>x<H>f<format>` of that size and DXGI format. The paint given is
++//! ignored (magenta). Each distinct size and format is logged once.
 +//! v3 adds BC2/BC4/BC5 and logs each format it can't paint once. v4 adds
 +//! BC6H (unsigned, one region) and the plain R8/A8/R8G8/R16/R16F/R16G16F/
 +//! R32F/R10G10B10A2/R16G16B16A16F formats (float ones linear).
@@ -412,6 +491,9 @@ index 0000000..9359982
 +    Hash(u64),
 +    Copied,
 +    Resource(u64),
++    Views,
++    ViewSize(u32, u32),
++    ViewExact(u32, u32, i32),
 +}
 +
 +/// What a label shows.
@@ -517,6 +599,20 @@ index 0000000..9359982
 +        let target = target.trim();
 +        let t = if target == "*" {
 +            Target::All
++        } else if target.eq_ignore_ascii_case("s*") {
++            Target::Views
++        } else if let Some(v) = target.strip_prefix('s').or_else(|| target.strip_prefix('S')) {
++            let (size, format) = match v.split_once(['f', 'F']) {
++                Some((s, f)) => (s, Some(f)),
++                None => (v, None),
++            };
++            let Some((w, h)) = size.split_once(['x', 'X']) else { continue };
++            let (Ok(w), Ok(h)) = (w.parse(), h.parse()) else { continue };
++            match format.map(str::parse) {
++                None => Target::ViewSize(w, h),
++                Some(Ok(f)) => Target::ViewExact(w, h, f),
++                Some(Err(_)) => continue,
++            }
 +        } else if target.eq_ignore_ascii_case("g*") {
 +            Target::Copied
 +        } else if let Some(g) = target.strip_prefix('g').or_else(|| target.strip_prefix('G')) {
@@ -591,6 +687,32 @@ index 0000000..9359982
 +pub(crate) fn copied_on() -> bool {
 +    static ON: OnceLock<bool> = OnceLock::new();
 +    *ON.get_or_init(|| rules().iter().any(|(t, _)| matches!(t, Target::Copied | Target::Resource(_))))
++}
++
++/// Whether a shader view of a resource object `width` x `height` in DXGI
++/// `format` (flags `flags`) is to show the probe texel instead. Logs each
++/// distinct size, format and flags once (the first 500).
++pub(crate) fn probe_view(width: u64, height: u32, format: i32, flags: i32) -> bool {
++    let rules = rules();
++    if !rules.iter().any(|(t, _)| matches!(t, Target::Views | Target::ViewSize(..) | Target::ViewExact(..))) {
++        return false;
++    }
++    let w = u32::try_from(width).unwrap_or(u32::MAX);
++    {
++        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u32, u32, i32, i32)>>> = std::sync::Mutex::new(None);
++        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++        let seen = seen.get_or_insert_with(Default::default);
++        if seen.len() < 500 && seen.insert((w, height, format, flags)) {
++            tracing::warn!("VODKA_TEXTURE_TINT: view s{w}x{height}f{format} (flags {flags:#x})");
++        }
++    }
++    let depth = matches!(format, 19 | 20 | 39 | 40 | 44 | 45 | 53 | 55);
++    rules.iter().any(|(t, _)| match *t {
++        Target::Views => !depth && (64..1280).contains(&w) && (64..720).contains(&height),
++        Target::ViewSize(tw, th) => (tw, th) == (w, height),
++        Target::ViewExact(tw, th, tf) => (tw, th, tf) == (w, height, format),
++        _ => false,
++    })
 +}
 +
 +/// Logs a GPU-copied texture the first time it is painted (the first 400).
@@ -1208,6 +1330,14 @@ index 0000000..9359982
 +            (Target::Name(0xa7c54863aebb80af), Rule::Solid([0, 255, 0])),
 +            (Target::Unnamed, Rule::Label),
 +            (Target::Texinfo(0x12345678), Rule::Solid([0, 255, 255])),
++        ]);
++        let r = parse("s*=label, s1024x512=x, s256x256f71=x, s12=x", no_file);
++        assert_eq!(r.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![Target::Views]);
++        let r = parse("s*=ff00ff, s1024x512=ff00ff, s256x256f71=ff00ff, s12=ff00ff", no_file);
++        assert_eq!(r.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![
++            Target::Views,
++            Target::ViewSize(1024, 512),
++            Target::ViewExact(256, 256, 71)
 +        ]);
 +        let r = parse("g*=label, g1f00=00ff00", no_file);
 +        assert_eq!(r, vec![(Target::Copied, Rule::Label), (Target::Resource(0x1f00), Rule::Solid([0, 255, 0]))]);
