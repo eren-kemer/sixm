@@ -291,6 +291,8 @@ fn ids(title: usize, start: usize) -> String {
 /// The pick's colours, in the runner's order.
 const PICK_COLOURS: [&str; 4] = ["magenta", "green", "cyan", "yellow"];
 
+const PICK_HELP: &str = "tex pick: find a texture by colour. tex pick [min | min-max] (sizes in px, default 128, e.g. tex pick 128-255) paints the textures on screen magenta, green, cyan or yellow; then tex pick magenta|green|cyan|yellow (m/g/c/y) for the colour your thing has, tex pick none if it has none, tex pick stop to undo";
+
 /// What a `tex pick` word asks for.
 #[derive(Debug, PartialEq)]
 enum PickWord {
@@ -634,7 +636,7 @@ pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Resu
             };
         }
         Some("pick") => {
-            return match pick_word(w.next()).ok_or(USAGE)? {
+            return match pick_word(w.next()).ok_or(PICK_HELP)? {
                 PickWord::Start(min, max) => {
                     let n = runner::pick_start(min, max)?;
                     let sizes = if max == u32::MAX {
