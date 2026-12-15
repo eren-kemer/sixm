@@ -71,8 +71,10 @@ Vodka only, for now (probes used to find billboard art, not needed for override)
 
 - Vodka (this patch): v16 plus the neutral names, without v18's part-of-a-texture painting (dropped on purpose). v16 was being built for a game test (2026-12-15).
   v17's rename has only been compile-checked here.
-- Jaxe: built on a test PC (NVIDIA) and tested in game on 2026-12-15: `tex replace` of both farm-sign IDs worked
-  (2 textures repainted each). One GPU device-removed crash (0x887A0004) in that session, not tied to a texture
-  command yet. Painting part of a texture (v18) was dropped on purpose: whole-texture replace only.
+- Jaxe: built on a test PC (NVIDIA) and tested in game on 2026-12-15 with sixm.dll 8025a7b: `tex replace`
+  (farm sign near and far), `tex clear`, `tex pick` and the `texture.*` Luau API (texdemo) all worked, with
+  no GPU crash. One earlier session had a GPU device-removed crash (0x887A0004) that didn't repeat.
+  Installing SixM in Jaxe: turn Multiplayer On in Jaxe's launcher (Off deletes `mods\sixm_host.dll` on
+  Play); a test sixm.dll goes in `mods\sixm\` with a newer date than the launcher's copy.
 - Neither runner's maintainers have been asked yet.
 
