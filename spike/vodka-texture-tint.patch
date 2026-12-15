@@ -11,7 +11,7 @@ index fe576dc..745eddb 100644
  mod bufobj;
  /// The title's freed view slots, held back from its pool while lists in flight can name them.
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..903a62c 100644
+index 4d01a3f..f53ae92 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -27,7 +27,7 @@ index 4d01a3f..903a62c 100644
          let id = b.change?;
          let cpu = r.range.cpu_read;
          let origin = (r.range.kind, r.range.shifted);
-+        let tint = crate::tint::colour(r.range.content);
++        let tint = crate::tint::colour(r.range.content, r.range.texinfo);
          let pos = r.changes.iter().position(|c| c.id == id)?;
          let c = &r.changes[pos];
          if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
@@ -164,10 +164,10 @@ index 4aa7873..702bb53 100644
      Ok(*hash.finalize().as_bytes())
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..9770f47
+index 0000000..4b7b1bb
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,805 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -192,7 +192,12 @@ index 0000000..9770f47
 +//! loaded texture (`*` stays streamed only). Their label is `n` and the hash
 +//! on two lines. A loaded texture whose name can't be read gets magenta
 +//! where a label was asked for.
-+//! v3 adds BC2/BC4/BC5 and logs each format it can't paint once.
++//! Streamed textures the front end found no file record for have no
++//! content: target `?` every one of them, `u<texinfo address hex>` one (an
++//! address: good for this run only). Their label is `u` and the address.
++//! v3 adds BC2/BC4/BC5 and logs each format it can't paint once. v4 adds
++//! BC6H (unsigned, one region) and the plain R8/A8/R8G8/R16/R16F/R16G16F/
++//! R32F/R10G10B10A2/R16G16B16A16F formats (float ones linear).
 +
 +use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 +use std::sync::{Arc, OnceLock};
@@ -208,6 +213,8 @@ index 0000000..9770f47
 +    One(u32, u32),
 +    Loaded,
 +    Name(u64),
++    Unnamed,
++    Texinfo(u64),
 +}
 +
 +/// What a label shows.
@@ -215,6 +222,7 @@ index 0000000..9770f47
 +pub(crate) enum Tag {
 +    Streamed(Content),
 +    Loaded(u64),
++    Unnamed(u64),
 +}
 +
 +/// An image, RGBA rows top to bottom.
@@ -310,6 +318,11 @@ index 0000000..9770f47
 +        let target = target.trim();
 +        let t = if target == "*" {
 +            Target::All
++        } else if target == "?" {
++            Target::Unnamed
++        } else if let Some(at) = target.strip_prefix('u').or_else(|| target.strip_prefix('U')) {
++            let Ok(a) = u64::from_str_radix(at.trim_start_matches("0x"), 16) else { continue };
++            Target::Texinfo(a)
 +        } else if target.eq_ignore_ascii_case("n*") {
 +            Target::Loaded
 +        } else if let Some(hash) = target.strip_prefix('n').or_else(|| target.strip_prefix('N')) {
@@ -340,12 +353,22 @@ index 0000000..9770f47
 +
 +/// The paint for a texture of this content, if a rule names it (the most
 +/// specific rule wins).
-+pub(crate) fn colour(content: Option<Content>) -> Option<Paint> {
++pub(crate) fn colour(content: Option<Content>, texinfo: usize) -> Option<Paint> {
 +    let rules = rules();
 +    if rules.is_empty() {
 +        return None;
 +    }
-+    let c = content?;
++    let Some(c) = content else {
++        static TOLD: std::sync::Once = std::sync::Once::new();
++        TOLD.call_once(|| tracing::warn!("VODKA_TEXTURE_TINT: a streamed texture with no file record (texinfo {texinfo:#x})"));
++        let pick = |want: Target| rules.iter().find(|(t, _)| *t == want).map(|(_, r)| r.clone());
++        let rule = pick(Target::Texinfo(texinfo as u64)).or_else(|| pick(Target::Unnamed))?;
++        return Some(match rule {
++            Rule::Solid(rgb) => Paint::Solid(rgb),
++            Rule::Label => Paint::Label(Tag::Unnamed(texinfo as u64)),
++            Rule::Image(i) => Paint::Image(i),
++        });
++    };
 +    let pick = |want: Target| rules.iter().find(|(t, _)| *t == want).map(|(_, r)| r.clone());
 +    let rule = pick(Target::One(c.path, c.index)).or_else(|| pick(Target::File(c.path))).or_else(|| pick(Target::All))?;
 +    Some(match rule {
@@ -424,6 +447,7 @@ index 0000000..9770f47
 +        'e' => [7, 4, 6, 4, 7],
 +        'f' => [7, 4, 6, 4, 4],
 +        'n' => [0, 6, 5, 5, 5],
++        'u' => [0, 5, 5, 5, 7],
 +        ':' => [0, 2, 0, 2, 0],
 +        _ => [0; 5],
 +    }
@@ -436,6 +460,7 @@ index 0000000..9770f47
 +    let lines = match tag {
 +        Tag::Streamed(c) => [format!("{:08x}:", c.path), c.index.to_string()],
 +        Tag::Loaded(n) => [format!("n{:08x}", n >> 32), format!(" {:08x}", n as u32)],
++        Tag::Unnamed(a) => [format!("u{:08x}", a >> 32), format!(" {:08x}", a as u32)],
 +    };
 +    // 9 glyph columns of 4 (3 + a gap), 2 lines of 6 rows (5 + a gap), and a margin of one.
 +    let scale = (w / (9 * 4 + 1)).min(h / (2 * 6 + 1)).max(1);
@@ -526,6 +551,95 @@ index 0000000..9770f47
 +    }
 +    out[4..8].copy_from_slice(&indices.to_le_bytes());
 +    out
++}
++
++/// An sRGB byte as linear light.
++fn linear(v: u8) -> f32 {
++    (f32::from(v) / 255.0).powf(2.2)
++}
++
++/// A float in [0, 1] as a half (no denormals).
++fn half(v: f32) -> u16 {
++    if v <= 0.0 {
++        return 0;
++    }
++    let b = v.min(65504.0).to_bits();
++    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
++    if exp <= 0 {
++        return 0;
++    }
++    (exp as u16) << 10 | ((b >> 13) & 0x3ff) as u16
++}
++
++/// One pixel in a plain (non-block) format.
++fn px_bytes(f: DXGI_FORMAT, p: [u8; 4]) -> Vec<u8> {
++    let l = ((u32::from(p[0]) * 77 + u32::from(p[1]) * 150 + u32::from(p[2]) * 29) >> 8) as u8;
++    let lin = |c: u8| half(linear(c)).to_le_bytes();
++    match f {
++        DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_A8_UNORM => vec![l],
++        DXGI_FORMAT_R8G8_UNORM => vec![l, l],
++        DXGI_FORMAT_R16_UNORM => (u16::from(l) * 257).to_le_bytes().to_vec(),
++        DXGI_FORMAT_R16_FLOAT => lin(l).to_vec(),
++        DXGI_FORMAT_R16G16_FLOAT => [lin(l), lin(l)].concat(),
++        DXGI_FORMAT_R32_FLOAT => linear(l).to_le_bytes().to_vec(),
++        DXGI_FORMAT_R10G10B10A2_UNORM => {
++            let c = |v: u8| u32::from(v) * 1023 / 255;
++            (c(p[0]) | c(p[1]) << 10 | c(p[2]) << 20 | 3 << 30).to_le_bytes().to_vec()
++        }
++        _ => [lin(p[0]), lin(p[1]), lin(p[2]), half(1.0).to_le_bytes()].concat(),
++    }
++}
++
++/// One block as BC6H unsigned mode 11 (one region, 10-bit endpoints, 4-bit
++/// weights), the colours linear.
++fn bc6_block(px: &[[u8; 4]; 16]) -> [u8; 16] {
++    // A half `h` decodes from a 10-bit endpoint q as about q * 31.
++    let q = |c: u8| (u32::from(half(linear(c))) / 31).min(1023) as i32;
++    let qs: Vec<[i32; 3]> = px.iter().map(|p| [q(p[0]), q(p[1]), q(p[2])]).collect();
++    let mut e0 = [1023i32; 3];
++    let mut e1 = [0i32; 3];
++    for p in &qs {
++        for c in 0..3 {
++            e0[c] = e0[c].min(p[c]);
++            e1[c] = e1[c].max(p[c]);
++        }
++    }
++    let span: Vec<i64> = (0..3).map(|c| i64::from(e1[c] - e0[c])).collect();
++    let len: i64 = span.iter().map(|s| s * s).sum();
++    let mut w: Vec<u32> = qs
++        .iter()
++        .map(|p| {
++            if len == 0 {
++                return 0;
++            }
++            let dot: i64 = (0..3).map(|c| i64::from(p[c] - e0[c]) * span[c]).sum();
++            ((dot * 15 + len / 2) / len).clamp(0, 15) as u32
++        })
++        .collect();
++    if w[0] >= 8 {
++        std::mem::swap(&mut e0, &mut e1);
++        for v in &mut w {
++            *v = 15 - *v;
++        }
++    }
++    let mut bits = 0u128;
++    let mut at = 0;
++    let mut put = |v: u32, n: u32| {
++        bits |= u128::from(v & ((1 << n) - 1)) << at;
++        at += n;
++    };
++    put(3, 5);
++    for c in 0..3 {
++        put(e0[c] as u32, 10);
++    }
++    for c in 0..3 {
++        put(e1[c] as u32, 10);
++    }
++    put(w[0], 3);
++    for &v in &w[1..] {
++        put(v, 4);
++    }
++    bits.to_le_bytes()
 +}
 +
 +/// BC2's alpha block: 4 bits a pixel.
@@ -624,6 +738,8 @@ index 0000000..9770f47
 +    Bc3,
 +    Bc4,
 +    Bc5,
++    Bc6,
++    Px(DXGI_FORMAT),
 +    Bc7,
 +    Rgba,
 +    Bgra,
@@ -637,6 +753,11 @@ index 0000000..9770f47
 +        DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_TYPELESS => Encoding::Bc4,
 +        DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_TYPELESS => Encoding::Bc5,
 +        DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB | DXGI_FORMAT_BC7_TYPELESS => Encoding::Bc7,
++        DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_TYPELESS => Encoding::Bc6,
++        DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_A8_UNORM | DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_FLOAT
++        | DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT => {
++            Encoding::Px(format)
++        }
 +        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_TYPELESS => Encoding::Rgba,
 +        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_TYPELESS => Encoding::Bgra,
 +        _ => return None,
@@ -654,6 +775,7 @@ index 0000000..9770f47
 +        rgba[o..o + 4].try_into().unwrap()
 +    };
 +    Some(match e {
++        Encoding::Px(f) => (0..h).map(|y| (0..w).flat_map(|x| px_bytes(f, at(x, y))).collect()).collect(),
 +        Encoding::Rgba | Encoding::Bgra => (0..h)
 +            .map(|y| {
 +                (0..w)
@@ -690,6 +812,7 @@ index 0000000..9770f47
 +                            row.extend_from_slice(&l);
 +                            row.extend_from_slice(&l);
 +                        }
++                        Encoding::Bc6 => row.extend_from_slice(&bc6_block(&px)),
 +                        _ => row.extend_from_slice(&bc7_block(&px)),
 +                    }
 +                }
@@ -754,8 +877,13 @@ index 0000000..9770f47
 +            (Target::File(0xeaf5b5ad), Rule::Label),
 +            (Target::One(0xeaf5b5ad, 12), Rule::Solid([0, 0, 255])),
 +        ]);
-+        let r = parse("n*=label, na7c54863aebb80af=00ff00, nzz=label", no_file);
-+        assert_eq!(r, vec![(Target::Loaded, Rule::Label), (Target::Name(0xa7c54863aebb80af), Rule::Solid([0, 255, 0]))]);
++        let r = parse("n*=label, na7c54863aebb80af=00ff00, nzz=label, ?=label, u12345678=00ffff", no_file);
++        assert_eq!(r, vec![
++            (Target::Loaded, Rule::Label),
++            (Target::Name(0xa7c54863aebb80af), Rule::Solid([0, 255, 0])),
++            (Target::Unnamed, Rule::Label),
++            (Target::Texinfo(0x12345678), Rule::Solid([0, 255, 255])),
++        ]);
 +    }
 +
 +    #[test]
@@ -764,6 +892,30 @@ index 0000000..9770f47
 +        assert_eq!(encode(&p, 8, 8, DXGI_FORMAT_BC4_UNORM).unwrap()[0].len(), 16);
 +        assert_eq!(encode(&p, 8, 8, DXGI_FORMAT_BC5_UNORM).unwrap()[0].len(), 32);
 +        assert_eq!(encode(&p, 8, 8, DXGI_FORMAT_BC2_UNORM).unwrap()[0].len(), 32);
++        assert_eq!(encode(&p, 8, 8, DXGI_FORMAT_BC6H_UF16).unwrap()[0].len(), 32);
++        for (f, n) in [
++            (DXGI_FORMAT_R8_UNORM, 1),
++            (DXGI_FORMAT_A8_UNORM, 1),
++            (DXGI_FORMAT_R8G8_UNORM, 2),
++            (DXGI_FORMAT_R16_UNORM, 2),
++            (DXGI_FORMAT_R16_FLOAT, 2),
++            (DXGI_FORMAT_R16G16_FLOAT, 4),
++            (DXGI_FORMAT_R32_FLOAT, 4),
++            (DXGI_FORMAT_R10G10B10A2_UNORM, 4),
++            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8),
++        ] {
++            assert_eq!(encode(&p, 4, 2, f).unwrap()[0].len(), 4 * n, "{f:?}");
++        }
++    }
++
++    #[test]
++    fn halves_and_bc6_header() {
++        assert_eq!(half(1.0), 0x3C00);
++        assert_eq!(half(0.5), 0x3800);
++        let v = u128::from_le_bytes(bc6_block(&[[255, 255, 255, 255]; 16]));
++        assert_eq!(v & 31, 3);
++        // White: endpoint about 0x3C00 / 31.
++        assert_eq!((v >> 5) & 1023, 495);
 +    }
 +
 +    #[test]
