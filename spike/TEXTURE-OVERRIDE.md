@@ -10,9 +10,8 @@ From its own exe, found by sixm.dll with `GetProcAddress`:
 
 | Export | What it does |
 |---|---|
-| `larp_texture_api_version() -> u32` | 1: override, clear and the pick. 2: also `larp_texture_override_region`. |
+| `larp_texture_api_version() -> u32` | 1: override, clear and the pick. |
 | `larp_texture_override(path, index, rgba, w, h) -> i32` | Paints texture `path:index` with an RGBA image, now and at every later upload. Returns textures repainted now, or -1. |
-| `larp_texture_override_region(path, index, rgba, w, h, x, y, rw, rh) -> i32` | Paints the image over part of the texture (x, y, rw, rh in ten-thousandths of its size), keeping the rest. Parts add up; clear removes them all. |
 | `larp_texture_clear(path, index) -> i32` | Takes an override away and gives the original texels back. 1 if there was one. |
 | `larp_texture_pick_start/range/answer/colours/left/stop` | The in-game texture finder (`tex pick`). |
 
@@ -48,7 +47,6 @@ Small hooks, per runner:
 | `<gpu>/src/mips.rs` `landed` | Take `tint::colour(content, texinfo)` with the change and pass it to the detile. |
 | `<gpu>/src/mips.rs` `detile` | Becomes `detile_tinted(.., tint)`: after each piece is detiled, `tint::fill` paints it. |
 | `<gpu>/src/mips.rs` (new) | `repaint`, `repaint_many`, `repaint_new`, `restore`, `restore_many`, `shown_now`, copies aside (`BACKUPS`, `TWINS`), `source_of`, `painted`. |
-| `<gpu>/src/mips.rs` `Op::UploadAt` + `paint_regions` | A region paint: an upload into a part of each level (`CopyTextureRegion` at x, y). `host.rs` records it next to `Op::Upload`. |
 | `<gpu>/src/mips.rs` `complete` | A copy out of a painted texture reads its copy aside (`source_of`). |
 | Runners that move textures between heaps | Leave a painted one where it is (`painted`), and copy from `source_of`. Vodka: `mips/maintenance.rs`. Jaxe has no such move. |
 
@@ -71,9 +69,10 @@ Vodka only, for now (probes used to find billboard art, not needed for override)
 
 ## Status
 
-- Vodka v17 (this patch): v16 plus the neutral names. v16 was being built for a game test (2026-12-15).
+- Vodka (this patch): v16 plus the neutral names, without v18's part-of-a-texture painting (dropped on purpose). v16 was being built for a game test (2026-12-15).
   v17's rename has only been compile-checked here.
 - Jaxe: built on a test PC (NVIDIA) and tested in game on 2026-12-15: `tex replace` of both farm-sign IDs worked
   (2 textures repainted each). One GPU device-removed crash (0x887A0004) in that session, not tied to a texture
-  command yet. Region paint (v18) added afterwards, compile-checked only.
+  command yet. Painting part of a texture (v18) was dropped on purpose: whole-texture replace only.
 - Neither runner's maintainers have been asked yet.
+
