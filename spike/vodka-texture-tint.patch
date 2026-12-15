@@ -162,12 +162,72 @@ index 4aa7873..702bb53 100644
      let mut hash = blake3::Hasher::new();
      hash.update_reader(file)?;
      Ok(*hash.finalize().as_bytes())
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index 44288a3..0739225 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -1189,6 +1189,34 @@ impl Late {
+     }
+ }
+ 
++/// EXPERIMENT (`crate::tint`): paints detiled parts of a placed texture or
++/// title-filled object over, where a rule names it.
++fn tint_parts(tiled: &[u8], runs: &[(u64, u64)], data: *mut u8, parts: &[crate::texture::Part]) {
++    if !crate::tint::placed_on() {
++        return;
++    }
++    let Some(paint) = crate::tint::colour_placed(crate::tint::placed_name(tiled, runs)) else { return };
++    for p in parts {
++        let f = p.footprint.Footprint;
++        // SAFETY: the upload memory holds every part's footprint, written by
++        // the detiling just now.
++        unsafe {
++            crate::tint::fill(
++                data,
++                p.footprint.Offset,
++                f.RowPitch,
++                f.Width,
++                f.Height,
++                p.rows,
++                f.Depth,
++                u64::from(f.RowPitch),
++                f.Format,
++                &paint,
++            );
++        }
++    }
++}
++
+ /// Reads and detiles `late`'s bytes unless done or of no use any more.
+ /// `by_drain`: a drain reads what the texture thread has not reached; the
+ /// texture thread leaves an upload over the upload bound to the drain.
+@@ -1242,7 +1270,11 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
+         if check_on() {
+             hash = Some(hash_runs(tiled, &late.shape.runs));
+         }
+-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
++        let ok = crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts);
++        if ok {
++            tint_parts(tiled, &late.shape.runs, at, &f.parts);
++        }
++        ok
+     });
+     let counted = if by_drain { 0 } else { f.total };
+     if !matches!(*late.state(), Bytes::Reading) {
+@@ -4053,6 +4085,7 @@ fn feed_made(
+                 }
+                 continue;
+             }
++            tint_parts(&tiled[..layout.size as usize], &runs, data, &f.parts);
+             let copies = f
+                 .parts
+                 .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..4b7b1bb
+index 0000000..45ce341
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,805 @@
+@@ -0,0 +1,861 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -195,6 +255,10 @@ index 0000000..4b7b1bb
 +//! Streamed textures the front end found no file record for have no
 +//! content: target `?` every one of them, `u<texinfo address hex>` one (an
 +//! address: good for this run only). Their label is `u` and the address.
++//! Textures the title places in memory and views itself, and texture
++//! objects it fills (`crate::texevents`: neither streamed nor loaded) are
++//! named by a hash of their first tiled bytes: target `h<hash hex>` one, `h*`
++//! every one. Their label is `h` and the hash.
 +//! v3 adds BC2/BC4/BC5 and logs each format it can't paint once. v4 adds
 +//! BC6H (unsigned, one region) and the plain R8/A8/R8G8/R16/R16F/R16G16F/
 +//! R32F/R10G10B10A2/R16G16B16A16F formats (float ones linear).
@@ -215,6 +279,8 @@ index 0000000..4b7b1bb
 +    Name(u64),
 +    Unnamed,
 +    Texinfo(u64),
++    Placed,
++    Hash(u64),
 +}
 +
 +/// What a label shows.
@@ -223,6 +289,7 @@ index 0000000..4b7b1bb
 +    Streamed(Content),
 +    Loaded(u64),
 +    Unnamed(u64),
++    Placed(u64),
 +}
 +
 +/// An image, RGBA rows top to bottom.
@@ -318,6 +385,11 @@ index 0000000..4b7b1bb
 +        let target = target.trim();
 +        let t = if target == "*" {
 +            Target::All
++        } else if target.eq_ignore_ascii_case("h*") {
++            Target::Placed
++        } else if let Some(h) = target.strip_prefix('h').or_else(|| target.strip_prefix('H')) {
++            let Ok(n) = u64::from_str_radix(h.trim_start_matches("0x"), 16) else { continue };
++            Target::Hash(n)
 +        } else if target == "?" {
 +            Target::Unnamed
 +        } else if let Some(at) = target.strip_prefix('u').or_else(|| target.strip_prefix('U')) {
@@ -374,6 +446,44 @@ index 0000000..4b7b1bb
 +    Some(match rule {
 +        Rule::Solid(rgb) => Paint::Solid(rgb),
 +        Rule::Label => Paint::Label(Tag::Streamed(c)),
++        Rule::Image(i) => Paint::Image(i),
++    })
++}
++
++/// Whether any rule is for placed textures (`h*`, `h<hash>`).
++pub(crate) fn placed_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| rules().iter().any(|(t, _)| matches!(t, Target::Placed | Target::Hash(_))))
++}
++
++/// The name of a placed texture: a hash of its first tiled bytes (at most
++/// 64 KiB of the runs read) and its size.
++pub(crate) fn placed_name(tiled: &[u8], runs: &[(u64, u64)]) -> u64 {
++    let mut h = blake3::Hasher::new();
++    h.update(&(tiled.len() as u64).to_le_bytes());
++    let mut left = 64 * 1024usize;
++    for &(at, len) in runs {
++        if left == 0 {
++            break;
++        }
++        let at = at as usize;
++        let n = (len as usize).min(left);
++        if let Some(b) = tiled.get(at..at + n) {
++            h.update(b);
++            left -= n;
++        }
++    }
++    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
++}
++
++/// The paint for a placed texture named `name`: `h<hash>` before `h*`.
++pub(crate) fn colour_placed(name: u64) -> Option<Paint> {
++    let rules = rules();
++    let pick = |want: Target| rules.iter().find(|(t, _)| *t == want).map(|(_, r)| r.clone());
++    let rule = pick(Target::Hash(name)).or_else(|| pick(Target::Placed))?;
++    Some(match rule {
++        Rule::Solid(rgb) => Paint::Solid(rgb),
++        Rule::Label => Paint::Label(Tag::Placed(name)),
 +        Rule::Image(i) => Paint::Image(i),
 +    })
 +}
@@ -448,6 +558,7 @@ index 0000000..4b7b1bb
 +        'f' => [7, 4, 6, 4, 4],
 +        'n' => [0, 6, 5, 5, 5],
 +        'u' => [0, 5, 5, 5, 7],
++        'h' => [4, 4, 6, 5, 5],
 +        ':' => [0, 2, 0, 2, 0],
 +        _ => [0; 5],
 +    }
@@ -461,6 +572,7 @@ index 0000000..4b7b1bb
 +        Tag::Streamed(c) => [format!("{:08x}:", c.path), c.index.to_string()],
 +        Tag::Loaded(n) => [format!("n{:08x}", n >> 32), format!(" {:08x}", n as u32)],
 +        Tag::Unnamed(a) => [format!("u{:08x}", a >> 32), format!(" {:08x}", a as u32)],
++        Tag::Placed(n) => [format!("h{:08x}", n >> 32), format!(" {:08x}", n as u32)],
 +    };
 +    // 9 glyph columns of 4 (3 + a gap), 2 lines of 6 rows (5 + a gap), and a margin of one.
 +    let scale = (w / (9 * 4 + 1)).min(h / (2 * 6 + 1)).max(1);
@@ -884,6 +996,10 @@ index 0000000..4b7b1bb
 +            (Target::Unnamed, Rule::Label),
 +            (Target::Texinfo(0x12345678), Rule::Solid([0, 255, 255])),
 +        ]);
++        let r = parse("h*=label, h00ff=ff0000", no_file);
++        assert_eq!(r, vec![(Target::Placed, Rule::Label), (Target::Hash(0xff), Rule::Solid([255, 0, 0]))]);
++        assert_ne!(placed_name(&[1, 2, 3, 4], &[(0, 4)]), placed_name(&[1, 2, 3, 5], &[(0, 4)]));
++        assert_eq!(placed_name(&[1, 2, 3, 4], &[(0, 2)]), placed_name(&[1, 2, 9, 9], &[(0, 2)]));
 +    }
 +
 +    #[test]
