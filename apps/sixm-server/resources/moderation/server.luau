@@ -1,6 +1,5 @@
 --!strict
 -- No client event invokes these actions.
-local next_at: { [number]: number } = {}
 
 local function message(args: { string }): string?
 	local text = table.concat(args, " ")
@@ -28,31 +27,20 @@ register_command("announce", function(src, args)
 	if not is_admin(src) then
 		return reject(src, "only an admin may announce")
 	end
-	local at = now()
-	if at < (next_at[src] or 0) then
-		return reject(src, "Please wait a moment before announcing again.")
-	end
 	local text = message(args)
 	if not text then
 		return reject(src, "usage: /announce <message, 1-160 characters>")
 	end
-	next_at[src] = at + 5
 	print("announce #" .. src .. ": broadcast")
 	net.emit(-1, "chat:add", { kind = "server", text = "An admin: " .. text })
 end, { restricted = true, help = "public notice: /announce <message>", usage = "/announce <message>",
-	details = { "message: 1 to 160 characters, shown to everyone as from an admin; one every 5 seconds" } })
+	details = { "message: 1 to 160 characters, shown to everyone as from an admin" } })
 
-on("player_left", function(p)
-	next_at[p.id] = nil
-end)
-
+-- Admins never wait between commands; a player waits a second between
+-- invitations they accept.
 local ready = {}
 local function run(src, action, id, reason, ticket)
 	if not is_admin(src) then return end
-	if src ~= 0 and now() < (ready[src] or 0) then
-		return notice(src, "Please wait a moment before trying again.")
-	end
-	if src ~= 0 then ready[src] = now() + 1 end
 	local result = moderate(src, action, id, reason, ticket)
 	if src == 0 then print(result) elseif result ~= "" then notice(src, result) end
 end
@@ -115,9 +103,12 @@ register_command("unban", function(src, args) number(src, args, "unban") end,
 local function movement(src, args, action)
 	local accept = action == "acceptbring"
 	if src == 0 then return print("Use this command in Free Roam.") end
-	if not accept and not is_admin(src) then return end
-	if now() < (ready[src] or 0) then return notice(src, "Please wait a moment before trying again.") end
-	ready[src] = now() + 1
+	local admin = is_admin(src)
+	if not accept and not admin then return end
+	if not admin then
+		if now() < (ready[src] or 0) then return notice(src, "Please wait a moment before trying again.") end
+		ready[src] = now() + 1
+	end
 	local id = tonumber(string.match(args[1] or "", "^#(%d+)$") or "")
 	if not id or id < 1 or id > 4294967295 or #args ~= (if accept then 2 else 1)
 		or (accept and not string.match(args[2], "^%d+$")) then
@@ -178,9 +169,9 @@ register_command("move", function(src, args)
 	if src == 0 then return print("Use this command in Free Roam.") end
 	if moves ~= "admin" then return notice(src, "This server has turned off moving other players.") end
 	if not is_admin(src) then return notice(src, "Only an admin can move other players.") end
-	if now() < (ready[src] or 0) then return notice(src, "Please wait a moment before trying again.") end
-	ready[src] = now() + 1
-	if #args ~= 2 then return notice(src, "Use /move <who> <to>, e.g. /move #5 @s.") end
+	-- `--force` last: other admins are moved too.
+	local force = #args == 3 and string.lower(args[3]) == "--force"
+	if #args ~= 2 and not force then return notice(src, "Use /move <who> <to> [--force], e.g. /move #5 @s.") end
 	local from, target = string.lower(args[1]), string.lower(args[2])
 	if from == "@s" then return notice(src, "You can't move yourself with /move. Use /tp to visit.") end
 	if target == "@a" then return notice(src, "Choose just one destination player.") end
@@ -188,7 +179,7 @@ register_command("move", function(src, args)
 	if not to then return notice(src, where or "Nowhere to go.") end
 	local dest = to[1]
 	if from == "@a" then
-		local reply = moderate(src, "tp_group", dest.id, "")
+		local reply = moderate(src, "tp_group", dest.id, if force then "force" else "")
 		if reply == "Group move queued; arrival is not confirmed." then set_timeout(500, step_group) end
 		return notice(src, reply)
 	end
@@ -196,11 +187,12 @@ register_command("move", function(src, args)
 	if not who then return notice(src, why or "Nobody to move.") end
 	if who[1].id == src then return notice(src, "That selects you. Use /tp to visit.") end
 	if who[1].id == dest.id then return notice(src, "That's the same player.") end
-	notice(src, moderate(src, "tp", who[1].id, tostring(dest.id)))
+	notice(src, moderate(src, "tp", who[1].id, tostring(dest.id) .. (if force then " force" else "")))
 end, {restricted=true, help="Request to move other players",
-	usage="/move <who> <to>",
+	usage="/move <who> <to> [--force]",
 	details={"who: #id, @p (nearest), @r (someone else) or @a (everyone else except admins)",
-		"to: #id, @s (you), @p or @r, e.g. /move @a @s"}})
+		"to: #id, @s (you), @p or @r, e.g. /move @a @s",
+		"--force: move other admins too, e.g. /move @a @s --force"}})
 
 register_command("goto", function(s,a) movement(s,a,"goto") end, {restricted=true, help="Visit a player: /goto #id",
 	usage="/goto #id", details={"#id: the player to go to, from /players; they are told"}})
