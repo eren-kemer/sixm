@@ -281,7 +281,8 @@ mod tests {
             farm,
             Ids(vec![
                 ((0xd007_8bc8, 12116), "near"),
-                ((0xe923_6582, 14228), "far")
+                ((0xe923_6582, 14228), "far"),
+                ((0x39a6_8302, 2604), "far")
             ])
         );
         assert!(target_text("sign:nope").is_err());
