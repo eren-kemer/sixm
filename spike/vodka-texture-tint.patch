@@ -10,6 +10,107 @@ index fe576dc..745eddb 100644
  mod detile_gpu;
  mod bufobj;
  /// The title's freed view slots, held back from its pool while lists in flight can name them.
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 5551f51..55a68e1 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1373,6 +1373,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+         list.bump_indirect_epoch();
+         // SAFETY: an open list and live textures.
+         unsafe { list.list.CopyResource(to, from) };
++        tint_copied(list, to, dst, None);
+     } else if let (Some((to, a)), Some((from, b))) = (
+         crate::resource::buffer_bytes(dst),
+         crate::resource::buffer_bytes(src),
+@@ -1541,6 +1542,88 @@ extern "system" fn copy_texture_region(
+             host_box,
+         )
+     };
++    if dst.kind == 0 {
++        // SAFETY: type 0 locations name a subresource index first.
++        let sub = unsafe { *(&raw const dst.footprint).cast::<u32>() };
++        tint_copied(list, to, dst.resource, Some(sub));
++    }
++}
++
++/// EXPERIMENT (`crate::tint`): after the title's copy into `to` (the
++/// title's resource `title`), a copy of ours writes the paint a rule names
++/// over the subresource copied (`sub`; none: every one). Textures with a
++/// render, depth or unordered-access flag are left alone.
++fn tint_copied(
++    list: &crate::host::HostList,
++    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++    title: This,
++    sub: Option<u32>,
++) {
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::core::Interface;
++    if !crate::tint::copied_on() {
++        return;
++    }
++    let Some(paint) = crate::tint::colour_copied(title as usize as u64) else { return };
++    let Some(host) = crate::host::host() else { return };
++    // SAFETY: a live texture.
++    let desc = unsafe { to.GetDesc() };
++    let skip = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (desc.Flags.0 & skip.0) != 0 {
++        return;
++    }
++    let all = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++    let (first, count) = match sub {
++        Some(s) if s < all => (s, 1),
++        Some(_) => return,
++        None => (0, all.min(64)),
++    };
++    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
++    let mut rows = vec![0u32; count as usize];
++    let mut row_bytes = vec![0u64; count as usize];
++    let mut total = 0u64;
++    // SAFETY: a plain query into our arrays of `count` entries.
++    unsafe {
++        host.device.GetCopyableFootprints(
++            &desc,
++            first,
++            count,
++            0,
++            Some(footprints.as_mut_ptr()),
++            Some(rows.as_mut_ptr()),
++            Some(row_bytes.as_mut_ptr()),
++            Some(&mut total),
++        );
++    }
++    if total == 0 || total > 64 << 20 {
++        return;
++    }
++    let Some((buffer, data)) = list.upload(host, total) else { return };
++    for (i, f) in footprints.iter().enumerate() {
++        let fp = f.Footprint;
++        // SAFETY: the upload buffer holds `total` bytes, every footprint.
++        unsafe {
++            crate::tint::fill(data, f.Offset, fp.RowPitch, fp.Width, fp.Height, rows[i], fp.Depth, row_bytes[i], fp.Format, &paint);
++        }
++    }
++    for (i, f) in footprints.iter().enumerate() {
++        let dst = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: std::mem::ManuallyDrop::new(Some(to.clone())),
++            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: first + i as u32 },
++        };
++        let src = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
++            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *f },
++        };
++        // SAFETY: an open list; `to` is in the copy-dest state for the
++        // title's copy just recorded; the buffer is the list's until reset.
++        unsafe { list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
++        drop(std::mem::ManuallyDrop::into_inner(dst.pResource));
++        drop(std::mem::ManuallyDrop::into_inner(src.pResource));
++    }
++    let _ = buffer.as_raw();
+ }
+ 
+ /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
 index 4d01a3f..f53ae92 100644
 --- a/crates/larp-gpu/src/mips.rs
@@ -224,10 +325,10 @@ index 44288a3..0739225 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..45ce341
+index 0000000..286dd2f
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,861 @@
+@@ -0,0 +1,896 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -259,6 +360,11 @@ index 0000000..45ce341
 +//! objects it fills (`crate::texevents`: neither streamed nor loaded) are
 +//! named by a hash of their first tiled bytes: target `h<hash hex>` one, `h*`
 +//! every one. Their label is `h` and the hash.
++//! Textures the title's GPU writes by a copy (`crate::list` copy_resource,
++//! copy_texture_region; no render, depth or unordered-access flag) are
++//! painted over by a copy of ours recorded right after the title's: target
++//! `g*` every one, `g<title resource address hex>` one (this run only).
++//! Their label is `g` and the address.
 +//! v3 adds BC2/BC4/BC5 and logs each format it can't paint once. v4 adds
 +//! BC6H (unsigned, one region) and the plain R8/A8/R8G8/R16/R16F/R16G16F/
 +//! R32F/R10G10B10A2/R16G16B16A16F formats (float ones linear).
@@ -281,6 +387,8 @@ index 0000000..45ce341
 +    Texinfo(u64),
 +    Placed,
 +    Hash(u64),
++    Copied,
++    Resource(u64),
 +}
 +
 +/// What a label shows.
@@ -290,6 +398,7 @@ index 0000000..45ce341
 +    Loaded(u64),
 +    Unnamed(u64),
 +    Placed(u64),
++    Copied(u64),
 +}
 +
 +/// An image, RGBA rows top to bottom.
@@ -385,6 +494,11 @@ index 0000000..45ce341
 +        let target = target.trim();
 +        let t = if target == "*" {
 +            Target::All
++        } else if target.eq_ignore_ascii_case("g*") {
++            Target::Copied
++        } else if let Some(g) = target.strip_prefix('g').or_else(|| target.strip_prefix('G')) {
++            let Ok(n) = u64::from_str_radix(g.trim_start_matches("0x"), 16) else { continue };
++            Target::Resource(n)
 +        } else if target.eq_ignore_ascii_case("h*") {
 +            Target::Placed
 +        } else if let Some(h) = target.strip_prefix('h').or_else(|| target.strip_prefix('H')) {
@@ -446,6 +560,24 @@ index 0000000..45ce341
 +    Some(match rule {
 +        Rule::Solid(rgb) => Paint::Solid(rgb),
 +        Rule::Label => Paint::Label(Tag::Streamed(c)),
++        Rule::Image(i) => Paint::Image(i),
++    })
++}
++
++/// Whether any rule is for GPU-copied textures (`g*`, `g<address>`).
++pub(crate) fn copied_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| rules().iter().any(|(t, _)| matches!(t, Target::Copied | Target::Resource(_))))
++}
++
++/// The paint for a GPU-copied texture, the title's resource at `resource`.
++pub(crate) fn colour_copied(resource: u64) -> Option<Paint> {
++    let rules = rules();
++    let pick = |want: Target| rules.iter().find(|(t, _)| *t == want).map(|(_, r)| r.clone());
++    let rule = pick(Target::Resource(resource)).or_else(|| pick(Target::Copied))?;
++    Some(match rule {
++        Rule::Solid(rgb) => Paint::Solid(rgb),
++        Rule::Label => Paint::Label(Tag::Copied(resource)),
 +        Rule::Image(i) => Paint::Image(i),
 +    })
 +}
@@ -559,6 +691,7 @@ index 0000000..45ce341
 +        'n' => [0, 6, 5, 5, 5],
 +        'u' => [0, 5, 5, 5, 7],
 +        'h' => [4, 4, 6, 5, 5],
++        'g' => [7, 4, 5, 5, 7],
 +        ':' => [0, 2, 0, 2, 0],
 +        _ => [0; 5],
 +    }
@@ -573,6 +706,7 @@ index 0000000..45ce341
 +        Tag::Loaded(n) => [format!("n{:08x}", n >> 32), format!(" {:08x}", n as u32)],
 +        Tag::Unnamed(a) => [format!("u{:08x}", a >> 32), format!(" {:08x}", a as u32)],
 +        Tag::Placed(n) => [format!("h{:08x}", n >> 32), format!(" {:08x}", n as u32)],
++        Tag::Copied(n) => [format!("g{:08x}", n >> 32), format!(" {:08x}", n as u32)],
 +    };
 +    // 9 glyph columns of 4 (3 + a gap), 2 lines of 6 rows (5 + a gap), and a margin of one.
 +    let scale = (w / (9 * 4 + 1)).min(h / (2 * 6 + 1)).max(1);
@@ -996,6 +1130,8 @@ index 0000000..45ce341
 +            (Target::Unnamed, Rule::Label),
 +            (Target::Texinfo(0x12345678), Rule::Solid([0, 255, 255])),
 +        ]);
++        let r = parse("g*=label, g1f00=00ff00", no_file);
++        assert_eq!(r, vec![(Target::Copied, Rule::Label), (Target::Resource(0x1f00), Rule::Solid([0, 255, 0]))]);
 +        let r = parse("h*=label, h00ff=ff0000", no_file);
 +        assert_eq!(r, vec![(Target::Placed, Rule::Label), (Target::Hash(0xff), Rule::Solid([255, 0, 0]))]);
 +        assert_ne!(placed_name(&[1, 2, 3, 4], &[(0, 4)]), placed_name(&[1, 2, 3, 5], &[(0, 4)]));
