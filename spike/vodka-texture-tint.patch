@@ -328,7 +328,7 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..93be950 100644
+index 4d01a3f..63f49e6 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -373,7 +373,7 @@ index 4d01a3f..93be950 100644
              if d.upload.is_some() || !d.gpu.is_empty() {
                  made_ahead(&hosted);
              }
-@@ -1922,6 +1923,183 @@ fn relocated(
+@@ -1922,6 +1923,184 @@ fn relocated(
      r
  }
  
@@ -389,8 +389,8 @@ index 4d01a3f..93be950 100644
 +    let wanted: HashSet<Content> = paints.iter().map(|(c, _)| *c).collect();
 +    let mut card = on_card(&wanted);
 +    let mut ops = Vec::new();
-+    let mut backups = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
-+    let backups = backups.get_or_insert_with(Default::default);
++    let mut guard = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
++    let backups = guard.get_or_insert_with(Default::default);
 +    for (content, paint) in paints {
 +        let shown = card.remove(content).unwrap_or_default();
 +        let backups = backups.entry((content.path, content.index)).or_default();
@@ -430,7 +430,7 @@ index 4d01a3f..93be950 100644
 +            ops.push(Op::Upload { into: hosted, buffer, copies });
 +        }
 +    }
-+    drop(backups);
++    drop(guard);
 +    let n = ops.iter().filter(|o| matches!(o, Op::Upload { .. })).count();
 +    queue(ops);
 +    n
@@ -522,7 +522,8 @@ index 4d01a3f..93be950 100644
 +    let old: Vec<(std::time::Instant, Arc<Hosted>)>;
 +    {
 +        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-+        let keep = retired.split_off(retired.partition_point(|(at, _)| now.duration_since(*at) >= RETIRE_FOR));
++        let cut = retired.partition_point(|(at, _)| now.duration_since(*at) >= RETIRE_FOR);
++        let keep = retired.split_off(cut);
 +        old = std::mem::replace(&mut *retired, keep);
 +        for (hosted, twin) in taken {
 +            let desc = hosted.desc();
@@ -557,7 +558,7 @@ index 4d01a3f..93be950 100644
  /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
  /// range's image from `offset` (`bytes`) into upload memory, as uploads into
  /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
-@@ -1934,8 +2112,11 @@ fn relocated(
+@@ -1934,8 +2113,11 @@ fn relocated(
  /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
  /// The bytes detiled are counted in `count`. With `hashes`, each piece
  /// detiled is hashed ([`Detiled::hashes`]).
@@ -570,7 +571,7 @@ index 4d01a3f..93be950 100644
      shape: &Shape,
      hosted: &Arc<Hosted>,
      new: (u32, u32),
-@@ -1946,6 +2127,7 @@ fn detile(
+@@ -1946,6 +2128,7 @@ fn detile(
      count: usize,
      hashes: bool,
      gpu: bool,
@@ -578,7 +579,7 @@ index 4d01a3f..93be950 100644
  ) -> Detiled {
      let _zone = larp_tracy::zone!("mips: detile a read");
      let mut d = Detiled {
-@@ -2068,6 +2250,24 @@ fn detile(
+@@ -2068,6 +2251,24 @@ fn detile(
              continue;
          }
          for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -603,7 +604,7 @@ index 4d01a3f..93be950 100644
              d.done.push((level, slice));
              if hashes {
                  // SAFETY: the upload memory holds the footprint, written by
-@@ -3270,7 +3470,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
+@@ -3270,7 +3471,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
  fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
      let layout = shape.layout();
      let mips = layout.desc.mips;
