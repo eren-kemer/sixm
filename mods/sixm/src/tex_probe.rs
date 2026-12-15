@@ -331,7 +331,7 @@ fn pick_line(left: i32) -> Result<String, String> {
     }
     let k = runner::pick_colours()?.clamp(1, 4) as usize;
     let mut line = format!(
-        "{left} textures left in {}. Look at the thing, then tex pick <colour>, or tex pick none if it has none of them",
+        "{left} textures left in {} (painting takes a second or two). Look at the thing, then tex pick <colour>, or tex pick none if it has none of them",
         PICK_COLOURS[..k].join("/")
     );
     if left <= 8 {

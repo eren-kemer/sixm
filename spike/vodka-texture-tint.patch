@@ -328,7 +328,7 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..63f49e6 100644
+index 4d01a3f..573a011 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -373,7 +373,7 @@ index 4d01a3f..63f49e6 100644
              if d.upload.is_some() || !d.gpu.is_empty() {
                  made_ahead(&hosted);
              }
-@@ -1922,6 +1923,184 @@ fn relocated(
+@@ -1922,6 +1923,201 @@ fn relocated(
      r
  }
  
@@ -382,6 +382,19 @@ index 4d01a3f..63f49e6 100644
 +/// ahead of the next submission. The number of textures queued.
 +pub(crate) fn repaint(content: Content, paint: &crate::tint::Paint) -> usize {
 +    repaint_many(&[(content, paint.clone())])
++}
++
++/// Subresources of a texture of description `d`: a volume's depth is no
++/// array (v12 copied "slices" of volumes that are none).
++fn subresources(d: &D3D12_RESOURCE_DESC) -> u32 {
++    let arrays = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize.max(1)) };
++    u32::from(d.MipLevels.max(1)) * arrays
++}
++
++/// A texture the live paints may write and copy aside: one this encodes,
++/// a plain 2D texture (no samples, no planes beyond one).
++fn repaintable(d: &D3D12_RESOURCE_DESC) -> bool {
++    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count <= 1 && crate::tint::paintable(d.Format) && subresources(d) <= 64
 +}
 +
 +/// [`repaint`] of many contents, the card looked through once.
@@ -395,19 +408,21 @@ index 4d01a3f..63f49e6 100644
 +        let shown = card.remove(content).unwrap_or_default();
 +        let backups = backups.entry((content.path, content.index)).or_default();
 +        for hosted in shown {
++            if !repaintable(hosted.desc()) {
++                continue;
++            }
 +            // The title's texels first, for a clear ([`restore`]).
 +            if !backups.iter().any(|(h, _)| Arc::ptr_eq(h, &hosted)) {
 +                let twin = hosted.twin();
-+                let desc = hosted.desc();
-+                let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++                let subs = subresources(hosted.desc());
 +                ops.push(Op::Copy { from: hosted.clone(), into: twin.clone(), subresources: (0..subs).map(|s| (s, s)).collect() });
 +                backups.push((hosted.clone(), twin));
 +            }
 +            let desc = *hosted.desc();
-+            let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++            let subs = subresources(&desc);
 +            let mut parts = Vec::new();
 +            let mut total = 0u64;
-+            for sub in 0..subs.min(64) {
++            for sub in 0..subs {
 +                let Some((mut f, rows, row_bytes, n)) = footprint(&desc, sub) else { continue };
 +                total = total.next_multiple_of(PLACEMENT);
 +                f.Offset = total;
@@ -430,9 +445,10 @@ index 4d01a3f..63f49e6 100644
 +            ops.push(Op::Upload { into: hosted, buffer, copies });
 +        }
 +    }
-+    drop(guard);
 +    let n = ops.iter().filter(|o| matches!(o, Op::Upload { .. })).count();
++    // Queued under the lock: a restore taking these copies queues after.
 +    queue(ops);
++    drop(guard);
 +    n
 +}
 +
@@ -479,6 +495,8 @@ index 4d01a3f..63f49e6 100644
 +            if let Some(c) = r.range.content
 +                && let Some((_, _, hosted)) = &r.shown
 +                && hosted.ready()
++                && repaintable(hosted.desc())
++                && crate::tint::colour_format(hosted.desc().Format)
 +                && hosted.desc().Width.max(u64::from(hosted.desc().Height)) >= u64::from(min)
 +            {
 +                out.insert(c);
@@ -507,18 +525,17 @@ index 4d01a3f..63f49e6 100644
 +
 +/// [`restore`] of many contents.
 +pub(crate) fn restore_many(contents: &[Content]) -> usize {
++    // Held to the queueing: a repaint's copies aside are queued before.
++    let mut b = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
 +    let mut taken = Vec::new();
-+    {
-+        let mut b = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
-+        if let Some(b) = b.as_mut() {
-+            for c in contents {
-+                taken.extend(b.remove(&(c.path, c.index)).unwrap_or_default());
-+            }
++    if let Some(b) = b.as_mut() {
++        for c in contents {
++            taken.extend(b.remove(&(c.path, c.index)).unwrap_or_default());
 +        }
 +    }
 +    let mut ops = Vec::new();
 +    let now = std::time::Instant::now();
-+    // Old copies go after the lock is let go (COM releases can enter the driver).
++    // Old copies go after the locks are let go (COM releases can enter the driver).
 +    let old: Vec<(std::time::Instant, Arc<Hosted>)>;
 +    {
 +        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -526,15 +543,15 @@ index 4d01a3f..63f49e6 100644
 +        let keep = retired.split_off(cut);
 +        old = std::mem::replace(&mut *retired, keep);
 +        for (hosted, twin) in taken {
-+            let desc = hosted.desc();
-+            let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++            let subs = subresources(hosted.desc());
 +            ops.push(Op::Copy { from: twin.clone(), into: hosted, subresources: (0..subs).map(|s| (s, s)).collect() });
 +            retired.push((now, twin));
 +        }
 +    }
-+    drop(old);
 +    let n = ops.len();
 +    queue(ops);
++    drop(b);
++    drop(old);
 +    n
 +}
 +
@@ -558,7 +575,7 @@ index 4d01a3f..63f49e6 100644
  /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
  /// range's image from `offset` (`bytes`) into upload memory, as uploads into
  /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
-@@ -1934,8 +2113,11 @@ fn relocated(
+@@ -1934,8 +2130,11 @@ fn relocated(
  /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
  /// The bytes detiled are counted in `count`. With `hashes`, each piece
  /// detiled is hashed ([`Detiled::hashes`]).
@@ -571,7 +588,7 @@ index 4d01a3f..63f49e6 100644
      shape: &Shape,
      hosted: &Arc<Hosted>,
      new: (u32, u32),
-@@ -1946,6 +2128,7 @@ fn detile(
+@@ -1946,6 +2145,7 @@ fn detile(
      count: usize,
      hashes: bool,
      gpu: bool,
@@ -579,7 +596,7 @@ index 4d01a3f..63f49e6 100644
  ) -> Detiled {
      let _zone = larp_tracy::zone!("mips: detile a read");
      let mut d = Detiled {
-@@ -2068,6 +2251,24 @@ fn detile(
+@@ -2068,6 +2268,24 @@ fn detile(
              continue;
          }
          for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -604,7 +621,7 @@ index 4d01a3f..63f49e6 100644
              d.done.push((level, slice));
              if hashes {
                  // SAFETY: the upload memory holds the footprint, written by
-@@ -3270,7 +3471,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
+@@ -3270,7 +3488,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
  fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
      let layout = shape.layout();
      let mips = layout.desc.mips;
@@ -715,10 +732,10 @@ index 44288a3..3330479 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..d55f18f
+index 0000000..463ccae
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1191 @@
+@@ -0,0 +1,1241 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -881,8 +898,17 @@ index 0000000..d55f18f
 +static PICK: std::sync::Mutex<Option<Pick>> = std::sync::Mutex::new(None);
 +/// Magenta, green, cyan, yellow.
 +pub const PICK_COLOURS: [[u8; 3]; 4] = [[255, 0, 255], [0, 255, 0], [0, 255, 255], [255, 255, 0]];
-+/// More than this is too much to paint at once: a larger `min`.
-+const PICK_MOST: usize = 12_000;
++/// More than this is too much to paint (and copy aside): a larger `min`.
++const PICK_MOST: usize = 4_000;
++/// Textures painted per batch, and the wait between batches, so that no
++/// one submission carries thousands of copies (v12 lost the device so).
++const PICK_BATCH: usize = 128;
++const PICK_GAP: std::time::Duration = std::time::Duration::from_millis(40);
++/// The pick's painting: a step's batches run on a thread while this is the
++/// step's number; a newer step or an end stops them.
++static PICK_STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++/// Held by a batch, and by a give-back, so none runs between the two.
++static PAINTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 +
 +/// Splits `left` into colour groups, round the list (so neighbours in a
 +/// file, often a model's set, land in different colours).
@@ -895,21 +921,50 @@ index 0000000..d55f18f
 +    g
 +}
 +
++/// Paints the groups: later uploads at once (the live paints), the textures
++/// on the card in batches on a thread. The textures to paint.
 +fn paint_groups(groups: &[Vec<Content>]) -> usize {
-+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
-+    let live = live.get_or_insert_with(Default::default);
 +    let mut all = Vec::new();
-+    for (g, cs) in groups.iter().enumerate() {
-+        for c in cs {
-+            let paint = Paint::Solid(PICK_COLOURS[g]);
-+            live.insert((c.path, c.index), paint.clone());
-+            all.push((*c, paint));
++    {
++        let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
++        let live = live.get_or_insert_with(Default::default);
++        for (g, cs) in groups.iter().enumerate() {
++            for c in cs {
++                let paint = Paint::Solid(PICK_COLOURS[g]);
++                live.insert((c.path, c.index), paint.clone());
++                all.push((*c, paint));
++            }
 +        }
 +    }
-+    crate::mips::repaint_many(&all)
++    // Neighbours in the list are in different colours: batches mix them.
++    let n = all.len();
++    let step = PICK_STEP.load(std::sync::atomic::Ordering::SeqCst);
++    let run = move || {
++        let mut painted = 0;
++        for batch in all.chunks(PICK_BATCH) {
++            {
++                let _held = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
++                if PICK_STEP.load(std::sync::atomic::Ordering::SeqCst) != step {
++                    return;
++                }
++                painted += crate::mips::repaint_many(batch);
++            }
++            std::thread::sleep(PICK_GAP);
++        }
++        tracing::warn!("VODKA_TEXTURE_TINT: pick painted {painted} on the card");
++    };
++    if cfg!(test) {
++        run();
++    } else {
++        let _ = std::thread::Builder::new().name("vodka-pick".into()).spawn(run);
++    }
++    n
 +}
 +
++/// Stops the batches still to come and gives `cs` their texels back.
 +fn give_back(cs: &[Content]) -> usize {
++    PICK_STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++    let _held = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
 +    if let Some(live) = LIVE.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
 +        for c in cs {
 +            live.remove(&(c.path, c.index));
@@ -931,8 +986,9 @@ index 0000000..d55f18f
 +        return Err(left.len());
 +    }
 +    let groups = groups(&left);
++    PICK_STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 +    let n = paint_groups(&groups);
-+    tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures (min {min}), {n} on the card painted", left.len());
++    tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures (min {min}), {n} being painted", left.len());
 +    let count = left.len();
 +    *PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pick { groups, left });
 +    Ok(count)
@@ -958,7 +1014,7 @@ index 0000000..d55f18f
 +    drop(g);
 +    let back = give_back(&gone);
 +    let n = paint_groups(&groups);
-+    tracing::warn!("VODKA_TEXTURE_TINT: pick: {left} left ({back} given back, {n} repainted)");
++    tracing::warn!("VODKA_TEXTURE_TINT: pick: {left} left ({back} given back, {n} being repainted)");
 +    left
 +}
 +
@@ -1598,6 +1654,17 @@ index 0000000..d55f18f
 +    Bc7,
 +    Rgba,
 +    Bgra,
++}
++
++/// This writes `format` ([`fill`] leaves others as they are).
++pub(crate) fn paintable(format: DXGI_FORMAT) -> bool {
++    encoding(format).is_some()
++}
++
++/// A colour picture's format (the pick leaves out normal maps, masks, HDR:
++/// a sign's art is in none of them).
++pub(crate) fn colour_format(format: DXGI_FORMAT) -> bool {
++    matches!(encoding(format), Some(Encoding::Bc1 | Encoding::Bc2 | Encoding::Bc3 | Encoding::Bc7 | Encoding::Rgba | Encoding::Bgra))
 +}
 +
 +fn encoding(format: DXGI_FORMAT) -> Option<Encoding> {
