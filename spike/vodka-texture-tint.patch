@@ -270,7 +270,7 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..2905afc 100644
+index 4d01a3f..de30cd8 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -315,7 +315,7 @@ index 4d01a3f..2905afc 100644
              if d.upload.is_some() || !d.gpu.is_empty() {
                  made_ahead(&hosted);
              }
-@@ -1922,6 +1923,75 @@ fn relocated(
+@@ -1922,6 +1923,131 @@ fn relocated(
      r
  }
  
@@ -323,23 +323,19 @@ index 4d01a3f..2905afc 100644
 +/// texture on the card that a handle of content `content` shows, by an upload
 +/// ahead of the next submission. The number of textures queued.
 +pub(crate) fn repaint(content: Content, paint: &crate::tint::Paint) -> usize {
-+    let shown: Vec<Arc<Hosted>> = with_mips_read(|m| {
-+        let mut out: Vec<Arc<Hosted>> = Vec::new();
-+        for slot in m.map(|m| m.slots.as_slice()).unwrap_or_default() {
-+            let Some(r) = &slot.record else { continue };
-+            if r.range.content != Some(content) {
-+                continue;
-+            }
-+            if let Some((_, _, hosted)) = &r.shown
-+                && !out.iter().any(|h| Arc::ptr_eq(h, hosted))
-+            {
-+                out.push(hosted.clone());
-+            }
-+        }
-+        out
-+    });
++    let shown = on_card(content);
 +    let mut ops = Vec::new();
++    let mut backups = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
++    let backups = backups.get_or_insert_with(Default::default).entry((content.path, content.index)).or_default();
 +    for hosted in shown {
++        // The title's texels first, for a clear ([`restore`]).
++        if !backups.iter().any(|(h, _)| Arc::ptr_eq(h, &hosted)) {
++            let twin = hosted.twin();
++            let desc = hosted.desc();
++            let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++            ops.push(Op::Copy { from: hosted.clone(), into: twin.clone(), subresources: (0..subs).map(|s| (s, s)).collect() });
++            backups.push((hosted.clone(), twin));
++        }
 +        let desc = *hosted.desc();
 +        let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
 +        let mut parts = Vec::new();
@@ -371,6 +367,66 @@ index 4d01a3f..2905afc 100644
 +    n
 +}
 +
++/// Every complete texture of `content` on the card: the ones handles show,
++/// and the kept ones (a level set shown before, which a handle going back to
++/// it shows again without an upload).
++fn on_card(content: Content) -> Vec<Arc<Hosted>> {
++    with_mips_read(|m| {
++        let mut out: Vec<Arc<Hosted>> = Vec::new();
++        let mut add = |h: &Arc<Hosted>| {
++            if h.ready() && !out.iter().any(|o| Arc::ptr_eq(o, h)) {
++                out.push(h.clone());
++            }
++        };
++        let Some(m) = m else { return Vec::new() };
++        for slot in &m.slots {
++            let Some(r) = &slot.record else { continue };
++            if r.range.content == Some(content)
++                && let Some((_, _, hosted)) = &r.shown
++            {
++                add(hosted);
++            }
++        }
++        for (name, stored) in &m.store.by_name {
++            if (name.path, name.index) == (content.path, content.index) {
++                add(&stored.hosted);
++            }
++        }
++        out
++    })
++}
++
++/// The title's texels of overridden textures, copied aside before the first
++/// paint: (the texture, its copy), by (path, index).
++type Backups = HashMap<(u32, u32), Vec<(Arc<Hosted>, Arc<Hosted>)>>;
++static BACKUPS: Mutex<Option<Backups>> = Mutex::new(None);
++/// Copies given back, kept so that no texture goes while a copy may read it.
++static RETIRED: Mutex<Vec<Arc<Hosted>>> = Mutex::new(Vec::new());
++
++/// EXPERIMENT (`crate::tint`): an override of `content` is gone: the
++/// textures it painted on the card get the title's texels back from their
++/// copies. The number given back (textures painted at a later upload have no
++/// copy and keep the paint until they are uploaded again).
++pub(crate) fn restore(content: Content) -> usize {
++    let taken = BACKUPS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_mut()
++        .and_then(|b| b.remove(&(content.path, content.index)))
++        .unwrap_or_default();
++    let mut ops = Vec::new();
++    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
++    for (hosted, twin) in taken {
++        let desc = hosted.desc();
++        let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++        ops.push(Op::Copy { from: twin.clone(), into: hosted, subresources: (0..subs).map(|s| (s, s)).collect() });
++        retired.push(twin);
++    }
++    let n = ops.len();
++    queue(ops);
++    n
++}
++
 +/// [`detile_tinted`] with no tint.
 +#[allow(clippy::too_many_arguments)]
 +fn detile(
@@ -391,7 +447,7 @@ index 4d01a3f..2905afc 100644
  /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
  /// range's image from `offset` (`bytes`) into upload memory, as uploads into
  /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
-@@ -1934,8 +2004,11 @@ fn relocated(
+@@ -1934,8 +2060,11 @@ fn relocated(
  /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
  /// The bytes detiled are counted in `count`. With `hashes`, each piece
  /// detiled is hashed ([`Detiled::hashes`]).
@@ -404,7 +460,7 @@ index 4d01a3f..2905afc 100644
      shape: &Shape,
      hosted: &Arc<Hosted>,
      new: (u32, u32),
-@@ -1946,6 +2019,7 @@ fn detile(
+@@ -1946,6 +2075,7 @@ fn detile(
      count: usize,
      hashes: bool,
      gpu: bool,
@@ -412,7 +468,7 @@ index 4d01a3f..2905afc 100644
  ) -> Detiled {
      let _zone = larp_tracy::zone!("mips: detile a read");
      let mut d = Detiled {
-@@ -2068,6 +2142,24 @@ fn detile(
+@@ -2068,6 +2198,24 @@ fn detile(
              continue;
          }
          for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -437,7 +493,7 @@ index 4d01a3f..2905afc 100644
              d.done.push((level, slice));
              if hashes {
                  // SAFETY: the upload memory holds the footprint, written by
-@@ -3270,7 +3362,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
+@@ -3270,7 +3418,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
  fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
      let layout = shape.layout();
      let mips = layout.desc.mips;
@@ -474,10 +530,23 @@ index 4aa7873..702bb53 100644
      hash.update_reader(file)?;
      Ok(*hash.finalize().as_bytes())
 diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
-index 44288a3..0739225 100644
+index 44288a3..3330479 100644
 --- a/crates/larp-gpu/src/texevents.rs
 +++ b/crates/larp-gpu/src/texevents.rs
-@@ -1189,6 +1189,34 @@ impl Late {
+@@ -675,6 +675,12 @@ impl Hosted {
+         Some(Self::described(desc, shape.desc, kind))
+     }
+ 
++    /// EXPERIMENT (`crate::tint`): a texture of the same description, not
++    /// made yet (a backup of this one's texels before an override).
++    pub(crate) fn twin(&self) -> Arc<Hosted> {
++        Arc::new(Self::described(self.desc, self.title, self.kind))
++    }
++
+     fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
+         Hosted {
+             desc,
+@@ -1189,6 +1195,34 @@ impl Late {
      }
  }
  
@@ -512,7 +581,7 @@ index 44288a3..0739225 100644
  /// Reads and detiles `late`'s bytes unless done or of no use any more.
  /// `by_drain`: a drain reads what the texture thread has not reached; the
  /// texture thread leaves an upload over the upload bound to the drain.
-@@ -1242,7 +1270,11 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
+@@ -1242,7 +1276,11 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
          if check_on() {
              hash = Some(hash_runs(tiled, &late.shape.runs));
          }
@@ -525,7 +594,7 @@ index 44288a3..0739225 100644
      });
      let counted = if by_drain { 0 } else { f.total };
      if !matches!(*late.state(), Bytes::Reading) {
-@@ -4053,6 +4085,7 @@ fn feed_made(
+@@ -4053,6 +4091,7 @@ fn feed_made(
                  }
                  continue;
              }
@@ -535,10 +604,10 @@ index 44288a3..0739225 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..ae66534
+index 0000000..98dc5de
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1070 @@
+@@ -0,0 +1,1074 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -675,10 +744,14 @@ index 0000000..ae66534
 +    Some(n)
 +}
 +
-+/// Takes the live override of `path`:`index` away (later uploads are the
-+/// title's again; what is on the card stays until it is uploaded again).
++/// Takes the live override of `path`:`index` away: later uploads are the
++/// title's again, and the textures it painted on the card get their copies
++/// back (one painted at a later upload keeps the paint until uploaded again).
 +pub fn texture_clear(path: u32, index: u32) -> bool {
-+    LIVE.write().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|m| m.remove(&(path, index)).is_some())
++    let had = LIVE.write().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|m| m.remove(&(path, index)).is_some());
++    let n = crate::mips::restore(Content { path, index });
++    tracing::warn!("VODKA_TEXTURE_TINT: live override {path:08x}:{index} cleared, {n} on the card given back");
++    had
 +}
 +/// Levels painted, and levels of a format this does not write.
 +pub(crate) static TINTED: AtomicU64 = AtomicU64::new(0);

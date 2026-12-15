@@ -533,7 +533,7 @@ pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Resu
             let (path, index) = w.next().and_then(parse_id).ok_or(USAGE)?;
             let n = runner::clear(path, index)?;
             return Ok(format!(
-                "{path:08x}:{index}: override {} (pixels already shown stay until the texture reloads)",
+                "{path:08x}:{index}: override {} (the original comes back on screen)",
                 if n > 0 { "removed" } else { "wasn't set" }
             ));
         }
