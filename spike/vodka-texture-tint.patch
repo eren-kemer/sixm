@@ -11,7 +11,7 @@ index fe576dc..745eddb 100644
  mod bufobj;
  /// The title's freed view slots, held back from its pool while lists in flight can name them.
 diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
-index 5551f51..55a68e1 100644
+index 5551f51..e9020fd 100644
 --- a/crates/larp-gpu/src/list.rs
 +++ b/crates/larp-gpu/src/list.rs
 @@ -1373,6 +1373,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
@@ -22,7 +22,7 @@ index 5551f51..55a68e1 100644
      } else if let (Some((to, a)), Some((from, b))) = (
          crate::resource::buffer_bytes(dst),
          crate::resource::buffer_bytes(src),
-@@ -1541,6 +1542,88 @@ extern "system" fn copy_texture_region(
+@@ -1541,6 +1542,89 @@ extern "system" fn copy_texture_region(
              host_box,
          )
      };
@@ -56,6 +56,7 @@ index 5551f51..55a68e1 100644
 +    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (desc.Flags.0 & skip.0) != 0 {
 +        return;
 +    }
++    crate::tint::note_copied(title as usize as u64, desc.Width, desc.Height, desc.MipLevels, desc.Format);
 +    let all = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
 +    let (first, count) = match sub {
 +        Some(s) if s < all => (s, 1),
@@ -87,7 +88,7 @@ index 5551f51..55a68e1 100644
 +        let fp = f.Footprint;
 +        // SAFETY: the upload buffer holds `total` bytes, every footprint.
 +        unsafe {
-+            crate::tint::fill(data, f.Offset, fp.RowPitch, fp.Width, fp.Height, rows[i], fp.Depth, row_bytes[i], fp.Format, &paint);
++            crate::tint::fill_keyed(data, f.Offset, fp.RowPitch, fp.Width, fp.Height, rows[i], fp.Depth, row_bytes[i], fp.Format, &paint, Some(title as usize as u64));
 +        }
 +    }
 +    for (i, f) in footprints.iter().enumerate() {
@@ -325,10 +326,10 @@ index 44288a3..0739225 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..286dd2f
+index 0000000..9359982
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,896 @@
+@@ -0,0 +1,952 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -568,6 +569,16 @@ index 0000000..286dd2f
 +pub(crate) fn copied_on() -> bool {
 +    static ON: OnceLock<bool> = OnceLock::new();
 +    *ON.get_or_init(|| rules().iter().any(|(t, _)| matches!(t, Target::Copied | Target::Resource(_))))
++}
++
++/// Logs a GPU-copied texture the first time it is painted (the first 400).
++pub(crate) fn note_copied(resource: u64, width: u64, height: u32, mips: u16, format: DXGI_FORMAT) {
++    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
++    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++    let seen = seen.get_or_insert_with(Default::default);
++    if seen.len() < 400 && seen.insert(resource) {
++        tracing::warn!("VODKA_TEXTURE_TINT: copied texture g{resource:x}: {width}x{height}, {mips} mips, format {}", format.0);
++    }
 +}
 +
 +/// The paint for a GPU-copied texture, the title's resource at `resource`.
@@ -1087,7 +1098,53 @@ index 0000000..286dd2f
 +    format: DXGI_FORMAT,
 +    paint: &Paint,
 +) {
-+    let Some(encoded) = encode(paint, width, height, format) else {
++    // SAFETY: as the caller's.
++    unsafe { fill_keyed(data, offset, pitch, width, height, rows, depth, row_bytes, format, paint, None) }
++}
++
++/// Encoded levels kept by key (the GPU-copied path paints the same texture
++/// at every copy), and their bytes, kept under 512 MiB.
++type Kept = std::collections::HashMap<(u64, u32, u32, i32), Arc<Vec<Vec<u8>>>>;
++static KEPT: std::sync::Mutex<Option<(Kept, usize)>> = std::sync::Mutex::new(None);
++
++/// As [`fill`], the encoding kept under `key` (with the level's size and
++/// format) when there is one.
++///
++/// # Safety
++/// As [`fill`].
++#[allow(clippy::too_many_arguments)]
++pub(crate) unsafe fn fill_keyed(
++    data: *mut u8,
++    offset: u64,
++    pitch: u32,
++    width: u32,
++    height: u32,
++    rows: u32,
++    depth: u32,
++    row_bytes: u64,
++    format: DXGI_FORMAT,
++    paint: &Paint,
++    key: Option<u64>,
++) {
++    let full = key.map(|k| (k, width, height, format.0));
++    let kept = full.and_then(|f| KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(m, _)| m.get(&f).cloned()));
++    let encoded = match kept {
++        Some(e) => Some(e),
++        None => encode(paint, width, height, format).map(|e| {
++            let e = Arc::new(e);
++            if let Some(f) = full {
++                let mut k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
++                let (m, bytes) = k.get_or_insert_with(Default::default);
++                let n: usize = e.iter().map(Vec::len).sum();
++                if *bytes + n <= 512 << 20 {
++                    *bytes += n;
++                    m.insert(f, e.clone());
++                }
++            }
++            e
++        }),
++    };
++    let Some(encoded) = encoded else {
 +        UNTINTED.fetch_add(1, Relaxed);
 +        static TOLD: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 +        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
