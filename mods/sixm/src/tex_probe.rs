@@ -59,7 +59,7 @@ const MOST_HASHES: usize = 4_000_000;
 const MOST_NODES: usize = 6000;
 const MOST_LINES: usize = 80;
 
-pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index|sign:name> <file.bmp> [x y w h in %, a part only] | tex grid <path:index> (numbered 10% grid, to find a part) | tex clear <path:index> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; needs a runner with the texture override patch)";
+pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex name <texture name|0x hash> (its game hash and id) | tex replace <path:index|texture name|0x hash|sign:name> <file.bmp> [x y w h in %, a part only] | tex grid <path:index> (numbered 10% grid, to find a part) | tex clear <path:index> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; needs a runner with the texture override patch)";
 
 fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut v = vec![0; len];
@@ -250,6 +250,126 @@ fn id_of(n: &Names, hash: u64) -> Option<String> {
     Some(format!("{:08x}:{k}", n.paths.get(f)?))
 }
 
+/// The game's 64-bit name of a texture (the key its texture stores and
+/// models use): the first 64 bits of MurmurHash3 x64-128, seed 0, of the
+/// name in lower case with backslashes as `/`. Only the length's low byte
+/// is mixed in at the end (ViceViewerVI's notes; it matters past 255 bytes
+/// only, not checked here).
+pub(crate) fn name_hash(name: &str) -> u64 {
+    let s = name.to_ascii_lowercase().replace('\\', "/");
+    let d = s.as_bytes();
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    let fmix = |mut k: u64| {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ (k >> 33)
+    };
+    let (mut h1, mut h2) = (0u64, 0u64);
+    let blocks = d.len() / 16;
+    for b in d[..blocks * 16].chunks_exact(16) {
+        let k1 = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let k2 = u64::from_le_bytes(b[8..].try_into().unwrap());
+        h1 ^= k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
+        h2 ^= k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
+    }
+    let tail = &d[blocks * 16..];
+    let (mut t1, mut t2) = (0u64, 0u64);
+    for (i, &b) in tail.iter().enumerate() {
+        if i < 8 {
+            t1 |= u64::from(b) << (8 * i);
+        } else {
+            t2 |= u64::from(b) << (8 * (i - 8));
+        }
+    }
+    if tail.len() > 8 {
+        h2 ^= t2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+    }
+    if !tail.is_empty() {
+        h1 ^= t1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    }
+    let len = u64::from(d.len() as u8);
+    h1 ^= len;
+    h2 ^= len;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1.wrapping_add(h2)
+}
+
+/// The registered names, read once and again when a name is missing (a
+/// file can register later), at most every few seconds.
+struct Known {
+    at: std::time::Instant,
+    ids: HashMap<u64, (u32, u32)>,
+    hashes: HashMap<(u32, u32), u64>,
+}
+
+static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+const REREAD: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn with_known<R>(reread: bool, f: impl Fn(&Known) -> Option<R>) -> Result<Option<R>, String> {
+    let mut k = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = k.as_ref().and_then(&f) {
+        return Ok(Some(r));
+    }
+    if k.as_ref()
+        .is_some_and(|k| !reread || k.at.elapsed() < REREAD)
+    {
+        return Ok(None);
+    }
+    let title = pool::title().ok_or("not the game build these addresses are for")?;
+    let n = names(title);
+    let mut ids = HashMap::with_capacity(n.at.len());
+    let mut hashes = HashMap::with_capacity(n.at.len());
+    for (&hash, &(file, index, _)) in &n.at {
+        if let Some(&path) = n.paths.get(&file) {
+            ids.insert(hash, (path, index as u32));
+            hashes.insert((path, index as u32), hash);
+        }
+    }
+    let known = k.insert(Known {
+        at: std::time::Instant::now(),
+        ids,
+        hashes,
+    });
+    Ok(f(known))
+}
+
+/// The runner's id (`path:index`) of the texture the game knows by `hash`.
+pub(crate) fn id_of_hash(hash: u64) -> Result<(u32, u32), String> {
+    with_known(true, |k| k.ids.get(&hash).copied())?
+        .ok_or_else(|| format!("no streamed texture named {hash:#018x} is registered"))
+}
+
+/// The game's name hash of a runner id, when known.
+pub(crate) fn hash_of_id(path: u32, index: u32) -> Option<u64> {
+    with_known(false, |k| k.hashes.get(&(path, index)).copied())
+        .ok()
+        .flatten()
+}
+
+/// `path:index`, with the game's name hash after it when known.
+fn named(path: u32, index: u32) -> String {
+    match hash_of_id(path, index) {
+        Some(h) => format!("{path:08x}:{index} ({h:#018x})"),
+        None => format!("{path:08x}:{index}"),
+    }
+}
+
 /// The texture ids of every registered name hash reachable from `start`
 /// (as `walk`, three levels deep), each once.
 fn ids(title: usize, start: usize) -> String {
@@ -267,6 +387,7 @@ fn ids(title: usize, start: usize) -> String {
         for o in (0..0x200).step_by(8) {
             let q = u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
             if let Some(id) = id_of(&n, q) {
+                let id = format!("{id} ({q:#018x})");
                 if !found.contains(&id) {
                     found.push(id);
                 }
@@ -335,7 +456,8 @@ fn pick_line(left: i32) -> Result<String, String> {
     if left == 1 {
         let (path, index) = runner::pick_left(1)?.first().copied().ok_or("pick ended")?;
         return Ok(format!(
-            "found {path:08x}:{index} (magenta now). Next: tex replace {path:08x}:{index} <file.bmp>, or tex pick stop to give it back"
+            "found {} (magenta now). Next: tex replace {path:08x}:{index} <file.bmp>, or tex pick stop to give it back",
+            named(path, index)
         ));
     }
     let k = runner::pick_colours()?.clamp(1, 4) as usize;
@@ -346,7 +468,7 @@ fn pick_line(left: i32) -> Result<String, String> {
     if left <= 8 {
         let ids: Vec<String> = runner::pick_left(8)?
             .iter()
-            .map(|(p, i)| format!("{p:08x}:{i}"))
+            .map(|(p, i)| named(*p, *i))
             .collect();
         line += &format!(" ({})", ids.join(", "));
     }
@@ -710,8 +832,9 @@ pub(crate) fn command<'a>(
 ) -> Result<String, String> {
     let what = w.next();
     match what {
-        Some("replace") if w.clone().next().is_some_and(|t| t.starts_with("sign:")) => {
+        Some("replace") if w.clone().next().is_some_and(|t| parse_id(t).is_none()) => {
             // A named sign: its near and far textures, the same picture.
+            // A named sign, a texture's name or its 0x name hash.
             let ids = crate::script_texture::target_text(w.next().unwrap_or_default())?;
             let file = w.collect::<Vec<_>>().join(" ");
             let file = file.trim().trim_matches('"');
@@ -720,11 +843,11 @@ pub(crate) fn command<'a>(
             let mut lines = Vec::new();
             for ((path, index), role) in ids.0 {
                 let n = runner::replace(path, index, wd, ht, &rgba)?;
-                lines.push(format!("{role} {path:08x}:{index}: {n} repainted"));
+                lines.push(format!("{role} {}: {n} repainted", named(path, index)));
             }
             return Ok(lines.join("; "));
         }
-        Some("clear") if w.clone().next().is_some_and(|t| t.starts_with("sign:")) => {
+        Some("clear") if w.clone().next().is_some_and(|t| parse_id(t).is_none()) => {
             let ids = crate::script_texture::target_text(w.next().unwrap_or_default())?;
             for ((path, index), _) in &ids.0 {
                 runner::clear(*path, *index)?;
@@ -779,6 +902,15 @@ pub(crate) fn command<'a>(
                 "{path:08x}:{index}: grid drawn ({n} texture(s) on screen): yellow lines every 10%, column numbers along the top, row numbers down the left. \
                  A part from column C to C2 and row R to R2 is tex replace {path:08x}:{index} <file.bmp> C*10 R*10 (C2-C+1)*10 (R2-R+1)*10. tex clear {path:08x}:{index} takes the grid away"
             ));
+        }
+        Some("name") => {
+            // A texture's name or 0x hash: the game's hash and the runner id.
+            let text = w.next().ok_or(USAGE)?;
+            let hash = crate::script_texture::hash_of_text(text)?;
+            return Ok(match id_of_hash(hash) {
+                Ok((path, index)) => format!("{text}: {hash:#018x} = {path:08x}:{index}"),
+                Err(why) => format!("{text}: {hash:#018x}, {why}"),
+            });
         }
         Some("pick") => {
             return match pick_word(w.next()).ok_or(PICK_HELP)? {
@@ -877,6 +1009,21 @@ pub(crate) fn command<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_hashes_are_the_games() {
+        // The null texture every unbound slot names, and HexM's blank_mb.
+        assert_eq!(name_hash("givemechecker"), 0x5d7a_3a87_cc19_967d);
+        assert_eq!(name_hash("GiveMeChecker"), 0x5d7a_3a87_cc19_967d);
+        assert_eq!(name_hash("blank_mb"), 0x5993_2052_cc65_cbee);
+        // A backslash is read as `/`.
+        assert_eq!(name_hash("a\\b"), name_hash("a/b"));
+        // A model's name, 34 bytes: the key SixNG reads for its placements.
+        assert_eq!(
+            name_hash("lo_afm_04_sweettaylor_farm_sign_01"),
+            0x3640_205d_2179_abae
+        );
+    }
 
     #[test]
     fn offsets_are_larp_games() {

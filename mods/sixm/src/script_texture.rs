@@ -4,7 +4,8 @@
 //! elsewhere every call answers nil and why.
 //!
 //! A target is a texture id `"<path hash>:<index>"` (find one with F9
-//! `tex pick`), a list of them, a sign's pair `{near = id, far = id}` (its
+//! `tex pick`), the texture's name as the game knows it (`"blank_mb"`) or
+//! that name's 64-bit hash (`"0x59932052cc65cbee"`), a list of them, a sign's pair `{near = id, far = id}` (its
 //! close-up texture and its far model's), or a named sign `"sign:<name>"`
 //! from [`SIGNS`]. An image is a bundle file holding a BMP (uncompressed,
 //! 24 or 32 bits) as base64 text, the bundle being text only; with a pair or
@@ -48,8 +49,30 @@ fn with_owners<R>(f: impl FnOnce(&mut HashMap<(u32, u32), String>) -> R) -> R {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Ids(pub Vec<((u32, u32), &'static str)>);
 
+/// The game's name hash a text names: `0x` and up to 16 hex digits, or a
+/// texture's name (letters, digits, `_`, `-`, `.`, `/` and backslashes).
+pub(crate) fn hash_of_text(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|_| format!("{text:?} is no 64-bit hash (0x and 1 to 16 hex digits)"));
+    }
+    let name_char = |c: char| c.is_ascii_alphanumeric() || "_-./\\".contains(c);
+    if text.is_empty() || text.len() > 255 || !text.chars().all(name_char) {
+        return Err(format!(
+            "{text:?} is no texture id (path:index), 0x hash or texture name"
+        ));
+    }
+    Ok(crate::tex_probe::name_hash(text))
+}
+
+/// A texture by its runner id (`path:index`), its game hash (`0x...`) or
+/// its name, as the runner's id.
 fn id(text: &str) -> Result<(u32, u32), String> {
-    parse_id(text.trim()).ok_or_else(|| format!("{text:?} is no texture id (path:index)"))
+    if let Some(id) = parse_id(text.trim()) {
+        return Ok(id);
+    }
+    crate::tex_probe::id_of_hash(hash_of_text(text)?).map_err(|e| format!("{}: {e}", text.trim()))
 }
 
 /// A sign by name (`sign:` and any case).
@@ -119,7 +142,9 @@ fn target(v: &Value) -> Result<Ids, String> {
             }
             Ok(Ids(out))
         }
-        _ => Err("a target is an id, a list of ids, {near=, far=} or \"sign:<name>\"".into()),
+        _ => Err(
+            "a target is an id, a texture name or 0x hash, a list of them, {near=, far=} or \"sign:<name>\"".into(),
+        ),
     }
 }
 
@@ -285,7 +310,9 @@ mod tests {
             ])
         );
         assert!(target_text("sign:nope").is_err());
+        // Not resolved outside the game: no texture list to look in.
         assert!(target_text("nope").is_err());
+        assert!(target_text("no pe").is_err());
         // A 1x1 24-bit BMP, red.
         let mut b = vec![0u8; 58];
         b[0..2].copy_from_slice(b"BM");
@@ -304,6 +331,23 @@ mod tests {
         assert_eq!((w, h), (1, 1));
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         assert!(picture("!!!").is_err());
+    }
+
+    #[test]
+    fn hashes_and_names() {
+        assert_eq!(
+            hash_of_text("0x59932052cc65cbee").unwrap(),
+            0x5993_2052_cc65_cbee
+        );
+        assert_eq!(
+            hash_of_text("0XB0E662FA42A9FB79").unwrap(),
+            0xb0e6_62fa_42a9_fb79
+        );
+        assert_eq!(hash_of_text("Blank_MB").unwrap(), 0x5993_2052_cc65_cbee);
+        assert!(hash_of_text("0x").is_err());
+        assert!(hash_of_text("0x1234567890abcdef0").is_err());
+        assert!(hash_of_text("two words").is_err());
+        assert!(hash_of_text("").is_err());
     }
 
     #[test]
