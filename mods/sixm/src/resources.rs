@@ -931,21 +931,16 @@ fn draw_tick(m: &Mod, all: &BTreeMap<String, Vec<crate::script_draw::Shape>>) {
         crate::ui::show_drawings(m, Vec::new());
         return;
     }
-    use crate::script_draw::{Leads, Pos, camera, project, resolve};
-    thread_local!(static LEADS: RefCell<Leads> = RefCell::new(Leads::default()));
+    use crate::script_draw::{Pos, camera, project, resolve};
     let pinned = all.values().flatten().any(|s| matches!(s.at, Pos::World(_)));
     if pinned {
         crate::render_camera::start();
     }
     let camera = if pinned { camera(m) } else { None };
-    let list: Vec<_> = LEADS.with_borrow_mut(|leads| {
-        let list = all
-            .values()
-            .flat_map(|shapes| resolve(shapes, camera, |p| leads.place(p, project(m, p))))
-            .collect();
-        leads.end_frame();
-        list
-    });
+    let list: Vec<_> = all
+        .values()
+        .flat_map(|shapes| resolve(shapes, camera, |p| project(m, p)))
+        .collect();
     crate::ui::show_drawings(m, list);
 }
 

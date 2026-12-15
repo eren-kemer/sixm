@@ -8,6 +8,9 @@
 //! shapes pinned to the world are projected again with
 //! `GET_SCREEN_COORD_FROM_WORLD_COORD`, from the rendered camera: one
 //! behind the camera, off the screen or past its `range` is not drawn.
+//! That camera is a frame old by the time the overlay is shown, so each
+//! present moves them again to the camera of the frame it shows
+//! ([`crate::render_camera`]).
 //! The overlay draws over the game's frame, so a world shape is never
 //! hidden by what stands in front of it.
 
@@ -351,71 +354,6 @@ pub fn resolve(
     out
 }
 
-/// How many frames ahead a pinned point is drawn, in hundredths (F9
-/// `sixm drawlead <frames>`). The tick projects with the camera of the
-/// frame before, and the overlay shows a frame or more after that, so a
-/// point drawn where it was projected trails the world while the camera
-/// turns or moves; led by its own last step it may keep up. 0 by default
-/// until the right lead is known (it differs with frame generation).
-static LEAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-fn lead_frames() -> f32 {
-    LEAD.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0
-}
-
-/// F9 `sixm drawlead [frames]`: shows or sets the lead (0 to 3 frames).
-pub fn lead_command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String, String> {
-    if let Some(v) = w.next() {
-        let frames: f32 = v.parse().map_err(|_| "drawlead <frames, 0 to 3>")?;
-        if !(0.0..=3.0).contains(&frames) {
-            return Err("drawlead <frames, 0 to 3>".into());
-        }
-        LEAD.store(
-            (frames * 100.0).round() as u32,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-    Ok(format!(
-        "pinned drawings are led by {:.2} frames",
-        lead_frames()
-    ))
-}
-/// A step longer than this (a share of the screen) is a cut or a jump,
-/// not motion: it is not led.
-const MAX_STEP: f32 = 0.15;
-
-/// `now`, moved on by `frames` times its step from `before`.
-pub fn lead(before: Option<(f32, f32)>, now: (f32, f32), frames: f32) -> (f32, f32) {
-    match before {
-        Some((bx, by)) if frames > 0.0 && (now.0 - bx).hypot(now.1 - by) < MAX_STEP => {
-            (now.0 + (now.0 - bx) * frames, now.1 + (now.1 - by) * frames)
-        }
-        _ => now,
-    }
-}
-
-/// Each pinned point's projection in the last frame, by its coordinates.
-#[derive(Default)]
-pub struct Leads {
-    before: std::collections::HashMap<[u32; 3], (f32, f32)>,
-    now: std::collections::HashMap<[u32; 3], (f32, f32)>,
-}
-
-impl Leads {
-    /// Where to draw `p`, projected at `raw` this frame.
-    pub fn place(&mut self, p: [f32; 3], raw: Option<(f32, f32)>) -> Option<(f32, f32)> {
-        let key = p.map(f32::to_bits);
-        let raw = raw?;
-        self.now.insert(key, raw);
-        Some(lead(self.before.get(&key).copied(), raw, lead_frames()))
-    }
-
-    /// The frame is done: what was projected in it is the next one's before.
-    pub fn end_frame(&mut self) {
-        self.before = std::mem::take(&mut self.now);
-    }
-}
-
 /// Whether a projected point is one to draw at.
 fn on_screen(x: f32, y: f32) -> bool {
     x.is_finite() && y.is_finite() && (-0.5..=1.5).contains(&x) && (-0.5..=1.5).contains(&y)
@@ -606,29 +544,6 @@ mod tests {
         run.call::<()>((1, lua.create_sequence_from(Vec::<String>::new()).unwrap()))
             .unwrap();
         assert_eq!(*sets.borrow(), vec![Some(11), None]);
-    }
-
-    #[test]
-    fn a_moving_point_is_led_by_its_last_step() {
-        assert_eq!(lead(None, (0.5, 0.5), 1.0), (0.5, 0.5));
-        let (x, y) = lead(Some((0.48, 0.5)), (0.5, 0.5), 1.0);
-        assert!((x - 0.52).abs() < 1e-6 && (y - 0.5).abs() < 1e-6);
-        let (x, _) = lead(Some((0.48, 0.5)), (0.5, 0.5), 0.5);
-        assert!((x - 0.51).abs() < 1e-6);
-        assert_eq!(lead(Some((0.48, 0.5)), (0.5, 0.5), 0.0), (0.5, 0.5));
-        // A cut is not motion.
-        assert_eq!(lead(Some((0.1, 0.5)), (0.5, 0.5), 1.0), (0.5, 0.5));
-        // By default nothing is led.
-        let mut leads = Leads::default();
-        let p = [1.0, 2.0, 3.0];
-        assert_eq!(leads.place(p, Some((0.4, 0.4))), Some((0.4, 0.4)));
-        leads.end_frame();
-        assert_eq!(leads.place(p, Some((0.42, 0.4))), Some((0.42, 0.4)));
-        assert_eq!(leads.place([0.0; 3], None), None);
-        // Gone for a frame: no lead from long ago.
-        leads.end_frame();
-        leads.end_frame();
-        assert_eq!(leads.place(p, Some((0.5, 0.4))), Some((0.5, 0.4)));
     }
 
     #[test]

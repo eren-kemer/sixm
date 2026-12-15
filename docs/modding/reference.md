@@ -115,7 +115,7 @@ Surfaces: `left`/`menu` or `hud`/`right`. Width clamped to 4–120 columns. Up t
 
 ### Drawing
 
-Any client resource can draw its own rectangles, circles, lines and text with sixm's in-game overlay, on the screen or pinned to a place in the world. They are drawn over the game's picture (and so over the game's own HUD), under sixm's panels and nameplates, and not while a sixm menu or the console is open. A world shape is never hidden by what stands in front of it: check with a shape test if that matters. Players who turned the overlay off (`no-egui.txt`) see nothing: `draw.set` then returns false, so show the information another way.
+Any client resource can draw its own rectangles, circles, lines and text with sixm's in-game overlay, on the screen or pinned to a place in the world. They are drawn over the game's picture (and so over the game's own HUD), under sixm's panels and nameplates, and not while a sixm menu or the console is open. A world shape is never hidden by what stands in front of it: check with a shape test if that matters. Pinned shapes are moved to each frame's own camera as it is shown; with frame generation on they can still trail a little while the camera turns fast. Players who turned the overlay off (`no-egui.txt`) see nothing: `draw.set` then returns false, so show the information another way.
 
 | Function | Arguments | Result and limits | Example |
 |---|---|---|---|
