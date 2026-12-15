@@ -346,6 +346,47 @@ pub fn resolve(
     out
 }
 
+/// How many frames ahead a pinned point is drawn. The tick projects with
+/// the camera of the frame before, and the overlay shows a frame or more
+/// after that, so a point drawn where it was projected trails the world
+/// while the camera turns or moves; led by its own last step it keeps up.
+pub const LEAD: f32 = 1.0;
+/// A step longer than this (a share of the screen) is a cut or a jump,
+/// not motion: it is not led.
+const MAX_STEP: f32 = 0.15;
+
+/// `now`, moved on by [`LEAD`] times its step from `before`.
+pub fn lead(before: Option<(f32, f32)>, now: (f32, f32)) -> (f32, f32) {
+    match before {
+        Some((bx, by)) if (now.0 - bx).hypot(now.1 - by) < MAX_STEP => {
+            (now.0 + (now.0 - bx) * LEAD, now.1 + (now.1 - by) * LEAD)
+        }
+        _ => now,
+    }
+}
+
+/// Each pinned point's projection in the last frame, by its coordinates.
+#[derive(Default)]
+pub struct Leads {
+    before: std::collections::HashMap<[u32; 3], (f32, f32)>,
+    now: std::collections::HashMap<[u32; 3], (f32, f32)>,
+}
+
+impl Leads {
+    /// Where to draw `p`, projected at `raw` this frame.
+    pub fn place(&mut self, p: [f32; 3], raw: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        let key = p.map(f32::to_bits);
+        let raw = raw?;
+        self.now.insert(key, raw);
+        Some(lead(self.before.get(&key).copied(), raw))
+    }
+
+    /// The frame is done: what was projected in it is the next one's before.
+    pub fn end_frame(&mut self) {
+        self.before = std::mem::take(&mut self.now);
+    }
+}
+
 /// Whether a projected point is one to draw at.
 fn on_screen(x: f32, y: f32) -> bool {
     x.is_finite() && y.is_finite() && (-0.5..=1.5).contains(&x) && (-0.5..=1.5).contains(&y)
@@ -536,6 +577,26 @@ mod tests {
         run.call::<()>((1, lua.create_sequence_from(Vec::<String>::new()).unwrap()))
             .unwrap();
         assert_eq!(*sets.borrow(), vec![Some(11), None]);
+    }
+
+    #[test]
+    fn a_moving_point_is_led_by_its_last_step() {
+        assert_eq!(lead(None, (0.5, 0.5)), (0.5, 0.5));
+        let (x, y) = lead(Some((0.48, 0.5)), (0.5, 0.5));
+        assert!((x - 0.52).abs() < 1e-6 && (y - 0.5).abs() < 1e-6);
+        // A cut is not motion.
+        assert_eq!(lead(Some((0.1, 0.5)), (0.5, 0.5)), (0.5, 0.5));
+        let mut leads = Leads::default();
+        let p = [1.0, 2.0, 3.0];
+        assert_eq!(leads.place(p, Some((0.4, 0.4))), Some((0.4, 0.4)));
+        leads.end_frame();
+        let (x, _) = leads.place(p, Some((0.42, 0.4))).unwrap();
+        assert!((x - 0.44).abs() < 1e-6);
+        assert_eq!(leads.place([0.0; 3], None), None);
+        // Gone for a frame: no lead from long ago.
+        leads.end_frame();
+        leads.end_frame();
+        assert_eq!(leads.place(p, Some((0.5, 0.4))), Some((0.5, 0.4)));
     }
 
     #[test]
