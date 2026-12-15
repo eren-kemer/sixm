@@ -35,6 +35,20 @@ not access to the server window. Use Ctrl+C to shut down; `stop` is for a resour
 | `admin` | none or `list`; `add <player or fluxer:id>`; `remove <player, full public key or fluxer:id>` | Show admin count, file and online admins; grant to an online player or a Fluxer account; or revoke, including offline by key or account. |
 | `admins` | same as `admin` | Alias for all three operations. |
 
+### Machine-readable status
+
+For a local supervisor, type `players --json` or `resources --json` in the
+server window. After the usual time prefix, each reply is one JSON object
+with `sixm_status` set to `1` and either a `players` or a `resources` array.
+Player rows contain numeric `id`, `name` and the same short public `key`
+shown by `players`. Resource rows contain `name`, `running`, `version` and
+`kib` (Luau memory in KiB). Stopped resources have an empty version and
+null memory. Ignore unknown fields. Neither command opens a network port.
+Older builds may reply in plain text. Treat names as untrusted display
+text and short keys as hints, never as proof of identity.
+
+### Choosing an admin
+
 Use `players` first. Match by numeric ID (with or without #), then by exact
 name ignoring ASCII case. Prefer an ID: for example, `admin add #7`, then
 `admin list` to check, and `admin remove #7` to revoke while still online.
@@ -108,6 +122,10 @@ A folder in `resources/` named `now`, `cancel` or a number keeps
 ## Kick, ban and announce
 
 These work in the server window, and with a leading slash for admins in chat.
+Admins don't wait between these, or between `/car`, `/bug`, `/fix`, `/flip`,
+`/meet`, `/goto`, `/bring` and `/zone`; players still do. Everyone keeps the
+limit on chat lines, the one-second limit on `/tp` and `/meet` requests, and
+the three-second `/weapon` limit.
 
 | Command | Arguments | Result |
 | --- | --- | --- |
@@ -116,7 +134,7 @@ These work in the server window, and with a leading slash for admins in chat.
 | `whitelist` | `[on/off/add/remove/refused/after number]` | Manage invitations privately. |
 | `bans` | `[after number]` | Five bans at a time: number, name, day, who and why. |
 | `unban` | `number` | Lift a ban by its number in `bans`, not by player ID. |
-| `announce` | `message` | A public message in everyone's chat, up to 160 characters, at most one every five seconds. |
+| `announce` | `message` | A public message in everyone's chat, up to 160 characters. |
 
 For example `kick #7 Please reconnect` and `announce Restart in ten minutes`.
 Admins also have **F3 → Admin**, with a list of up to 99 players and a second
@@ -136,6 +154,21 @@ servers, and edit it only while the server is stopped. If the file can't be
 read, the server says so at startup and in `bans`, leaves it as it is, and the
 saved bans **don't** hold until you repair it. If a ban can't be saved, you are
 told, and it holds until the restart.
+
+### Admin tags
+
+Admins' chat lines and nameplates show a red `[Admin]` before their name, on
+by default, so every player sees who is an admin. Change the server's tag, or
+turn tags off, in [`[admin_tag]`](server-toml.md#admin-tags-in-chat).
+Each admin can change their own in chat with `/tag`: `/tag text Dev`,
+`/tag colour blue`, `/tag bold on`, `/tag off`, and `/tag reset` to go back to
+the server's. Their choice is kept in `resources/chat/store.json`, by their key.
+An admin can change another admin's the same way, with their number first:
+`/tag #5 text Bot`. That admin is told who changed it, and the console logs it.
+The tag also shows on their nameplate, before the name, for players whose
+game has it (an older game shows the plain nameplate).
+Brackets are the same for every admin: any admin's `/tag brackets off` (or
+`on`) changes them all, and `/tag brackets default` goes back to server.toml's.
 
 ### Invitations
 
@@ -194,7 +227,21 @@ folder from a fresh `init`. The change is for everyone on the server.
 
 `ACCESS` at the top of the `car-tools` resource's `server.luau` decides who may
 use `/fix` and `/flip`: `"admin"` (default), `"all"` or `"off"`. Run
-`restart car-tools` after a change. Each player can use one every five seconds.
+`restart car-tools` after a change. Each player can use one every five seconds; admins don't wait.
+`ACCESS` covers only those two commands: a client resource the server runs can
+call `car.repair()` and `car.flip()` for its player's own car whatever `ACCESS`
+is, and without the five-second wait.
+
+## God mode
+
+An admin types `/god` in chat to switch god mode on or off for their own
+character, or `/god on` and `/god off`. While it is on, their character can't
+be hurt, by the world or by other players. Chat says whether it is on once
+their game confirms it. Only admins can use it: the server checks, not the
+game. It goes off when the admin leaves, when they are no longer an admin
+(within a second of `admin remove`) and when the `god` resource stops. Stop
+`god` to turn the command off for everyone. A game too old for it says to
+update SixM.
 
 ## Resources
 
@@ -248,8 +295,13 @@ you) or `@r` (random other player). Only the first may be `@a` (group);
 only the second may be `@s` (you). For example, `/tp @a @s` requests moves
 to you without asking for consent. A name, even two words, is a visit,
 as is `/tp player #5`. Admins aren't moved by other
-admins, and both players must be alive in main free roam. A player on an older
-SixM isn't moved. The admin commands, `/time` and `/weather` included, show up
+admins unless the command ends in `--force` (`/tp @a @s --force`,
+`/tp #5 @s --force`), and both players must be alive in main free roam. A player on an older
+SixM isn't moved. A moved player in a car gets out and goes on foot; the car
+stays. A group goes on while the admin and the destination stay connected in
+main free roam: it lands around where the destination was when it began, even
+if they move (up to 500 m) in the meantime. A group takes up to 250 players,
+16 every half second after a 1 s wait, in rings 5 m apart from 16 m out. The admin commands, `/time` and `/weather` included, show up
 in an admin's chat suggestions, Tab and `/help`.
 
 Only players in free roam in the main zone take part. A friend who accepts
