@@ -10,7 +10,7 @@ From its own exe, found by sixm.dll with `GetProcAddress`:
 
 | Export | What it does |
 |---|---|
-| `larp_texture_api_version() -> u32` | 1 for now: override, clear and the pick. |
+| `larp_texture_api_version() -> u32` | 1: override, clear and the pick. |
 | `larp_texture_override(path, index, rgba, w, h) -> i32` | Paints texture `path:index` with an RGBA image, now and at every later upload. Returns textures repainted now, or -1. |
 | `larp_texture_clear(path, index) -> i32` | Takes an override away and gives the original texels back. 1 if there was one. |
 | `larp_texture_pick_start/range/answer/colours/left/stop` | The in-game texture finder (`tex pick`). |
@@ -69,8 +69,10 @@ Vodka only, for now (probes used to find billboard art, not needed for override)
 
 ## Status
 
-- Vodka v17 (this patch): v16 plus the neutral names. v16 was being built for a game test (2026-12-15).
+- Vodka (this patch): v16 plus the neutral names, without v18's part-of-a-texture painting (dropped on purpose). v16 was being built for a game test (2026-12-15).
   v17's rename has only been compile-checked here.
-- Jaxe: compile-checked for Windows here (`cargo check`, with stub C and shader compilers). It has
-  not been linked, run or tested in game.
+- Jaxe: built on a test PC (NVIDIA) and tested in game on 2026-12-15: `tex replace` of both farm-sign IDs worked
+  (2 textures repainted each). One GPU device-removed crash (0x887A0004) in that session, not tied to a texture
+  command yet. Painting part of a texture (v18) was dropped on purpose: whole-texture replace only.
 - Neither runner's maintainers have been asked yet.
+
