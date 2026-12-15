@@ -247,6 +247,8 @@ struct Shared {
     /// The running resources' own commands, with the resource each is from,
     /// for `commands()`.
     commands: Vec<(sixm_script::CommandInfo, String)>,
+    /// Each resource's own drawings (`draw.set`), drawn in name order.
+    drawings: BTreeMap<String, Vec<crate::script_draw::Shape>>,
 }
 
 impl Shared {
@@ -796,6 +798,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_ref()));
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
+            draw_tick(m, &s.drawings);
         }
         {
             let mut s = rt.shared.borrow_mut();
@@ -921,6 +924,22 @@ pub fn eval(resource: &str, code: &str) -> Result<String, String> {
     with_rt(|rt| rt.running.get(resource).ok_or_else(|| format!("{resource} isn't running"))?.vm.eval(code).map(|v| v.to_string()))
 }
 
+/// Places every resource's drawings for this frame and hands them to the
+/// overlay; nothing when none has any.
+fn draw_tick(m: &Mod, all: &BTreeMap<String, Vec<crate::script_draw::Shape>>) {
+    if all.is_empty() {
+        crate::ui::show_drawings(m, Vec::new());
+        return;
+    }
+    let pinned = all.values().flatten().any(|s| matches!(s.at, crate::script_draw::Pos::World(_)));
+    let camera = if pinned { crate::script_draw::camera(m) } else { None };
+    let list: Vec<_> = all
+        .values()
+        .flat_map(|shapes| crate::script_draw::resolve(shapes, camera, |p| crate::script_draw::project(m, p)))
+        .collect();
+    crate::ui::show_drawings(m, list);
+}
+
 /// Stops every resource (leaving a server, sixm unloading).
 pub fn stop_all(m: &Mod) {
     crate::script_map::refresh(None);
@@ -938,6 +957,7 @@ pub fn stop_all(m: &Mod) {
             crate::game_prompt::delete(m, h);
         }
         crate::ui::show_race_hud(m, None);
+        crate::ui::show_drawings(m, Vec::new());
         crate::race::set_lock(None);
         rt.wanted.clear();
         rt.queue.clear();
@@ -1308,6 +1328,7 @@ impl Runtime {
             crate::race::set_lock(None);
         }
         if name == "car-tools" { s.car_tool = None; s.repair = None; }
+        s.drawings.remove(name);
         // Its notices go with it: one asked for a long time (a tip held
         // while a menu is open) would otherwise stay with nothing to end it.
         s.game_notices.retain(|(owner, ..)| owner != name);
@@ -1972,6 +1993,39 @@ impl Runtime {
                 sh.game_notices.push((owner.clone(), k, title, line.unwrap_or_default(), seconds));
             }
             Ok(true)
+        })?;
+        // `draw.set(shapes)` or nil: this resource's own rectangles, circles,
+        // lines and text, on the screen or pinned to the world, until the
+        // next call. False where sixm draws no overlay.
+        let (shared, mm, owner) = (self.shared.clone(), m.clone(), name.clone());
+        vm.function("draw", "set", move |_, list: Option<Table>| {
+            let shapes = match list {
+                Some(t) => crate::script_draw::parse(&t)?,
+                None => Vec::new(),
+            };
+            let mut sh = shared.borrow_mut();
+            if shapes.is_empty() {
+                sh.drawings.remove(&owner);
+                return Ok(true);
+            }
+            if !crate::ui::usable(&mm) {
+                sh.drawings.remove(&owner);
+                return Ok(false);
+            }
+            sh.drawings.insert(owner.clone(), shapes);
+            Ok(true)
+        })?;
+        // `draw.to_screen(x, y, z)`: where that place is on the screen (a
+        // share across and down), or nil where it is not on it.
+        let mm = m.clone();
+        vm.function("draw", "to_screen", move |_, (x, y, z): (f32, f32, f32)| {
+            if ![x, y, z].iter().all(|c| c.is_finite() && c.abs() < 100_000.0) {
+                return Err(mlua::Error::runtime("draw.to_screen: x, y and z are numbers below 100000 in size"));
+            }
+            Ok(match crate::script_draw::project(&mm, [x, y, z]) {
+                Some((sx, sy)) => (Some(sx), Some(sy)),
+                None => (None, None),
+            })
         })?;
         let (shared, mm, owner) = (self.shared.clone(), m.clone(), name.clone());
         vm.function("ui", "show", move |_, (surf, columns, rows): (String, u16, Table)| {

@@ -7,6 +7,7 @@
 
 pub mod browser;
 pub mod console;
+pub mod drawings;
 pub mod list;
 pub mod panels;
 pub mod plates;
@@ -72,6 +73,9 @@ struct Ui {
     plates_at: Option<std::time::Instant>,
     /// The race's numbers in the game's look (`race.hud`).
     race_hud: Option<race_hud::RaceHud>,
+    /// The resources' own drawings (`draw.set`) as placed this frame, and when.
+    drawings: Vec<drawings::Drawing>,
+    drawings_at: Option<std::time::Instant>,
 }
 
 impl Ui {
@@ -82,6 +86,15 @@ impl Ui {
             .plates_at
             .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(150));
         if fresh { &self.plates } else { &[] }
+    }
+
+    /// The resources' drawings: none once they stopped being placed (off a
+    /// server, or the resources stopped), as each lasts only until the next.
+    fn drawings(&self) -> &[drawings::Drawing] {
+        let fresh = self
+            .drawings_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250));
+        if fresh { &self.drawings } else { &[] }
     }
 }
 
@@ -131,6 +144,8 @@ pub fn start(m: &Mod) {
                 plates: Vec::new(),
                 plates_at: None,
                 race_hud: None,
+                drawings: Vec::new(),
+                drawings_at: None,
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -206,6 +221,26 @@ pub fn show_plates(m: &Mod, list: Vec<plates::Plate>) -> bool {
     if let Some(u) = ui().as_mut() {
         u.plates = list;
         u.plates_at = Some(std::time::Instant::now());
+    }
+    true
+}
+
+/// The resources' drawings this frame (`draw.set`): whether egui draws
+/// them (else nothing does).
+pub fn show_drawings(m: &Mod, list: Vec<drawings::Drawing>) -> bool {
+    if list.is_empty() {
+        if let Some(u) = ui().as_mut() {
+            u.drawings.clear();
+            u.drawings_at = None;
+        }
+        return true;
+    }
+    if !usable(m) {
+        return false;
+    }
+    if let Some(u) = ui().as_mut() {
+        u.drawings = list;
+        u.drawings_at = Some(std::time::Instant::now());
     }
     true
 }
@@ -337,6 +372,7 @@ pub fn end_tick(m: &Mod) {
                 || crate::voice::badge()
                 || !u.toasts.is_empty()
                 || !u.plates().is_empty()
+                || !u.drawings().is_empty()
                 || u.race_hud.is_some(),
             u.shown,
         )
@@ -856,6 +892,7 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     let output = context.run_ui(raw, |ui| {
         // Not with a page open: the names would lie over its text.
         if !screen {
+            drawings::paint(ui, u.drawings());
             plates::paint(ui, u.plates());
         }
         for (i, surface) in [larp_mod_api::Surface::Menu, larp_mod_api::Surface::Hud]
