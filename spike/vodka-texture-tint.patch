@@ -338,7 +338,7 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..4f079fe 100644
+index 4d01a3f..54975c9 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -383,7 +383,7 @@ index 4d01a3f..4f079fe 100644
              if d.upload.is_some() || !d.gpu.is_empty() {
                  made_ahead(&hosted);
              }
-@@ -1922,6 +1923,214 @@ fn relocated(
+@@ -1922,6 +1923,236 @@ fn relocated(
      r
  }
  
@@ -439,6 +439,7 @@ index 4d01a3f..4f079fe 100644
 +                let twin = hosted.twin();
 +                let subs = subresources(hosted.desc());
 +                ops.push(Op::Copy { from: hosted.clone(), into: twin.clone(), subresources: (0..subs).map(|s| (s, s)).collect() });
++                with_twins(|t| t.insert(Arc::as_ptr(&hosted) as usize, twin.clone()));
 +                backups.push((hosted.clone(), twin));
 +            }
 +            let desc = *hosted.desc();
@@ -533,6 +534,26 @@ index 4d01a3f..4f079fe 100644
 +/// paint: (the texture, its copy), by (path, index).
 +type Backups = HashMap<(u32, u32), Vec<(Arc<Hosted>, Arc<Hosted>)>>;
 +static BACKUPS: Mutex<Option<Backups>> = Mutex::new(None);
++/// The copy aside of each painted texture, by its address: a copy out of a
++/// painted texture into a new one (a level set changing, a move to another
++/// heap) reads the copy instead, so the paint never spreads to a texture
++/// with no copy aside (v15 left trees magenta after a pick so).
++static TWINS: Mutex<Option<HashMap<usize, Arc<Hosted>>>> = Mutex::new(None);
++
++fn with_twins<R>(f: impl FnOnce(&mut HashMap<usize, Arc<Hosted>>) -> R) -> R {
++    f(TWINS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
++}
++
++/// What a copy out of `hosted` into a new texture reads: the title's texels.
++pub(crate) fn source_of(hosted: &Arc<Hosted>) -> Arc<Hosted> {
++    with_twins(|t| t.get(&(Arc::as_ptr(hosted) as usize)).cloned()).unwrap_or_else(|| hosted.clone())
++}
++
++/// `hosted` is painted now (live override or pick).
++pub(crate) fn painted(hosted: &Hosted) -> bool {
++    with_twins(|t| t.contains_key(&(std::ptr::from_ref(hosted) as usize)))
++}
++
 +/// Copies given back, kept a while so that no texture goes while a copy may
 +/// read it (frames end well inside it).
 +static RETIRED: Mutex<Vec<(std::time::Instant, Arc<Hosted>)>> = Mutex::new(Vec::new());
@@ -566,6 +587,7 @@ index 4d01a3f..4f079fe 100644
 +        let keep = retired.split_off(cut);
 +        old = std::mem::replace(&mut *retired, keep);
 +        for (hosted, twin) in taken {
++            with_twins(|t| t.remove(&(Arc::as_ptr(&hosted) as usize)));
 +            let subs = subresources(hosted.desc());
 +            ops.push(Op::Copy { from: twin.clone(), into: hosted, subresources: (0..subs).map(|s| (s, s)).collect() });
 +            retired.push((now, twin));
@@ -598,7 +620,7 @@ index 4d01a3f..4f079fe 100644
  /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
  /// range's image from `offset` (`bytes`) into upload memory, as uploads into
  /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
-@@ -1934,8 +2143,11 @@ fn relocated(
+@@ -1934,8 +2165,11 @@ fn relocated(
  /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
  /// The bytes detiled are counted in `count`. With `hashes`, each piece
  /// detiled is hashed ([`Detiled::hashes`]).
@@ -611,7 +633,7 @@ index 4d01a3f..4f079fe 100644
      shape: &Shape,
      hosted: &Arc<Hosted>,
      new: (u32, u32),
-@@ -1946,6 +2158,7 @@ fn detile(
+@@ -1946,6 +2180,7 @@ fn detile(
      count: usize,
      hashes: bool,
      gpu: bool,
@@ -619,7 +641,7 @@ index 4d01a3f..4f079fe 100644
  ) -> Detiled {
      let _zone = larp_tracy::zone!("mips: detile a read");
      let mut d = Detiled {
-@@ -2068,6 +2281,24 @@ fn detile(
+@@ -2068,6 +2303,24 @@ fn detile(
              continue;
          }
          for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -644,7 +666,16 @@ index 4d01a3f..4f079fe 100644
              d.done.push((level, slice));
              if hashes {
                  // SAFETY: the upload memory holds the footprint, written by
-@@ -3270,7 +3501,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
+@@ -2353,7 +2606,7 @@ fn complete(
+     if let Some((old, subresources, bytes)) = copy {
+         add(CARD_COPIES, subresources.len() as u64);
+         add(CARD_BYTES, bytes);
+-        ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
++        ops.push(Op::Copy { from: source_of(&old), into: hosted.clone(), subresources });
+     }
+     show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+     let hashes = kept_check().then(|| Arc::new(hashes));
+@@ -3270,7 +3523,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
  fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
      let layout = shape.layout();
      let mips = layout.desc.mips;
@@ -654,6 +685,30 @@ index 4d01a3f..4f079fe 100644
      let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
      let missing = ((mips * slices) as usize).saturating_sub(d.done.len());
      if d.misplaced || missing > 0 {
+diff --git a/crates/larp-gpu/src/mips/maintenance.rs b/crates/larp-gpu/src/mips/maintenance.rs
+index ce294ca..c1db960 100644
+--- a/crates/larp-gpu/src/mips/maintenance.rs
++++ b/crates/larp-gpu/src/mips/maintenance.rs
+@@ -146,6 +146,10 @@ fn prepare(caller: Caller) {
+     let Ok(mut history) = HISTORY.get_or_init(Default::default).try_lock() else { return };
+     let limits = Limits::for_pass(caller, sparse.pressure);
+     let placed = history.place_limited(order, &sparse, crate::frame::current(), limits, |source| {
++        // EXPERIMENT (tint): a painted texture stays where it is.
++        if super::painted(source) {
++            return Ok(Attempt::Skip);
++        }
+         let Some(old) = source.made() else {
+             return Ok(Attempt::Skip);
+         };
+@@ -568,7 +572,7 @@ fn publish(
+     let g = &p.source;
+     let new = &p.destination;
+     let mut ops = vec![Op::Copy {
+-        from: g.hosted.clone(),
++        from: super::source_of(&g.hosted),
+         into: new.clone(),
+         subresources: (0..p.count).map(|i| (i, i)).collect(),
+     }];
 diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
 index 4aa7873..702bb53 100644
 --- a/crates/larp-gpu/src/pipeline/manifest.rs
