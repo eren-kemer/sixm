@@ -1,5 +1,5 @@
 description = "Test: put a picture on the Sweet Taylor Farms sign (texture.replace). Needs a runner with the texture override patch."
-version = "0.3"
+version = "0.4"
 client_scripts = ["client.luau"]
-files = ["eren.bmp.b64", "far.bmp.b64"]
+files = ["test.bmp.b64", "far.bmp.b64"]
 autostart = false

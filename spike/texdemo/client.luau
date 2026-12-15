@@ -14,15 +14,15 @@ register_command("texdemo", function(_src, args)
 	local farm = texture.signs().sweet_taylor_farms
 	if what == "on" then
 		-- A named sign: near and far, the same picture.
-		local n, why = texture.replace(SIGN, "eren.bmp.b64")
+		local n, why = texture.replace(SIGN, "test.bmp.b64")
 		report(n, why, "sign, same picture near and far")
 	elseif what == "pair" then
-		-- A named sign with a picture each: "Eren" close up, "FAR" from afar.
-		local n, why = texture.replace(SIGN, { near = "eren.bmp.b64", far = "far.bmp.b64" })
+		-- A named sign with a picture each: the TEST picture close up, "FAR" from afar.
+		local n, why = texture.replace(SIGN, { near = "test.bmp.b64", far = "far.bmp.b64" })
 		report(n, why, "sign, own picture for the far model")
 	elseif what == "near" then
 		-- A {near=, far=} pair with only near.
-		local n, why = texture.replace({ near = farm.near }, "eren.bmp.b64")
+		local n, why = texture.replace({ near = farm.near }, "test.bmp.b64")
 		report(n, why, "near only")
 	elseif what == "list" then
 		-- A plain list of ids.
