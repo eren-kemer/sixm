@@ -371,7 +371,23 @@ pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Resu
     let third = w.next().and_then(|t| number(t));
     let num = |t: Option<&str>| t.and_then(|t| t.parse::<usize>().ok());
     match what {
-        Some("cam") => cam(title),
+        Some("cam") => {
+            // The tested native, read in the same call, to check the record.
+            let native = m
+                .call(
+                    larp_mod_api::natives::GET_FINAL_RENDERED_CAM_COORD,
+                    &larp_mod_api::Args::new(),
+                )
+                .map(|r| r.vector());
+            let check = match native {
+                Some(v) => format!(
+                    "native GET_FINAL_RENDERED_CAM_COORD ({:.2}, {:.2}, {:.2})",
+                    v.x, v.y, v.z
+                ),
+                None => "native GET_FINAL_RENDERED_CAM_COORD: no answer".into(),
+            };
+            cam(title).map(|c| format!("{c}{check}"))
+        }
         Some("known") => known(title),
         Some("default") => default_view(title),
         Some("files") => files(title, num(first).unwrap_or(0), num(second).unwrap_or(8)),
