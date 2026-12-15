@@ -29,6 +29,7 @@ fn interface() -> sixm_egui::Frame {
         primitives: context.tessellate(output.shapes, pixels_per_point),
         textures: output.textures_delta,
         pixels_per_point,
+        pins: Vec::new(),
     }
 }
 
