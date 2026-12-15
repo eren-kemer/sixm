@@ -59,7 +59,7 @@ const MOST_HASHES: usize = 4_000_000;
 const MOST_NODES: usize = 6000;
 const MOST_LINES: usize = 80;
 
-pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index|sign:name> <file.bmp> [x y w h in %, a part only] | tex grid <path:index> (numbered 10% grid, to find a part) | tex clear <path:index> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; needs a runner with the texture override patch)";
+pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index|sign:name> <file.bmp> | tex clear <path:index|sign:name> | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; needs a runner with the texture override patch)";
 
 fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut v = vec![0; len];
@@ -353,69 +353,6 @@ fn pick_line(left: i32) -> Result<String, String> {
     Ok(line)
 }
 
-/// x y w h in percent (decimals allowed) as ten-thousandths.
-fn part(words: &[&str]) -> Option<[u32; 4]> {
-    let mut out = [0u32; 4];
-    for (o, w) in out.iter_mut().zip(words) {
-        let v: f32 = w.trim_end_matches('%').parse().ok()?;
-        if !(0.0..=100.0).contains(&v) {
-            return None;
-        }
-        *o = (v * 100.0).round() as u32;
-    }
-    (out[2] > 0 && out[3] > 0).then_some(out)
-}
-
-/// 3x5 digits, a row of three bits each.
-const DIGITS: [[u8; 5]; 10] = [
-    [7, 5, 5, 5, 7],
-    [2, 6, 2, 2, 7],
-    [7, 1, 7, 4, 7],
-    [7, 1, 3, 1, 7],
-    [5, 5, 7, 1, 1],
-    [7, 4, 7, 1, 7],
-    [7, 4, 7, 5, 7],
-    [7, 1, 1, 1, 1],
-    [7, 5, 7, 5, 7],
-    [7, 5, 7, 1, 7],
-];
-
-/// Digit `d` black on yellow, 5x7 RGBA (a pixel of margin).
-fn digit(d: usize) -> (u32, u32, Vec<u8>) {
-    let mut rgba = Vec::with_capacity(5 * 7 * 4);
-    for y in 0..7 {
-        for x in 0..5 {
-            let on =
-                (1..6).contains(&y) && (1..4).contains(&x) && DIGITS[d][y - 1] >> (3 - x) & 1 == 1;
-            rgba.extend_from_slice(if on {
-                &[0, 0, 0, 255]
-            } else {
-                &[255, 230, 0, 255]
-            });
-        }
-    }
-    (5, 7, rgba)
-}
-
-/// The grid `tex grid` paints: lines every 10% and the numbers of the
-/// columns (top) and rows (left), as (part, image) in ten-thousandths.
-fn grid() -> Vec<([u32; 4], (u32, u32, Vec<u8>))> {
-    let line = (1, 1, vec![255, 230, 0, 255]);
-    let mut out = Vec::new();
-    for i in 0..=10u32 {
-        let at = (i * 1000).min(9_920);
-        out.push(([at, 0, 80, 10_000], line.clone()));
-        out.push(([0, at, 10_000, 80], line.clone()));
-    }
-    for i in 0..10u32 {
-        out.push(([i * 1000 + 150, 150, 350, 450], digit(i as usize)));
-        if i > 0 {
-            out.push(([150, i * 1000 + 150, 350, 450], digit(i as usize)));
-        }
-    }
-    out
-}
-
 pub(crate) fn parse_id(text: &str) -> Option<(u32, u32)> {
     let (p, i) = text.split_once(':')?;
     Some((
@@ -503,25 +440,6 @@ pub(crate) mod runner {
         // SAFETY: the export's signature; `rgba` holds width * height * 4 bytes.
         let f: Override = unsafe { std::mem::transmute(f) };
         Ok(unsafe { f(path, index, rgba.as_ptr(), width, height) })
-    }
-
-    pub(super) fn replace_region(
-        path: u32,
-        index: u32,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-        rect: [u32; 4],
-    ) -> Result<i32, String> {
-        type Region =
-            unsafe extern "C" fn(u32, u32, *const u8, u32, u32, u32, u32, u32, u32) -> i32;
-        let f = find("override_region").ok_or(
-            "this runner can't paint part of a texture (needs the texture override patch v18+)",
-        )?;
-        // SAFETY: the export's signature; `rgba` holds width * height * 4 bytes.
-        let f: Region = unsafe { std::mem::transmute(f) };
-        let [x, y, w, h] = rect;
-        Ok(unsafe { f(path, index, rgba.as_ptr(), width, height, x, y, w, h) })
     }
 
     const NO_PICK: &str =
@@ -733,52 +651,21 @@ pub(crate) fn command<'a>(
         }
         Some("replace") => {
             let (path, index) = w.next().and_then(parse_id).ok_or(USAGE)?;
-            let words: Vec<&str> = w.collect();
-            // A part: the last four words, x y w h in percent of the texture.
-            let (file, rect) = match words
-                .len()
-                .checked_sub(4)
-                .map(|at| (at, part(&words[at..])))
-            {
-                Some((at, Some(rect))) => (words[..at].join(" "), Some(rect)),
-                _ => (words.join(" "), None),
-            };
+            let file = w.collect::<Vec<_>>().join(" ");
             let file = file.trim().trim_matches('"');
             if file.is_empty() {
                 return Err(USAGE.into());
             }
             let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
             let (wd, ht, rgba) = bmp(&bytes).map_err(|e| format!("{file}: {e}"))?;
-            let n = match rect {
-                Some(rect) => runner::replace_region(path, index, wd, ht, &rgba, rect)?,
-                None => runner::replace(path, index, wd, ht, &rgba)?,
-            };
+            let n = runner::replace(path, index, wd, ht, &rgba)?;
             return if n < 0 {
                 Err(format!("the runner refused {path:08x}:{index} ({n})"))
-            } else if let Some([x, y, w, h]) = rect {
-                Ok(format!(
-                    "{path:08x}:{index} part x {}% y {}% w {}% h {}% -> {file} ({wd}x{ht}): {n} texture(s) on screen repainted; tex clear {path:08x}:{index} undoes every part",
-                    x as f32 / 100.0,
-                    y as f32 / 100.0,
-                    w as f32 / 100.0,
-                    h as f32 / 100.0
-                ))
             } else {
                 Ok(format!(
                     "{path:08x}:{index} -> {file} ({wd}x{ht}): {n} texture(s) on screen repainted now, later loads painted too"
                 ))
             };
-        }
-        Some("grid") => {
-            let (path, index) = w.next().and_then(parse_id).ok_or(USAGE)?;
-            let mut n = 0;
-            for (rect, (gw, gh, rgba)) in grid() {
-                n = n.max(runner::replace_region(path, index, gw, gh, &rgba, rect)?);
-            }
-            return Ok(format!(
-                "{path:08x}:{index}: grid drawn ({n} texture(s) on screen): yellow lines every 10%, column numbers along the top, row numbers down the left. \
-                 A part from column C to C2 and row R to R2 is tex replace {path:08x}:{index} <file.bmp> C*10 R*10 (C2-C+1)*10 (R2-R+1)*10. tex clear {path:08x}:{index} takes the grid away"
-            ));
         }
         Some("pick") => {
             return match pick_word(w.next()).ok_or(PICK_HELP)? {
@@ -920,27 +807,6 @@ mod tests {
         assert!(!heap(0x1_2824_e091, title));
         assert!(!heap(0x500, title));
         assert!(!heap(0xC4A9_C59F_29BB_24DD, title));
-    }
-
-    #[test]
-    fn parts_and_grid() {
-        assert_eq!(
-            part(&["20", "10", "50", "40.5"]),
-            Some([2000, 1000, 5000, 4050])
-        );
-        assert_eq!(part(&["20", "10", "0", "40"]), None);
-        assert_eq!(part(&["a", "10", "5", "40"]), None);
-        assert_eq!(part(&["120", "10", "5", "40"]), None);
-        let g = grid();
-        assert_eq!(g.len(), 22 + 19);
-        assert!(
-            g.iter()
-                .all(|([x, y, w, h], (gw, gh, rgba))| x + w <= 10_000
-                    && y + h <= 10_000
-                    && rgba.len() == (gw * gh * 4) as usize)
-        );
-        let (_, _, one) = digit(1);
-        assert_eq!(&one[(1 * 5 + 2) * 4..(1 * 5 + 2) * 4 + 3], &[0, 0, 0]);
     }
 
     #[test]
