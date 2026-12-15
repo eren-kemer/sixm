@@ -1,14 +1,17 @@
 diff --git a/apps/larp/build.rs b/apps/larp/build.rs
-index bf8c9d1..53efd73 100644
+index bf8c9d1..f952a17 100644
 --- a/apps/larp/build.rs
 +++ b/apps/larp/build.rs
-@@ -36,6 +36,9 @@ fn main() {
+@@ -36,6 +36,12 @@ fn main() {
      if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
          println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
          println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
 +        // EXPERIMENT (SixM texture spike): the live texture override.
 +        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_override");
 +        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_clear");
++        for f in ["start", "answer", "colours", "left", "stop"] {
++            println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_texture_pick_{f}");
++        }
      }
      replacements();
      build_id();
@@ -26,10 +29,10 @@ index 01cc0fe..6af67d1 100644
  mod first_person_fov;
 diff --git a/apps/larp/src/texture_api.rs b/apps/larp/src/texture_api.rs
 new file mode 100644
-index 0000000..77bcb3f
+index 0000000..b783c68
 --- /dev/null
 +++ b/apps/larp/src/texture_api.rs
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,84 @@
 +//! EXPERIMENT (SixM texture spike): the live texture override for mods,
 +//! exported by name (`build.rs`). A mod finds them with `GetProcAddress` on
 +//! the process's own module.
@@ -58,6 +61,61 @@ index 0000000..77bcb3f
 +#[unsafe(no_mangle)]
 +pub extern "C" fn vodka_texture_clear(path: u32, index: u32) -> i32 {
 +    i32::from(larp_gpu::texture_clear(path, index))
++}
++
++/// Starts a pick: every streamed texture shown now with a side of at least
++/// `min` texels is painted in one of four colours (magenta, green, cyan,
++/// yellow). The textures in it, or minus that number when there are too many
++/// to paint at once (a larger `min`).
++#[unsafe(no_mangle)]
++pub extern "C" fn vodka_texture_pick_start(min: u32) -> i32 {
++    match larp_gpu::pick_start(min) {
++        Ok(n) => i32::try_from(n).unwrap_or(i32::MAX),
++        Err(n) => -i32::try_from(n).unwrap_or(i32::MAX),
++    }
++}
++
++/// The colour the thing looked at has now (0 magenta, 1 green, 2 cyan,
++/// 3 yellow), or -1 for none of them (ends the pick). The textures left:
++/// 1 means found, 0 means the pick ended.
++#[unsafe(no_mangle)]
++pub extern "C" fn vodka_texture_pick_answer(colour: i32) -> i32 {
++    let colour = usize::try_from(colour).ok();
++    i32::try_from(larp_gpu::pick_answer(colour)).unwrap_or(i32::MAX)
++}
++
++/// The colours in use now (fewer than four near the end).
++#[unsafe(no_mangle)]
++pub extern "C" fn vodka_texture_pick_colours() -> i32 {
++    larp_gpu::pick_colours() as i32
++}
++
++/// Writes up to `most` (path, index) pairs of the textures still in the pick
++/// to `out` (2 * `most` u32s). The number written.
++///
++/// # Safety
++/// `out` points to `2 * most` writable u32s.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn vodka_texture_pick_left(out: *mut u32, most: u32) -> i32 {
++    if out.is_null() {
++        return 0;
++    }
++    let left = larp_gpu::pick_left(most as usize);
++    for (i, (path, index)) in left.iter().enumerate() {
++        // SAFETY: the caller's.
++        unsafe {
++            *out.add(2 * i) = *path;
++            *out.add(2 * i + 1) = *index;
++        }
++    }
++    left.len() as i32
++}
++
++/// Ends the pick: every texture it painted gets its texels back. The number
++/// given back.
++#[unsafe(no_mangle)]
++pub extern "C" fn vodka_texture_pick_stop() -> i32 {
++    i32::try_from(larp_gpu::pick_stop()).unwrap_or(i32::MAX)
 +}
 diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
 index 6071710..fc9d0f2 100644
@@ -133,7 +191,7 @@ index 6071710..fc9d0f2 100644
  
  /// Zero samples decode to green in YCoCg and two-channel normals. Give
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index fe576dc..a0b1a0c 100644
+index fe576dc..b6118b8 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
 @@ -44,6 +44,8 @@ pub mod pager;
@@ -141,7 +199,7 @@ index fe576dc..a0b1a0c 100644
  /// Streamed mip levels on the card, under handles (in the title's memory's place).
  pub mod mips;
 +pub(crate) mod tint;
-+pub use tint::{texture_clear, texture_override};
++pub use tint::{PICK_COLOURS, pick_answer, pick_colours, pick_left, pick_start, pick_stop, texture_clear, texture_override};
  mod detile_gpu;
  mod bufobj;
  /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -270,7 +328,7 @@ index 5551f51..be84930 100644
  
  /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 4d01a3f..de30cd8 100644
+index 4d01a3f..93be950 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1225,7 +1225,7 @@ pub fn landed(into: Destination, ok: bool) {
@@ -315,7 +373,7 @@ index 4d01a3f..de30cd8 100644
              if d.upload.is_some() || !d.gpu.is_empty() {
                  made_ahead(&hosted);
              }
-@@ -1922,6 +1923,131 @@ fn relocated(
+@@ -1922,6 +1923,183 @@ fn relocated(
      r
  }
  
@@ -323,76 +381,110 @@ index 4d01a3f..de30cd8 100644
 +/// texture on the card that a handle of content `content` shows, by an upload
 +/// ahead of the next submission. The number of textures queued.
 +pub(crate) fn repaint(content: Content, paint: &crate::tint::Paint) -> usize {
-+    let shown = on_card(content);
++    repaint_many(&[(content, paint.clone())])
++}
++
++/// [`repaint`] of many contents, the card looked through once.
++pub(crate) fn repaint_many(paints: &[(Content, crate::tint::Paint)]) -> usize {
++    let wanted: HashSet<Content> = paints.iter().map(|(c, _)| *c).collect();
++    let mut card = on_card(&wanted);
 +    let mut ops = Vec::new();
 +    let mut backups = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
-+    let backups = backups.get_or_insert_with(Default::default).entry((content.path, content.index)).or_default();
-+    for hosted in shown {
-+        // The title's texels first, for a clear ([`restore`]).
-+        if !backups.iter().any(|(h, _)| Arc::ptr_eq(h, &hosted)) {
-+            let twin = hosted.twin();
-+            let desc = hosted.desc();
-+            let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
-+            ops.push(Op::Copy { from: hosted.clone(), into: twin.clone(), subresources: (0..subs).map(|s| (s, s)).collect() });
-+            backups.push((hosted.clone(), twin));
-+        }
-+        let desc = *hosted.desc();
-+        let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
-+        let mut parts = Vec::new();
-+        let mut total = 0u64;
-+        for sub in 0..subs.min(64) {
-+            let Some((mut f, rows, row_bytes, n)) = footprint(&desc, sub) else { continue };
-+            total = total.next_multiple_of(PLACEMENT);
-+            f.Offset = total;
-+            total += n;
-+            parts.push((sub, f, rows, row_bytes));
-+        }
-+        if parts.is_empty() {
-+            continue;
-+        }
-+        let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else { continue };
-+        let mut copies = Vec::new();
-+        for (sub, mut f, rows, row_bytes) in parts {
-+            // SAFETY: the upload memory holds `total` bytes, every footprint.
-+            unsafe {
-+                crate::tint::fill(data, f.Offset, f.Footprint.RowPitch, f.Footprint.Width, f.Footprint.Height, rows, f.Footprint.Depth, row_bytes, desc.Format, paint);
++    let backups = backups.get_or_insert_with(Default::default);
++    for (content, paint) in paints {
++        let shown = card.remove(content).unwrap_or_default();
++        let backups = backups.entry((content.path, content.index)).or_default();
++        for hosted in shown {
++            // The title's texels first, for a clear ([`restore`]).
++            if !backups.iter().any(|(h, _)| Arc::ptr_eq(h, &hosted)) {
++                let twin = hosted.twin();
++                let desc = hosted.desc();
++                let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++                ops.push(Op::Copy { from: hosted.clone(), into: twin.clone(), subresources: (0..subs).map(|s| (s, s)).collect() });
++                backups.push((hosted.clone(), twin));
 +            }
-+            f.Offset += at;
-+            copies.push((sub, f));
++            let desc = *hosted.desc();
++            let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++            let mut parts = Vec::new();
++            let mut total = 0u64;
++            for sub in 0..subs.min(64) {
++                let Some((mut f, rows, row_bytes, n)) = footprint(&desc, sub) else { continue };
++                total = total.next_multiple_of(PLACEMENT);
++                f.Offset = total;
++                total += n;
++                parts.push((sub, f, rows, row_bytes));
++            }
++            if parts.is_empty() {
++                continue;
++            }
++            let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else { continue };
++            let mut copies = Vec::new();
++            for (sub, mut f, rows, row_bytes) in parts {
++                // SAFETY: the upload memory holds `total` bytes, every footprint.
++                unsafe {
++                    crate::tint::fill(data, f.Offset, f.Footprint.RowPitch, f.Footprint.Width, f.Footprint.Height, rows, f.Footprint.Depth, row_bytes, desc.Format, paint);
++                }
++                f.Offset += at;
++                copies.push((sub, f));
++            }
++            ops.push(Op::Upload { into: hosted, buffer, copies });
 +        }
-+        ops.push(Op::Upload { into: hosted, buffer, copies });
 +    }
-+    let n = ops.len();
++    drop(backups);
++    let n = ops.iter().filter(|o| matches!(o, Op::Upload { .. })).count();
 +    queue(ops);
 +    n
 +}
 +
-+/// Every complete texture of `content` on the card: the ones handles show,
-+/// and the kept ones (a level set shown before, which a handle going back to
-+/// it shows again without an upload).
-+fn on_card(content: Content) -> Vec<Arc<Hosted>> {
++/// Every complete texture of the contents `wanted` on the card: the ones
++/// handles show, and the kept ones (a level set shown before, which a handle
++/// going back to it shows again without an upload).
++fn on_card(wanted: &HashSet<Content>) -> HashMap<Content, Vec<Arc<Hosted>>> {
 +    with_mips_read(|m| {
-+        let mut out: Vec<Arc<Hosted>> = Vec::new();
-+        let mut add = |h: &Arc<Hosted>| {
-+            if h.ready() && !out.iter().any(|o| Arc::ptr_eq(o, h)) {
-+                out.push(h.clone());
++        let mut out: HashMap<Content, Vec<Arc<Hosted>>> = HashMap::new();
++        let mut add = |c: Content, h: &Arc<Hosted>| {
++            let v = out.entry(c).or_default();
++            if h.ready() && !v.iter().any(|o| Arc::ptr_eq(o, h)) {
++                v.push(h.clone());
 +            }
 +        };
-+        let Some(m) = m else { return Vec::new() };
++        let Some(m) = m else { return HashMap::new() };
 +        for slot in &m.slots {
 +            let Some(r) = &slot.record else { continue };
-+            if r.range.content == Some(content)
++            if let Some(c) = r.range.content
++                && wanted.contains(&c)
 +                && let Some((_, _, hosted)) = &r.shown
 +            {
-+                add(hosted);
++                add(c, hosted);
 +            }
 +        }
 +        for (name, stored) in &m.store.by_name {
-+            if (name.path, name.index) == (content.path, content.index) {
-+                add(&stored.hosted);
++            let c = Content { path: name.path, index: name.index };
++            if wanted.contains(&c) {
++                add(c, &stored.hosted);
 +            }
 +        }
 +        out
++    })
++}
++
++/// EXPERIMENT (`crate::tint`, the pick): the contents a handle shows now, of
++/// textures at least `min` texels on their longer side.
++pub(crate) fn shown_now(min: u32) -> Vec<Content> {
++    with_mips_read(|m| {
++        let Some(m) = m else { return Vec::new() };
++        let mut out = HashSet::new();
++        for slot in &m.slots {
++            let Some(r) = &slot.record else { continue };
++            if let Some(c) = r.range.content
++                && let Some((_, _, hosted)) = &r.shown
++                && hosted.ready()
++                && hosted.desc().Width.max(u64::from(hosted.desc().Height)) >= u64::from(min)
++            {
++                out.insert(c);
++            }
++        }
++        out.into_iter().collect()
 +    })
 +}
 +
@@ -400,28 +492,46 @@ index 4d01a3f..de30cd8 100644
 +/// paint: (the texture, its copy), by (path, index).
 +type Backups = HashMap<(u32, u32), Vec<(Arc<Hosted>, Arc<Hosted>)>>;
 +static BACKUPS: Mutex<Option<Backups>> = Mutex::new(None);
-+/// Copies given back, kept so that no texture goes while a copy may read it.
-+static RETIRED: Mutex<Vec<Arc<Hosted>>> = Mutex::new(Vec::new());
++/// Copies given back, kept a while so that no texture goes while a copy may
++/// read it (frames end well inside it).
++static RETIRED: Mutex<Vec<(std::time::Instant, Arc<Hosted>)>> = Mutex::new(Vec::new());
++const RETIRE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 +
 +/// EXPERIMENT (`crate::tint`): an override of `content` is gone: the
 +/// textures it painted on the card get the title's texels back from their
 +/// copies. The number given back (textures painted at a later upload have no
 +/// copy and keep the paint until they are uploaded again).
 +pub(crate) fn restore(content: Content) -> usize {
-+    let taken = BACKUPS
-+        .lock()
-+        .unwrap_or_else(|e| e.into_inner())
-+        .as_mut()
-+        .and_then(|b| b.remove(&(content.path, content.index)))
-+        .unwrap_or_default();
-+    let mut ops = Vec::new();
-+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-+    for (hosted, twin) in taken {
-+        let desc = hosted.desc();
-+        let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
-+        ops.push(Op::Copy { from: twin.clone(), into: hosted, subresources: (0..subs).map(|s| (s, s)).collect() });
-+        retired.push(twin);
++    restore_many(&[content])
++}
++
++/// [`restore`] of many contents.
++pub(crate) fn restore_many(contents: &[Content]) -> usize {
++    let mut taken = Vec::new();
++    {
++        let mut b = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(b) = b.as_mut() {
++            for c in contents {
++                taken.extend(b.remove(&(c.path, c.index)).unwrap_or_default());
++            }
++        }
 +    }
++    let mut ops = Vec::new();
++    let now = std::time::Instant::now();
++    // Old copies go after the lock is let go (COM releases can enter the driver).
++    let old: Vec<(std::time::Instant, Arc<Hosted>)>;
++    {
++        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
++        let keep = retired.split_off(retired.partition_point(|(at, _)| now.duration_since(*at) >= RETIRE_FOR));
++        old = std::mem::replace(&mut *retired, keep);
++        for (hosted, twin) in taken {
++            let desc = hosted.desc();
++            let subs = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
++            ops.push(Op::Copy { from: twin.clone(), into: hosted, subresources: (0..subs).map(|s| (s, s)).collect() });
++            retired.push((now, twin));
++        }
++    }
++    drop(old);
 +    let n = ops.len();
 +    queue(ops);
 +    n
@@ -447,7 +557,7 @@ index 4d01a3f..de30cd8 100644
  /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
  /// range's image from `offset` (`bytes`) into upload memory, as uploads into
  /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
-@@ -1934,8 +2060,11 @@ fn relocated(
+@@ -1934,8 +2112,11 @@ fn relocated(
  /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
  /// The bytes detiled are counted in `count`. With `hashes`, each piece
  /// detiled is hashed ([`Detiled::hashes`]).
@@ -460,7 +570,7 @@ index 4d01a3f..de30cd8 100644
      shape: &Shape,
      hosted: &Arc<Hosted>,
      new: (u32, u32),
-@@ -1946,6 +2075,7 @@ fn detile(
+@@ -1946,6 +2127,7 @@ fn detile(
      count: usize,
      hashes: bool,
      gpu: bool,
@@ -468,7 +578,7 @@ index 4d01a3f..de30cd8 100644
  ) -> Detiled {
      let _zone = larp_tracy::zone!("mips: detile a read");
      let mut d = Detiled {
-@@ -2068,6 +2198,24 @@ fn detile(
+@@ -2068,6 +2250,24 @@ fn detile(
              continue;
          }
          for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -493,7 +603,7 @@ index 4d01a3f..de30cd8 100644
              d.done.push((level, slice));
              if hashes {
                  // SAFETY: the upload memory holds the footprint, written by
-@@ -3270,7 +3418,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
+@@ -3270,7 +3470,8 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
  fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
      let layout = shape.layout();
      let mips = layout.desc.mips;
@@ -604,10 +714,10 @@ index 44288a3..3330479 100644
                  .iter()
 diff --git a/crates/larp-gpu/src/tint.rs b/crates/larp-gpu/src/tint.rs
 new file mode 100644
-index 0000000..98dc5de
+index 0000000..d55f18f
 --- /dev/null
 +++ b/crates/larp-gpu/src/tint.rs
-@@ -0,0 +1,1074 @@
+@@ -0,0 +1,1191 @@
 +//! EXPERIMENT (SixM texture-replacement spike): streamed textures shown with
 +//! other pixels, chosen at start by `VODKA_TEXTURE_TINT`, written where the
 +//! layer uploads them.
@@ -723,9 +833,9 @@ index 0000000..98dc5de
 +
 +static RULES: OnceLock<Vec<(Target, Rule)>> = OnceLock::new();
 +/// Live overrides by (path hash, index).
-+static LIVE: std::sync::RwLock<Option<std::collections::HashMap<(u32, u32), Arc<Image>>>> = std::sync::RwLock::new(None);
++static LIVE: std::sync::RwLock<Option<std::collections::HashMap<(u32, u32), Paint>>> = std::sync::RwLock::new(None);
 +
-+fn live(c: Content) -> Option<Arc<Image>> {
++fn live(c: Content) -> Option<Paint> {
 +    LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(c.path, c.index)).cloned()
 +}
 +
@@ -738,7 +848,11 @@ index 0000000..98dc5de
 +        return None;
 +    }
 +    let image = Arc::new(Image { width, height, rgba: rgba[..(width * height * 4) as usize].to_vec() });
-+    LIVE.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((path, index), image.clone());
++    LIVE.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((path, index), Paint::Image(image.clone()));
++    // An override of a texture the pick painted takes it out of the pick.
++    if let Some(p) = PICK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        p.left.retain(|c| (c.path, c.index) != (path, index));
++    }
 +    let n = crate::mips::repaint(Content { path, index }, &Paint::Image(image));
 +    tracing::warn!("VODKA_TEXTURE_TINT: live override {path:08x}:{index} ({width}x{height}), {n} on the card repainted");
 +    Some(n)
@@ -753,6 +867,119 @@ index 0000000..98dc5de
 +    tracing::warn!("VODKA_TEXTURE_TINT: live override {path:08x}:{index} cleared, {n} on the card given back");
 +    had
 +}
++/// EXPERIMENT: the pick, a texture found by looking at it. Every streamed
++/// texture a handle shows now (at least `min` texels on a side) is painted
++/// in one of four colours. The player says which colour the thing they look
++/// at has; the others get their texels back and that colour's textures are
++/// split again, until one is left.
++struct Pick {
++    /// The textures still in the pick, in groups by colour.
++    groups: Vec<Vec<Content>>,
++    left: Vec<Content>,
++}
++static PICK: std::sync::Mutex<Option<Pick>> = std::sync::Mutex::new(None);
++/// Magenta, green, cyan, yellow.
++pub const PICK_COLOURS: [[u8; 3]; 4] = [[255, 0, 255], [0, 255, 0], [0, 255, 255], [255, 255, 0]];
++/// More than this is too much to paint at once: a larger `min`.
++const PICK_MOST: usize = 12_000;
++
++/// Splits `left` into colour groups, round the list (so neighbours in a
++/// file, often a model's set, land in different colours).
++fn groups(left: &[Content]) -> Vec<Vec<Content>> {
++    let n = left.len().min(PICK_COLOURS.len());
++    let mut g = vec![Vec::new(); n];
++    for (i, c) in left.iter().enumerate() {
++        g[i % n].push(*c);
++    }
++    g
++}
++
++fn paint_groups(groups: &[Vec<Content>]) -> usize {
++    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
++    let live = live.get_or_insert_with(Default::default);
++    let mut all = Vec::new();
++    for (g, cs) in groups.iter().enumerate() {
++        for c in cs {
++            let paint = Paint::Solid(PICK_COLOURS[g]);
++            live.insert((c.path, c.index), paint.clone());
++            all.push((*c, paint));
++        }
++    }
++    crate::mips::repaint_many(&all)
++}
++
++fn give_back(cs: &[Content]) -> usize {
++    if let Some(live) = LIVE.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        for c in cs {
++            live.remove(&(c.path, c.index));
++        }
++    }
++    crate::mips::restore_many(cs)
++}
++
++/// Starts a pick (ending one that runs). The textures in it, or `Err` with
++/// the number if there are more than this paints at once.
++pub fn pick_start(min: u32) -> Result<usize, usize> {
++    pick_stop();
++    let user: std::collections::HashSet<(u32, u32)> =
++        LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
++    let mut left: Vec<Content> = crate::mips::shown_now(min).into_iter().filter(|c| !user.contains(&(c.path, c.index))).collect();
++    left.sort_by_key(|c| (c.path, c.index));
++    if left.len() > PICK_MOST {
++        tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures (min {min}) refused", left.len());
++        return Err(left.len());
++    }
++    let groups = groups(&left);
++    let n = paint_groups(&groups);
++    tracing::warn!("VODKA_TEXTURE_TINT: pick of {} textures (min {min}), {n} on the card painted", left.len());
++    let count = left.len();
++    *PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pick { groups, left });
++    Ok(count)
++}
++
++/// The colour (index in [`PICK_COLOURS`]) the thing looked at has, or none
++/// of them (the pick ends: the thing is no texture in it). The textures left,
++/// in as many colours as [`pick_colours`] says. 1: found ([`pick_left`]),
++/// still painted until [`pick_stop`].
++pub fn pick_answer(colour: Option<usize>) -> usize {
++    let mut g = PICK.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(p) = g.as_mut() else { return 0 };
++    let Some(chosen) = colour.and_then(|c| p.groups.get(c)).cloned() else {
++        drop(g);
++        pick_stop();
++        return 0;
++    };
++    let gone: Vec<Content> = p.left.iter().filter(|c| !chosen.contains(c)).copied().collect();
++    p.left = chosen;
++    p.groups = groups(&p.left);
++    let groups = p.groups.clone();
++    let left = p.left.len();
++    drop(g);
++    let back = give_back(&gone);
++    let n = paint_groups(&groups);
++    tracing::warn!("VODKA_TEXTURE_TINT: pick: {left} left ({back} given back, {n} repainted)");
++    left
++}
++
++/// The colours in use now.
++pub fn pick_colours() -> usize {
++    PICK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |p| p.groups.len())
++}
++
++/// The textures still in the pick (the first `most`).
++pub fn pick_left(most: usize) -> Vec<(u32, u32)> {
++    PICK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.left.iter().take(most).map(|c| (c.path, c.index)).collect()).unwrap_or_default()
++}
++
++/// Ends the pick: every texture it painted gets its texels back.
++pub fn pick_stop() -> usize {
++    let taken = PICK.lock().unwrap_or_else(|e| e.into_inner()).take();
++    let Some(p) = taken else { return 0 };
++    let n = give_back(&p.left);
++    tracing::warn!("VODKA_TEXTURE_TINT: pick ended, {n} given back");
++    n
++}
++
 +/// Levels painted, and levels of a format this does not write.
 +pub(crate) static TINTED: AtomicU64 = AtomicU64::new(0);
 +pub(crate) static UNTINTED: AtomicU64 = AtomicU64::new(0);
@@ -882,8 +1109,8 @@ index 0000000..98dc5de
 +/// The paint for a texture of this content, if a rule names it (the most
 +/// specific rule wins).
 +pub(crate) fn colour(content: Option<Content>, texinfo: usize) -> Option<Paint> {
-+    if let Some(i) = content.and_then(live) {
-+        return Some(Paint::Image(i));
++    if let Some(p) = content.and_then(live) {
++        return Some(p);
 +    }
 +    let rules = rules();
 +    if rules.is_empty() {

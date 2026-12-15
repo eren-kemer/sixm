@@ -59,7 +59,7 @@ const MOST_HASHES: usize = 4_000_000;
 const MOST_NODES: usize = 6000;
 const MOST_LINES: usize = 80;
 
-pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index> <file.bmp> | tex clear <path:index> (Vodka tint build only)";
+pub(crate) const USAGE: &str = "tex cam | tex known | tex default | tex files [from] [count] | tex slots [from] [count] | tex mem <addr|title+rva> [bytes] | tex find <hash> | tex count | tex walk <veh|me|addr> [depth 1-4] [bytes] (all read-only) | tex ids <veh|me|addr> (texture ids path:index) | tex replace <path:index> <file.bmp> | tex clear <path:index> | tex pick [min px, 128] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour; Vodka tint build only)";
 
 fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut v = vec![0; len];
@@ -288,6 +288,62 @@ fn ids(title: usize, start: usize) -> String {
 }
 
 /// `<path hex>:<index>`.
+/// The pick's colours, in the runner's order.
+const PICK_COLOURS: [&str; 4] = ["magenta", "green", "cyan", "yellow"];
+
+/// What a `tex pick` word asks for.
+#[derive(Debug, PartialEq)]
+enum PickWord {
+    Start(u32),
+    Colour(i32),
+    Stop,
+}
+
+fn pick_word(word: Option<&str>) -> Option<PickWord> {
+    let Some(w) = word else {
+        return Some(PickWord::Start(128));
+    };
+    let w = w.to_ascii_lowercase();
+    if let Ok(min) = w.parse::<u32>() {
+        return Some(PickWord::Start(min));
+    }
+    Some(match w.as_str() {
+        "m" | "magenta" | "pink" | "purple" => PickWord::Colour(0),
+        "g" | "green" => PickWord::Colour(1),
+        "c" | "cyan" | "blue" | "teal" => PickWord::Colour(2),
+        "y" | "yellow" => PickWord::Colour(3),
+        "n" | "none" | "no" => PickWord::Colour(-1),
+        "stop" | "done" | "off" | "end" => PickWord::Stop,
+        _ => return None,
+    })
+}
+
+/// The line after a pick step: `left` textures in the pick.
+fn pick_line(left: i32) -> Result<String, String> {
+    if left <= 0 {
+        return Ok("pick ended, every colour given back (the thing isn't a streamed texture of that size: try `tex pick 32`, or it isn't streamed at all)".into());
+    }
+    if left == 1 {
+        let (path, index) = runner::pick_left(1)?.first().copied().ok_or("pick ended")?;
+        return Ok(format!(
+            "found {path:08x}:{index} (magenta now). Next: tex replace {path:08x}:{index} <file.bmp>, or tex pick stop to give it back"
+        ));
+    }
+    let k = runner::pick_colours()?.clamp(1, 4) as usize;
+    let mut line = format!(
+        "{left} textures left in {}. Look at the thing, then tex pick <colour>, or tex pick none if it has none of them",
+        PICK_COLOURS[..k].join("/")
+    );
+    if left <= 8 {
+        let ids: Vec<String> = runner::pick_left(8)?
+            .iter()
+            .map(|(p, i)| format!("{p:08x}:{i}"))
+            .collect();
+        line += &format!(" ({})", ids.join(", "));
+    }
+    Ok(line)
+}
+
 fn parse_id(text: &str) -> Option<(u32, u32)> {
     let (p, i) = text.split_once(':')?;
     Some((
@@ -369,6 +425,42 @@ mod runner {
         // SAFETY: the export's signature; `rgba` holds width * height * 4 bytes.
         let f: Override = unsafe { std::mem::transmute(f) };
         Ok(unsafe { f(path, index, rgba.as_ptr(), width, height) })
+    }
+
+    const NO_PICK: &str = "this runner has no texture pick (needs the Vodka tint build v12+)";
+
+    fn pick_fn<T: Copy>(name: &[u8]) -> Result<T, String> {
+        let f = find(name).ok_or(NO_PICK)?;
+        // SAFETY: T is the export's fn type; same size as a pointer.
+        Ok(unsafe { std::mem::transmute_copy(&f) })
+    }
+
+    pub(super) fn pick_start(min: u32) -> Result<i32, String> {
+        let f: unsafe extern "C" fn(u32) -> i32 = pick_fn(b"vodka_texture_pick_start\0")?;
+        Ok(unsafe { f(min) })
+    }
+
+    pub(super) fn pick_answer(colour: i32) -> Result<i32, String> {
+        let f: unsafe extern "C" fn(i32) -> i32 = pick_fn(b"vodka_texture_pick_answer\0")?;
+        Ok(unsafe { f(colour) })
+    }
+
+    pub(super) fn pick_colours() -> Result<i32, String> {
+        let f: unsafe extern "C" fn() -> i32 = pick_fn(b"vodka_texture_pick_colours\0")?;
+        Ok(unsafe { f() })
+    }
+
+    pub(super) fn pick_left(most: usize) -> Result<Vec<(u32, u32)>, String> {
+        let f: unsafe extern "C" fn(*mut u32, u32) -> i32 = pick_fn(b"vodka_texture_pick_left\0")?;
+        let mut out = vec![0u32; 2 * most];
+        // SAFETY: `out` holds 2 * most u32s.
+        let n = unsafe { f(out.as_mut_ptr(), most as u32) }.clamp(0, most as i32) as usize;
+        Ok(out[..2 * n].chunks(2).map(|c| (c[0], c[1])).collect())
+    }
+
+    pub(super) fn pick_stop() -> Result<i32, String> {
+        let f: unsafe extern "C" fn() -> i32 = pick_fn(b"vodka_texture_pick_stop\0")?;
+        Ok(unsafe { f() })
     }
 
     pub(super) fn clear(path: u32, index: u32) -> Result<i32, String> {
@@ -529,6 +621,29 @@ pub(crate) fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Resu
                 ))
             };
         }
+        Some("pick") => {
+            return match pick_word(w.next()).ok_or(USAGE)? {
+                PickWord::Start(min) => {
+                    let n = runner::pick_start(min)?;
+                    if n < 0 {
+                        Err(format!(
+                            "{} textures of {min}+ on screen: too many to paint at once, try tex pick {}",
+                            -n,
+                            min * 2
+                        ))
+                    } else if n == 0 {
+                        Err(format!("no streamed texture of {min}+ on screen"))
+                    } else {
+                        pick_line(n)
+                    }
+                }
+                PickWord::Colour(c) => pick_line(runner::pick_answer(c)?),
+                PickWord::Stop => {
+                    let n = runner::pick_stop()?;
+                    Ok(format!("pick ended, {n} texture(s) given back"))
+                }
+            };
+        }
         Some("clear") => {
             let (path, index) = w.next().and_then(parse_id).ok_or(USAGE)?;
             let n = runner::clear(path, index)?;
@@ -637,6 +752,17 @@ mod tests {
         assert!(!heap(0x1_2824_e091, title));
         assert!(!heap(0x500, title));
         assert!(!heap(0xC4A9_C59F_29BB_24DD, title));
+    }
+
+    #[test]
+    fn pick_words_parse() {
+        assert_eq!(pick_word(None), Some(PickWord::Start(128)));
+        assert_eq!(pick_word(Some("64")), Some(PickWord::Start(64)));
+        assert_eq!(pick_word(Some("Magenta")), Some(PickWord::Colour(0)));
+        assert_eq!(pick_word(Some("y")), Some(PickWord::Colour(3)));
+        assert_eq!(pick_word(Some("none")), Some(PickWord::Colour(-1)));
+        assert_eq!(pick_word(Some("stop")), Some(PickWord::Stop));
+        assert_eq!(pick_word(Some("orange")), None);
     }
 
     #[test]
