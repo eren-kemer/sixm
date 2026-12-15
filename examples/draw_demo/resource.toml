@@ -1,0 +1,3 @@
+description = "SixM draw API demo: a screen HUD and a sign pinned to the world"
+version = "1.0"
+client_scripts = ["client.luau"]

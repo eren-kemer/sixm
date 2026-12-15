@@ -7,6 +7,7 @@
 
 pub mod browser;
 pub mod console;
+pub mod drawings;
 pub mod list;
 pub mod panels;
 pub mod plates;
@@ -78,6 +79,9 @@ struct Ui {
     pictures: plates::Pictures,
     /// The race's numbers in the game's look (`race.hud`).
     race_hud: Option<race_hud::RaceHud>,
+    /// The resources' own drawings (`draw.set`) as placed this frame, and when.
+    drawings: Vec<drawings::Drawing>,
+    drawings_at: Option<std::time::Instant>,
 }
 
 impl Ui {
@@ -93,6 +97,15 @@ impl Ui {
     fn plates_fresh(&self) -> bool {
         self.plates_at
             .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(150))
+    }
+
+    /// The resources' drawings: none once they stopped being placed (off a
+    /// server, or the resources stopped), as each lasts only until the next.
+    fn drawings(&self) -> &[drawings::Drawing] {
+        let fresh = self
+            .drawings_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250));
+        if fresh { &self.drawings } else { &[] }
     }
 }
 
@@ -145,6 +158,8 @@ pub fn start(m: &Mod) {
                 plates_alone: false,
                 pictures: plates::Pictures::default(),
                 race_hud: None,
+                drawings: Vec::new(),
+                drawings_at: None,
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -158,6 +173,7 @@ pub fn stop() {
         let _ = clearing.join();
     }
     mouse::stop();
+    crate::render_camera::stop();
     sixm_egui::uninstall();
     let old = ui().take();
     if let Some(mut previous) = old {
@@ -222,6 +238,26 @@ pub fn show_plates(m: &Mod, list: Vec<plates::Plate>) -> bool {
         u.plates = list;
         u.plates_at = Some(std::time::Instant::now());
         u.plates_new = true;
+    }
+    true
+}
+
+/// The resources' drawings this frame (`draw.set`): whether egui draws
+/// them (else nothing does).
+pub fn show_drawings(m: &Mod, list: Vec<drawings::Drawing>) -> bool {
+    if list.is_empty() {
+        if let Some(u) = ui().as_mut() {
+            u.drawings.clear();
+            u.drawings_at = None;
+        }
+        return true;
+    }
+    if !usable(m) {
+        return false;
+    }
+    if let Some(u) = ui().as_mut() {
+        u.drawings = list;
+        u.drawings_at = Some(std::time::Instant::now());
     }
     true
 }
@@ -352,6 +388,7 @@ pub fn end_tick(m: &Mod) {
                 || u.notice.is_some()
                 || crate::voice::badge()
                 || !u.toasts.is_empty()
+                || !u.drawings().is_empty()
                 || u.race_hud.is_some(),
             !u.plates().is_empty(),
             u.plates_alone && !u.plates_new,
@@ -412,6 +449,7 @@ fn plates_alone() -> bool {
         primitives,
         textures,
         pixels_per_point: points,
+        pins: Vec::new(),
     });
     u.shown = true;
     u.plates_new = false;
@@ -917,7 +955,18 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     let dir = m.data_dir();
     #[cfg(windows)]
     let badge = crate::voice::badge();
+    // The resources' shapes pinned to the world, and the screen's size in
+    // points: laid out with the rest, each made a primitive of its own below.
+    let mut pinned = Vec::new();
+    let mut whole = egui::Rect::NOTHING;
     let output = context.run_ui(raw, |ui| {
+        whole = ui.max_rect();
+        pinned.clear();
+        // Not with a page open: they would lie over its text.
+        if !screen {
+            pinned = drawings::pinned(ui, u.drawings());
+            drawings::paint(ui, u.drawings());
+        }
         for (i, surface) in [larp_mod_api::Surface::Menu, larp_mod_api::Surface::Hud]
             .into_iter()
             .enumerate()
@@ -999,10 +1048,24 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
             crate::nameplates::perf::drawn(began.elapsed(), crate::nameplates::perf::Drawn::Egui);
         }
     }
+    // Pinned shapes under everything (the names too), each a primitive of
+    // its own that the presents move to where its place is in the frame
+    // shown.
+    let mut pins = Vec::new();
+    let mut under = Vec::new();
+    for p in pinned {
+        let shape = egui::epaint::ClippedShape::new(whole, egui::Shape::Vec(p.shapes));
+        for primitive in context.tessellate(vec![shape], output.pixels_per_point) {
+            pins.push(sixm_egui::Pin { primitive: under.len(), world: p.world, at: p.at });
+            under.push(primitive);
+        }
+    }
+    primitives.splice(0..0, under);
     sixm_egui::submit(sixm_egui::Frame {
         primitives,
         textures,
         pixels_per_point: output.pixels_per_point,
+        pins,
     });
     #[cfg(windows)]
     if badge { crate::voice::submitted(sixm_egui::status().drawn); }

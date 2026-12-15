@@ -844,13 +844,14 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
             return Ok(());
         }
         let _timed = Timed(std::time::Instant::now());
-        let (primitives, points, deltas) = {
+        let (primitives, pins, points, deltas) = {
             let mut pending = crate::PENDING.lock().unwrap_or_else(|e| e.into_inner());
             let Some(p) = pending.as_mut() else {
                 return Ok(());
             };
             (
                 p.primitives.clone(),
+                p.pins.clone(),
                 p.pixels_per_point,
                 std::mem::take(&mut p.textures),
             )
@@ -929,10 +930,18 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         // Every mesh in one vertex and one index buffer.
         let (mut vertices, mut indices) = (Vec::<Vertex>::new(), Vec::<u32>::new());
         let mut draws = Vec::new();
-        for clipped in primitives.iter() {
+        let projector = *crate::PROJECTOR.lock().unwrap_or_else(|e| e.into_inner());
+        let moves = crate::moves(
+            primitives.len(),
+            &pins,
+            (width as f32 / points, height as f32 / points),
+            projector,
+        );
+        for (clipped, shift) in primitives.iter().zip(moves) {
             let Primitive::Mesh(mesh) = &clipped.primitive else {
                 continue;
             };
+            let Some((dx, dy)) = shift else { continue };
             if mesh.indices.is_empty() {
                 continue;
             }
@@ -943,7 +952,15 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
                 mesh.indices.len() as u32,
                 vertices.len() as i32,
             ));
-            vertices.extend_from_slice(&mesh.vertices);
+            if (dx, dy) == (0.0, 0.0) {
+                vertices.extend_from_slice(&mesh.vertices);
+            } else {
+                let shift = egui::vec2(dx, dy);
+                vertices.extend(mesh.vertices.iter().map(|v| Vertex {
+                    pos: v.pos + shift,
+                    ..*v
+                }));
+            }
             indices.extend_from_slice(&mesh.indices);
         }
         let stride = std::mem::size_of::<Vertex>();

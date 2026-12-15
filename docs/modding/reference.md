@@ -132,6 +132,37 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 
 Surfaces: `left`/`menu` or `hud`/`right`. Width clamped to 4–120 columns. Up to 40 rows like `{band="title", spans={{0,"Score","good"}}}`. Bands: plain (default), title, selected, rule, head. First 32 spans per row: column 0–200, text up to 200 characters, optional colour (text, heading, dim, value, good, warn, accent, red or `{r,g,b}` with channels 0–255). Prefer ASCII for the fallback renderer.
 
+### Drawing
+
+Any client resource can draw its own rectangles, circles, lines and text with sixm's in-game overlay, on the screen or pinned to a place in the world. They are drawn over the game's picture (and so over the game's own HUD), under sixm's own panels and notices (shapes pinned to the world also under the nameplates), and not while a sixm menu or the console is open. A world shape is never hidden by what stands in front of it: check with a shape test if that matters. Pinned shapes are moved to each frame's own camera as it is shown; with frame generation on they can still trail a little while the camera turns fast. Players who turned the overlay off (`no-egui.txt`) see nothing: `draw.set` then returns false, so show the information another way.
+
+| Function | Arguments | Result and limits | Example |
+|---|---|---|---|
+| `draw.set` | `shapes` or nil | Replaces this resource's drawing with this list (later shapes over earlier); nil or `{}` clears it, as stopping the resource does. Up to 256 shapes, 64 of them pinned to the world. A bad shape raises, naming it, and nothing changes. True when drawn; false where sixm draws no overlay. | `draw.set({{kind="rect", x=0.5, y=0.1, w=300, h=40, colour="#000000a0"}})` |
+| `draw.to_screen` | `x, y, z` | Where that place in the world is on the screen this frame, as two shares across and down (0 to 1), or nil where it is behind the camera or far off the screen. Each coordinate below 100000 in size. | `local sx, sy = draw.to_screen(x, y, z)` |
+
+Every shape has a `kind` and a place: `x, y` as a share of the screen (0 to 1 across and down, from the top left; −1 to 2 allowed), or `at = {x=, y=, z=}` in the world. Rectangles, circles and text are centred on their place. Sizes are in points, which follow the player's interface size.
+
+| Kind | Keys |
+|---|---|
+| `rect` | `w`, `h`, `round?` (corner radius), `fill?` (default true; false draws the edge `width` wide) |
+| `circle` | `r`, `fill?`, `width?` |
+| `line` | from its place to `x2, y2` (on the screen) or `to = {x, y, z}` (in the world, if its place is too), `width?` |
+| `text` | `text` (first 200 characters, control characters taken out), `size?` (6–128, default 16), `align?` (`left`, `center` or `right` of its place) |
+
+Any shape also takes `colour` (or `color`): `"#rrggbb"` or `"#rrggbbaa"`, white by default; `dx, dy`: points to move it from its place; `width` (0.5–64, default 2). A world shape also takes `range` (metres from the camera it shows within, 1–1000, default 150) and `size_at`: the distance in metres at which it has its given size, bigger nearer and smaller farther (0.1 to 4 times), so a sign pinned to a place looks fixed to it. Without `size_at` it keeps its size. A shape with several parts (a panel with text) keeps together when they share `at` and `size_at` and differ by `dx, dy`.
+
+```lua
+-- A sign over a place, and a line under the screen's top.
+local spot = {x = 120.5, y = -840.2, z = 31.0}
+draw.set({
+    {kind = "rect", at = spot, w = 220, h = 70, round = 8, colour = "#101018d0", size_at = 15},
+    {kind = "text", at = spot, dy = -12, text = "Garage", size = 26, size_at = 15},
+    {kind = "text", at = spot, dy = 16, text = "Press E", size = 16, colour = "#ff4fa0", size_at = 15},
+    {kind = "line", x = 0.3, y = 0.05, x2 = 0.7, y2 = 0.05, width = 3, colour = "#ffffff80"},
+})
+```
+
 ### Input
 
 Key and action presses are hidden by the console, menu, a capturing page or another resource taking text. Release claims when closing. For rebindable controls use action IDs, not literal keys.

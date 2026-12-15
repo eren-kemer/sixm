@@ -3526,6 +3526,7 @@ dependencies = [
  "base64 0.22.1",
  "cc",
  "cpal",
+ "larp-game",
  "larp-mod-api",
  "larp-net",
  "mlua",
