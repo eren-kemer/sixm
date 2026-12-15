@@ -1,4 +1,4 @@
--- texdemo: /texdemo on|far|off|signs. This player's view only.
+-- texdemo: /texdemo on|near|off|signs. This player's view only.
 local SIGN = "sign:sweet_taylor_farms"
 
 local function say(text)
