@@ -23,11 +23,11 @@ use crate::tex_probe::{bmp, parse_id, runner};
 /// Signs known by name: (name, near id, far ids from nearest to farthest).
 /// A far model can hold the whole sign in one texture, so a replace of it
 /// covers posts and frame too. A sign can have several far models.
-pub(crate) const SIGNS: &[(&str, &str, &[&str])] = &[(
-    "sweet_taylor_farms",
-    "d0078bc8:12116",
-    &["e9236582:14228", "39a68302:2604"],
-)];
+pub(crate) const SIGNS: &[(&str, &str, &[&str])] =
+    &[("sweet_taylor_farms", "d0078bc8:12116", &["e9236582:14228"])];
+// Left out on purpose: its very far model, 39a68302:2604, is an atlas the
+// sign takes only part of (maybe shared with other far signs). A whole
+// replace would be wrong there; a part needs per-texture fitting (later).
 
 /// Textures one resource may hold painted at once.
 const MOST_IDS: usize = 64;
@@ -281,8 +281,7 @@ mod tests {
             farm,
             Ids(vec![
                 ((0xd007_8bc8, 12116), "near"),
-                ((0xe923_6582, 14228), "far"),
-                ((0x39a6_8302, 2604), "far")
+                ((0xe923_6582, 14228), "far")
             ])
         );
         assert!(target_text("sign:nope").is_err());
