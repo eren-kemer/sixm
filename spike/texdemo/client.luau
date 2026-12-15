@@ -1,18 +1,33 @@
--- texdemo: /texdemo on|near|off|signs. This player's view only.
+-- texdemo: /texdemo on|pair|near|list|off|signs. This player's view only.
 local SIGN = "sign:sweet_taylor_farms"
 
 local function say(text)
 	ui.notify("texdemo: " .. text, 6000)
 end
 
+local function report(n, why, what)
+	say(n and (n .. " texture(s) repainted (" .. what .. ")") or ("failed: " .. tostring(why)))
+end
+
 register_command("texdemo", function(_src, args)
 	local what = args[1] or "on"
+	local farm = texture.signs().sweet_taylor_farms
 	if what == "on" then
+		-- A named sign: near and far, the same picture.
 		local n, why = texture.replace(SIGN, "eren.bmp.b64")
-		say(n and (n .. " texture(s) repainted (near and far)") or ("failed: " .. tostring(why)))
+		report(n, why, "sign, same picture near and far")
+	elseif what == "pair" then
+		-- A named sign with a picture each: "Eren" close up, "FAR" from afar.
+		local n, why = texture.replace(SIGN, { near = "eren.bmp.b64", far = "far.bmp.b64" })
+		report(n, why, "sign, own picture for the far model")
 	elseif what == "near" then
-		local n, why = texture.replace({ near = texture.signs().sweet_taylor_farms.near }, "eren.bmp.b64")
-		say(n and (n .. " texture(s) repainted (near only)") or ("failed: " .. tostring(why)))
+		-- A {near=, far=} pair with only near.
+		local n, why = texture.replace({ near = farm.near }, "eren.bmp.b64")
+		report(n, why, "near only")
+	elseif what == "list" then
+		-- A plain list of ids.
+		local n, why = texture.replace({ farm.near, farm.far }, "far.bmp.b64")
+		report(n, why, "list of ids, FAR on both")
 	elseif what == "off" then
 		local n, why = texture.clear()
 		say(n and (n .. " texture(s) given back") or ("failed: " .. tostring(why)))
@@ -21,6 +36,6 @@ register_command("texdemo", function(_src, args)
 			say(name .. ": near " .. s.near .. ", far " .. tostring(s.far))
 		end
 	else
-		say("usage: /texdemo on|near|off|signs")
+		say("usage: /texdemo on|pair|near|list|off|signs")
 	end
-end, { help = "Put a picture on the Sweet Taylor Farms sign (test)", usage = "on|near|off|signs" })
+end, { help = "Put a picture on the Sweet Taylor Farms sign (test)", usage = "on|pair|near|list|off|signs" })
