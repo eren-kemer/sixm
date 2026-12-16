@@ -20,8 +20,10 @@ highway and back). Drive it twice per run (10 min). Keep the camera, weather and
 ## Each run
 
 1. Start the game with that exe and load into the world. Wait 1 minute (start-up streaming).
-2. In a second PowerShell window: `F:\SixM\sixm-server-p11\tools\perf\perf-watch.ps1 -Name vodka -Label <label> -Minutes 12`
-   (`-Name jaxe` on Jaxe).
+2. In a second PowerShell window: `F:\SixM\perf\perf-watch.ps1 -Name vodka -Label <label> -Minutes 12`
+   (`-Name jaxe` on Jaxe; `-Name` is the running exe's name without `.exe`).
+   In a third window, as administrator, log frame times for the same 12 minutes:
+   `F:\SixM\perf\PresentMon.exe --process_name vodka.exe --output_file F:\SixM\perf\<label>-frames.csv --timed 720 --terminate_after_timed --stop_existing_session`
 3. For `patched-tex` and `old-noprune`: right after starting the logger, paint several textures
    (`tex pick 128`, then pick one colour and replace it with the test image; repeat to paint a few more).
    Leave them painted, don't `tex clear`.
@@ -34,6 +36,8 @@ highway and back). Drive it twice per run (10 min). Keep the camera, weather and
   grow more (painted textures it never gives back); the fixed build should not.
 - `vram_mb` peak: the copies aside cost about the painted textures' own size, so a few signs is a few MB.
 - `gpu3d_pct` average: should be the same within noise for all labels.
-- Frame times: not covered by this script. PresentMon (Intel, MIT licence) can log them; ask before downloading it.
+- Frame times: `F:\SixM\perf\frametimes.ps1 F:\SixM\perf\<label>-frames.csv` prints average FPS, median, 99th
+  percentile and worst frame time. `patched-idle` and `patched-tex` should match `release` within noise. PresentMon
+  is Intel's tool (MIT licence) from github.com/GameTechDev/PresentMon releases.
 
 Send the summaries (or the CSVs) back and they go into the PR descriptions.
