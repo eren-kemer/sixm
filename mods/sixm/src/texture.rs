@@ -194,11 +194,10 @@ fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     pool::copy(at, &mut v).then_some(v)
 }
 
-/// Every registered mip file's name hashes, with the runner's id of each:
-/// the file's path hash and the hash's place in the file's sorted list.
-fn registered(title: usize) -> Known {
-    let mut ids = HashMap::new();
-    let mut hashes = HashMap::new();
+/// Every registered mip file: its path hash and its sorted name hashes.
+fn registered(title: usize) -> Vec<(u32, Vec<u64>)> {
+    let mut files = Vec::new();
+    let mut total = 0;
     for f in 0..MOST_FILES {
         let Some(record) = read(title + FILES + f * 8, 8)
             .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()) as usize)
@@ -210,39 +209,66 @@ fn registered(title: usize) -> Known {
         let list = u64::from_le_bytes(b[0x10..0x18].try_into().unwrap()) as usize;
         let count = u32::from_le_bytes(b[0x20..0x24].try_into().unwrap()) as usize;
         let path = u32::from_le_bytes(b[0x24..0x28].try_into().unwrap());
-        if count == 0 || count > 200_000 || ids.len() + count > MOST_HASHES {
+        if count == 0 || count > 200_000 || total + count > MOST_HASHES {
             continue;
         }
         let Some(h) = read(list, count * 8) else {
             continue;
         };
-        for (k, c) in h.chunks_exact(8).enumerate() {
-            let hash = u64::from_le_bytes(c.try_into().unwrap());
+        total += count;
+        let hashes = h
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        files.push((path, hashes));
+    }
+    files
+}
+
+/// The runner's id of each name hash: its file's path hash and its place in
+/// that file's list. A hash in two files keeps the first.
+fn table(files: &[(u32, Vec<u64>)], at: Instant) -> Known {
+    let mut ids = HashMap::new();
+    let mut hashes = HashMap::new();
+    for (path, list) in files {
+        for (k, &hash) in list.iter().enumerate() {
             if let std::collections::hash_map::Entry::Vacant(e) = ids.entry(hash) {
-                e.insert((path, k as u32));
-                hashes.insert((path, k as u32), hash);
+                e.insert((*path, k as u32));
+                hashes.insert((*path, k as u32), hash);
             }
         }
     }
-    Known {
-        at: Instant::now(),
-        ids,
-        hashes,
+    Known { at, ids, hashes }
+}
+
+/// `f` on the names known, read with `load` the first time, and again on a
+/// miss when `reread` and the last read is [`REREAD`] old.
+fn lookup<R>(
+    known: &mut Option<Known>,
+    reread: bool,
+    now: Instant,
+    load: impl FnOnce() -> Result<Vec<(u32, Vec<u64>)>, String>,
+    f: impl Fn(&Known) -> Option<R>,
+) -> Result<Option<R>, String> {
+    if let Some(r) = known.as_ref().and_then(&f) {
+        return Ok(Some(r));
     }
+    if known
+        .as_ref()
+        .is_some_and(|k| !reread || now.duration_since(k.at) < REREAD)
+    {
+        return Ok(None);
+    }
+    Ok(f(known.insert(table(&load()?, now))))
 }
 
 fn with_known<R>(reread: bool, f: impl Fn(&Known) -> Option<R>) -> Result<Option<R>, String> {
     let mut k = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = k.as_ref().and_then(&f) {
-        return Ok(Some(r));
-    }
-    if k.as_ref()
-        .is_some_and(|k| !reread || k.at.elapsed() < REREAD)
-    {
-        return Ok(None);
-    }
-    let title = pool::title().ok_or("not the game build these addresses are for")?;
-    Ok(f(k.insert(registered(title))))
+    let load = || {
+        let title = pool::title().ok_or("not the game build these addresses are for")?;
+        Ok(registered(title))
+    };
+    lookup(&mut k, reread, Instant::now(), load, f)
 }
 
 /// The runner's id (`path:index`) of the texture the game knows by `hash`.
@@ -694,6 +720,57 @@ mod tests {
             name_hash("lo_afm_04_sweettaylor_farm_sign_01"),
             0x3640_205d_2179_abae
         );
+        // Texture and model names read with SixNG from the game's own data.
+        assert_eq!(
+            name_hash("vit_decades_90s_10s_set_1"),
+            0x39a1_bf42_2390_2dc0
+        );
+        assert_eq!(
+            name_hash("prop_am_bk04_lightbox_01a"),
+            0x6f39_add0_ed29_6ca2
+        );
+        assert_eq!(name_hash("lo_pri01_prn_3"), 0x704f_0a49_dfd5_448a);
+    }
+
+    #[test]
+    fn hash_to_id_table() {
+        let t0 = Instant::now();
+        let files = vec![(0xd007_8bc8, vec![1, 2, 3]), (0xe923_6582, vec![3, 4])];
+        let k = table(&files, t0);
+        assert_eq!(k.ids[&2], (0xd007_8bc8, 1));
+        assert_eq!(k.ids[&4], (0xe923_6582, 1));
+        // A hash in two files keeps the first file's id, both ways.
+        assert_eq!(k.ids[&3], (0xd007_8bc8, 2));
+        assert_eq!(k.hashes.get(&(0xe923_6582, 0)), None);
+        assert_eq!(k.hashes[&(0xd007_8bc8, 0)], 1);
+    }
+
+    #[test]
+    fn a_missing_name_is_read_again_later() {
+        let t0 = Instant::now();
+        let id = |h: u64| move |k: &Known| k.ids.get(&h).copied();
+        let mut known = None;
+        let first = || Ok(vec![(7, vec![10])]);
+        assert_eq!(
+            lookup(&mut known, true, t0, first, id(10)),
+            Ok(Some((7, 0)))
+        );
+        // A file registered since: not read again within REREAD, nor by a
+        // lookup that doesn't reread, then found.
+        let later = || Ok(vec![(7, vec![10]), (8, vec![20])]);
+        let soon = t0 + Duration::from_secs(1);
+        assert_eq!(lookup(&mut known, true, soon, later, id(20)), Ok(None));
+        let late = t0 + REREAD;
+        assert_eq!(lookup(&mut known, false, late, later, id(20)), Ok(None));
+        assert_eq!(
+            lookup(&mut known, true, late, later, id(20)),
+            Ok(Some((8, 0)))
+        );
+        // A failed first read is the error, and leaves nothing cached.
+        let mut none = None;
+        let fail = || Err::<Vec<(u32, Vec<u64>)>, _>("no title".to_string());
+        assert!(lookup(&mut none, true, t0, fail, id(10)).is_err());
+        assert!(none.is_none());
     }
 
     #[test]
