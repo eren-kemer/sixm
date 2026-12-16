@@ -24,6 +24,11 @@ Bench copies of each live in `F:\SixM\bench\ports\<label>\` (no mods folder).
 
 Shorter test: add `-Short` (4 of 10 scenes) or `-Runs 1`.
 
+**With painted textures:** add `-Paint 200`. It runs the baseline against two test-only builds
+(`vodka-bench` = the PR + self-painting, `vodka-bench-noprune` = the same without the VRAM fix; Jaxe the
+same). They paint up to 200 streamed textures (128-512 px) magenta by themselves, so expect pink
+patches in the report pictures. Results go to `results\<label>-paint200\`. The baseline ignores it.
+
 ## Part 2: memory with painted textures (one session, about 30 min per build)
 
 Bench turns mods off and restarts the game every run, so it can't show a slow leak. For this, use the
