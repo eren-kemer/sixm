@@ -31,6 +31,8 @@
 //!   again; `teleport.player(who)`: go to a player, as `/tp who` does. A
 //!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
+//! - `texture.replace(target, picture)`, `texture.clear(target?)`: a
+//!   picture on a world texture (`crate::script_texture`);
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
 //!   `player_died(p, death)`, `player_respawned(p)` (other players'),
 //!   `server_notice(text)`, `resource_started(name)`.
@@ -650,6 +652,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_phone::release(name);
     crate::game_home::release(name);
     crate::game_text::release(name);
+    crate::script_texture::release(name);
     errors
 }
 
@@ -661,6 +664,7 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::game_phone::release(name);
     crate::game_home::release(name);
     crate::game_text::release(name);
+    crate::script_texture::release(name);
 }
 
 /// Only the failing handler's new claims are lost. Never undo a release.
@@ -2572,6 +2576,19 @@ impl Runtime {
         }
         let files = b.files.clone();
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;
+        // A picture on a world texture, this player's view only.
+        let (owner, files) = (b.name.clone(), b.files.clone());
+        vm.function(
+            "texture",
+            "replace",
+            move |lua: &Lua, (t, image): (Value, Value)| {
+                crate::script_texture::replace(lua, &owner, &files, t, image)
+            },
+        )?;
+        let owner = b.name.clone();
+        vm.function("texture", "clear", move |lua: &Lua, t: Value| {
+            crate::script_texture::clear(lua, &owner, t)
+        })?;
         vm.set("CLIENT", true)?;
         Ok(())
     }
