@@ -14,7 +14,8 @@ To see each player's ID by their name in chat (`Ann #5: hello`), tick
 off at first, saved, and shows at once, on lines already there too.
 
 Press **Backtick** to toggle the player list or use `/roster`. Find your
-friend's number. If `/players` shows them but the roster doesn't, compare
+friend's number. On a server with levels (the `online` game mode), each
+name has its level next to it. If `/players` shows them but the roster doesn't, compare
 the zones in `/players` and game mode. When you're both visible, try `/tp #12`. This puts
 you **near** them, not in their car. A long move (150 m or more), and a
 switch from one server to another, goes through the sky: the view rises
@@ -51,11 +52,14 @@ A host can choose a different chat, for example, or no spawn menu at all.
 
 ## Your saves
 
-Free roam keeps a save of its own, so playing online doesn't change your
-story. Story Mode shows your own saves as always. The console command
-`save` says which save free roam uses now. `save new` starts free roam
-afresh the next time it loads, and `save own` starts it from a copy of
-your story.
+Free roam starts afresh every time it loads, from the save SixM brings,
+so everyone starts in the same world, and nothing the game saves in free
+roam is kept. What you keep online (where you were, your clothes, money,
+rank and cars) is kept by the server you play on. Playing online never
+changes your story: Story Mode shows your own saves as always. The
+console command `save` says which save free roam started from. `save own`
+starts it from a copy of your story instead, each time it loads, and
+`save new` goes back to the save SixM brings.
 
 ## Talk nearby
 
@@ -126,6 +130,12 @@ Esc/Tab Menu/View. A held direction takes over just that axis; release it
 or press both directions to return to the stick. With several pads the
 keys go to one only. SixM shortcuts still use the real controller.
 
+SixM reads Xbox-style pads, pads the runner hands over through SDL3, and
+the DualSense, DualShock 4 and Switch Pro by themselves over USB or
+Bluetooth, for runners that keep those to themselves (LarpCity without
+SDL3.dll, to drive the adaptive triggers and light bar). SixM only reads
+such a pad: the runner's rumble, triggers and light bar are untouched.
+
 [Default SixM bindings](../../mods/sixm/src/keys.rs), not the game's
 driving controls. On a controller, hold the indicated shoulder button
 and press the D-pad direction. A dash means no default.
@@ -140,6 +150,7 @@ and press the D-pad direction. A dash means no default.
 | `command_chat` | Start with a slash | / | — |
 | `roster` | Player list | Backtick | RB + Down |
 | `talk` | Hold to talk | N | — |
+| `radio` | Hold to talk on a radio channel (where a server has them) | — | — |
 | `up` | Move up | Up | D-pad Up |
 | `down` | Move down | Down | D-pad Down |
 | `left` | Move left | Left | D-pad Left |

@@ -34,10 +34,11 @@ pub enum Action {
     PageDown,
     HotMic,
     VoiceMap,
+    Radio,
 }
 use Action::*;
 
-const N: usize = 20;
+const N: usize = 21;
 const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (
         Menu,
@@ -95,6 +96,7 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (PageDown, "page_down", "Next page / tab", vk::PAGE_DOWN, pad::RIGHT_SHOULDER),
     (HotMic, "hotmic", "Hot mic on / off", 0, 0),
     (VoiceMap, "voicemap", "Voice range map", vk::F11, 0),
+    (Radio, "radio", "Radio (hold to talk)", 0, 0),
 ];
 const KEYS: &[(&str, u32)] = &[
     ("Enter", vk::ENTER),
@@ -177,6 +179,64 @@ static ASKED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 /// several ticks, so the runner's reads between two ticks see it.
 const LIVE_MS: u64 = 250;
 
+/// Backtick, as SixM means it: the key under Esc, left of 1. Its code here is
+/// the US layout's (0xC0); other layouts give that key another code (a UK one
+/// 0xDF, and 0xC0 to its `'@` key by Enter), so it is looked up by its place.
+pub(crate) const BACKTICK: u32 = 0xC0;
+/// The key under Esc's place on every keyboard: its scan code.
+const UNDER_ESCAPE: u32 = 0x29;
+
+/// The code the key `k` has on the keyboard layout in use: Backtick's is the
+/// layout's code for the key under Esc, any other key's its own.
+pub(crate) fn on_layout(k: u32) -> u32 {
+    placed(k, under_escape())
+}
+fn placed(k: u32, under: Option<u32>) -> u32 {
+    if k == BACKTICK { under.unwrap_or(k) } else { k }
+}
+/// A key code read from the keyboard, as SixM names keys: the key under Esc
+/// is Backtick on any layout. None for a layout's own code 0xC0 when that
+/// is another key (a UK `'@`): it can't be bound, Backtick means the other.
+pub(crate) fn from_layout(k: u32) -> Option<u32> {
+    named(k, under_escape())
+}
+fn named(k: u32, under: Option<u32>) -> Option<u32> {
+    match under {
+        Some(u) if u == k => Some(BACKTICK),
+        Some(u) if k == BACKTICK && u != BACKTICK => None,
+        _ => Some(k),
+    }
+}
+/// The layout's code for the key under Esc, looked up at most once a
+/// second (the player can switch layouts while playing).
+fn under_escape() -> Option<u32> {
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    let kept = KEPT.load(Ordering::Relaxed);
+    let now = clock();
+    if kept != 0 && now.saturating_sub(kept >> 16) < 1000 {
+        return Some((kept & 0xFFFF) as u32).filter(|&k| k != 0);
+    }
+    let k = layout_code(UNDER_ESCAPE).unwrap_or(0);
+    KEPT.store(now << 16 | u64::from(k & 0xFFFF), Ordering::Relaxed);
+    (k != 0).then_some(k)
+}
+/// The code the layout of the window in front gives a scan code.
+#[cfg(windows)]
+fn layout_code(scan: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VSC_TO_VK, MapVirtualKeyExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries; a null window gives thread 0, this thread's layout.
+    let k = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, GetKeyboardLayout(thread))
+    };
+    (k != 0).then_some(k)
+}
+#[cfg(not(windows))]
+fn layout_code(_: u32) -> Option<u32> {
+    None
+}
+
 fn clock() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     // From 1, so 0 can mean never.
@@ -210,6 +270,9 @@ pub enum PadId {
     Xinput(u32),
     /// An SDL pad, by the runner's pointer to it.
     Sdl(usize),
+    /// A pad sixm reads from HID, as the game gets it through GameInput
+    /// (`gameinput_hold`).
+    GameInput,
 }
 
 /// Per pad, the shortcut buttons the game saw go down and that are still
@@ -323,7 +386,7 @@ pub fn takes(id: &str, k: u32) -> bool {
 }
 /// Whether the action `id` is held, so it can have a mouse button.
 fn holds(id: &str) -> bool {
-    index(id) == Some(Talk)
+    matches!(index(id), Some(Talk | Radio))
 }
 /// The mouse buttons held that the action `id` can have: larp reports none.
 pub fn mouse_held(id: &str) -> Option<u32> {
@@ -363,10 +426,37 @@ fn pad_label(bits: u32) -> String {
 fn clash(a: Action, b: Action) -> bool {
     modal(a) == modal(b) || [a, b].iter().any(|x| matches!(x, Menu | Console))
 }
+/// Whether two key codes are one key on the layout whose key under Esc is
+/// `under`: Backtick and that layout's own code for it are (Backslash, 0xDC,
+/// on a German one).
+fn same_key(a: u32, b: u32, under: Option<u32>) -> bool {
+    placed(a, under) == placed(b, under)
+}
+/// The key `a` answers to now: none for a Backtick binding while another
+/// action that can't share a key is bound to the layout's own code for the
+/// key under Esc. That one was chosen for this key, and both firing on one
+/// press is worse than either; Settings won't save the pair again.
+fn answers_to(p: &Profile, a: Action, under: Option<u32>) -> u32 {
+    let k = p[a as usize].key;
+    let taken = |u: u32| ACTIONS.iter().any(|&(o, ..)| o != a && clash(a, o) && p[o as usize].key == u);
+    match under {
+        Some(u) if k == BACKTICK && u != BACKTICK && taken(u) => 0,
+        _ => k,
+    }
+}
 fn validate(p: &Profile) -> Result<(), String> {
+    validate_on(p, under_escape())
+}
+/// The check for saved bindings as they load: without the layout. A pair that
+/// is one key on this layout only (Backtick and Backslash on a German one) is
+/// left to [`answers_to`]; failing here would throw away every binding.
+fn validate_saved(p: &Profile) -> Result<(), String> {
+    validate_on(p, None)
+}
+fn validate_on(p: &Profile, under: Option<u32>) -> Result<(), String> {
     for (i, (action, _, label, _, _)) in ACTIONS.iter().enumerate() {
         let b = p[i];
-        if !(key_ok(b.key) || *action == Talk && hold_key(b.key)) || !pad_ok(b.pad) {
+        if !(key_ok(b.key) || matches!(action, Talk | Radio) && hold_key(b.key)) || !pad_ok(b.pad) {
             return Err(format!("{label}: unsupported key or controller binding."));
         }
         if matches!(action, Menu | Console)
@@ -395,7 +485,7 @@ fn validate(p: &Profile) -> Result<(), String> {
             if !clash(*action, *other) {
                 continue;
             }
-            if b.key != 0 && p[j].key == b.key {
+            if b.key != 0 && p[j].key != 0 && same_key(p[j].key, b.key, under) {
                 return Err(format!(
                     "{} is assigned to {other_label} and {label}.",
                     name_of(b.key)
@@ -429,7 +519,7 @@ fn load_profile(dir: &Path) -> Profile {
             let Some(key) = code(value) else { continue };
             let mut trial = p;
             trial[a as usize].key = key;
-            if validate(&trial).is_ok() {
+            if validate_saved(&trial).is_ok() {
                 p = trial;
             }
         }
@@ -474,7 +564,7 @@ pub fn name(m: &Mod, a: Action) -> String {
     name_of(of(m, a))
 }
 pub fn of(m: &Mod, a: Action) -> u32 {
-    all(m)[a as usize].key
+    answers_to(&all(m), a, under_escape())
 }
 fn pad_bits(m: &Mod, a: Action) -> u32 {
     all(m)[a as usize].pad
@@ -519,7 +609,7 @@ pub fn pad_held(m: &Mod, a: Action) -> bool {
 }
 pub fn pressed(m: &Mod, a: Action) -> bool {
     let k = of(m, a);
-    (k != 0 && m.key_pressed(k) && !reserved(k, |key| m.key_down(key))) || pad_pressed(m, a)
+    (k != 0 && m.key_pressed(on_layout(k)) && !reserved(k, |key| m.key_down(key))) || pad_pressed(m, a)
 }
 /// Ignore repeats, UI dismissal, and keys already held on focus or join.
 pub fn hot_toggle(m: &Mod, allowed: bool) -> bool {
@@ -528,23 +618,33 @@ pub fn hot_toggle(m: &Mod, allowed: bool) -> bool {
         READY.store(false, Ordering::Relaxed);
         return false;
     }
-    let b = all(m)[HotMic as usize];
-    let held = b.key != 0 && down(m, b.key) || pad_held(m, HotMic);
+    let key = of(m, HotMic);
+    let held = key != 0 && down(m, key) || pad_held(m, HotMic);
     let edge = pressed(m, HotMic);
     READY.swap(!held, Ordering::Relaxed) && edge
 }
 /// Whether the talk key or button is held. `was`: it was last time, so letting
 /// go of nothing but pressing LB or RB too does not cut a sentence off.
 pub fn talk_held(m: &Mod, was: bool) -> bool {
-    let b = all(m)[Talk as usize];
-    let key = b.key != 0 && down(m, b.key);
+    held(m, Talk, was)
+}
+/// Whether the Radio key or button is held, as [`talk_held`] says of Talk's.
+/// Nothing but the key, mouse button or pad button the player bound to it
+/// makes this true: no script can.
+pub fn radio_held(m: &Mod, was: bool) -> bool {
+    held(m, Radio, was)
+}
+fn held(m: &Mod, action: Action, was: bool) -> bool {
+    let b = all(m)[action as usize];
+    let k = of(m, action);
+    let key = k != 0 && down(m, k);
     key || b.pad != 0
         && crate::pad_source::sample(m).is_some_and(|p| pad_matches(p.buttons, b.pad) || was && p.buttons & b.pad == b.pad)
 }
 /// Whether a key or a mouse button is down: the host follows no mouse buttons
 /// (it begins at virtual key 8), so they are asked for from Windows.
 pub(crate) fn down(m: &Mod, k: u32) -> bool {
-    if k < 0x08 { mouse_down(k) } else { m.key_down(k) }
+    if k < 0x08 { mouse_down(k) } else { m.key_down(on_layout(k)) }
 }
 #[cfg(windows)]
 fn mouse_down(k: u32) -> bool {
@@ -595,9 +695,9 @@ pub fn types_nothing(m: &Mod, id: &str, pad: bool) -> bool {
 /// on F3 and A only the first.
 pub fn pressed_past_box(m: &Mod, id: &str) -> bool {
     index(id).is_some_and(|a| {
-        let b = all(m)[a as usize];
-        let key_hit = || m.key_pressed(b.key) && !reserved(b.key, |key| m.key_down(key));
-        reaches(b.key, b.pad, key_hit, || pad_pressed(m, a))
+        let (k, b) = (of(m, a), all(m)[a as usize]);
+        let key_hit = || m.key_pressed(on_layout(k)) && !reserved(k, |key| m.key_down(key));
+        reaches(k, b.pad, key_hit, || pad_pressed(m, a))
     })
 }
 fn reaches(key: u32, pad: u32, key_hit: impl Fn() -> bool, pad_hit: impl Fn() -> bool) -> bool {
@@ -685,7 +785,7 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
         let mut trial = p;
         trial[Menu as usize].key = vk::F8;
         trial[Console as usize].key = vk::F9;
-        if validate(&trial).is_ok() {
+        if validate_saved(&trial).is_ok() {
             p = trial;
         }
     }
@@ -694,7 +794,7 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
         let mut trial = p;
         trial[PageUp as usize].pad = pad::LEFT_SHOULDER;
         trial[PageDown as usize].pad = pad::RIGHT_SHOULDER;
-        if validate(&trial).is_ok() {
+        if validate_saved(&trial).is_ok() {
             p = trial;
         }
     }
@@ -704,7 +804,7 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
 /// Shortcuts added after the first saved bindings, oldest first: a file from
 /// before one has no row for it. It gets its default key, or none if the
 /// player gave that key to another shortcut.
-const ADDED: [Action; 2] = [Talk, VoiceMap];
+const ADDED: [Action; 3] = [Talk, VoiceMap, Radio];
 
 fn parse_saved(mut body: Value) -> Result<Profile, String> {
     if let Some(rows) = body["rows"].as_array_mut()
@@ -754,7 +854,8 @@ fn parse_rows(body: &Value) -> Result<Profile, String> {
             pad: read("pad")?,
         };
     }
-    validate(&p)?;
+    // Settings' own save checks with the layout too (`save`).
+    validate_saved(&p)?;
     Ok(p)
 }
 pub fn save_model(m: &Mod, body: &Value) -> Result<(), String> {
@@ -763,6 +864,10 @@ pub fn save_model(m: &Mod, body: &Value) -> Result<(), String> {
 /// `p` with `a`'s key (or its button) changed to `to`. What had it before gets
 /// `a`'s old one, or none where it can't take that.
 fn assign(p: &Profile, a: Action, pad: bool, to: u32) -> Result<(Profile, Vec<Action>), String> {
+    assign_on(p, a, pad, to, under_escape())
+}
+fn assign_on(p: &Profile, a: Action, pad: bool, to: u32, under: Option<u32>) -> Result<(Profile, Vec<Action>), String> {
+    let validate = |p: &Profile| validate_on(p, under);
     fn slot(b: &mut Binding, pad: bool) -> &mut u32 {
         if pad { &mut b.pad } else { &mut b.key }
     }
@@ -772,7 +877,9 @@ fn assign(p: &Profile, a: Action, pad: bool, to: u32) -> Result<(Profile, Vec<Ac
     // The choice by itself has to be a good one before anything gives way.
     let mut moved = Vec::new();
     for &(other, ..) in &ACTIONS {
-        if to != 0 && other != a && clash(a, other) && *slot(&mut next[other as usize], pad) == to {
+        let had = *slot(&mut next[other as usize], pad);
+        let same = if pad { had == to } else { had != 0 && same_key(had, to, under) };
+        if to != 0 && other != a && clash(a, other) && same {
             *slot(&mut next[other as usize], pad) = 0;
             moved.push(other);
         }
@@ -885,6 +992,83 @@ pub fn command(m: &Mod, action: Option<&str>, key: Option<&str>) -> Result<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backtick_is_the_key_under_escape_on_any_layout() {
+        // US: the key under Esc is 0xC0 itself.
+        assert_eq!(placed(BACKTICK, Some(0xC0)), 0xC0);
+        assert_eq!(named(0xC0, Some(0xC0)), Some(BACKTICK));
+        // UK: the key under Esc is 0xDF, and 0xC0 is the '@ key by Enter.
+        assert_eq!(placed(BACKTICK, Some(0xDF)), 0xDF);
+        assert_eq!(named(0xDF, Some(0xDF)), Some(BACKTICK));
+        assert_eq!(named(0xC0, Some(0xDF)), None);
+        // German: the ^ key under Esc is 0xDC.
+        assert_eq!(placed(BACKTICK, Some(0xDC)), 0xDC);
+        assert_eq!(named(0xDC, Some(0xDC)), Some(BACKTICK));
+        // No layout read: as before. Other keys keep their code.
+        assert_eq!(placed(BACKTICK, None), BACKTICK);
+        assert_eq!(named(0xC0, None), Some(BACKTICK));
+        assert_eq!((placed(vk::F3, Some(0xDF)), named(vk::F3, Some(0xDF))), (vk::F3, Some(vk::F3)));
+    }
+
+    #[test]
+    fn backslash_bound_on_a_german_layout_is_not_backtick_too() {
+        // German: the key under Esc (^) is 0xDC, Backslash's code. Roster is
+        // on Backtick by default; Talk was bound to that key before.
+        let de = Some(0xDC);
+        let mut p = defaults();
+        assert_eq!(p[Roster as usize].key, BACKTICK);
+        p[Talk as usize].key = 0xDC;
+        // One key for both: Settings won't save it there, and elsewhere it
+        // is two keys as before.
+        assert!(validate_on(&p, de).is_err());
+        assert!(validate_on(&p, Some(0xC0)).is_ok());
+        assert!(validate_on(&p, None).is_ok());
+        // Saved like that already: only Talk, the one bound to the key itself.
+        assert_eq!((answers_to(&p, Roster, de), answers_to(&p, Talk, de)), (0, 0xDC));
+        assert_eq!(answers_to(&p, Roster, Some(0xC0)), BACKTICK);
+        // Binding Talk to that key there takes it from Roster, which gets
+        // Talk's old key, as any clash in Settings does.
+        let d = defaults();
+        let (q, moved) = assign_on(&d, Talk, false, 0xDC, de).unwrap();
+        assert_eq!((q[Talk as usize].key, q[Roster as usize].key, moved), (0xDC, d[Talk as usize].key, vec![Roster]));
+        assert!(validate_on(&q, de).is_ok());
+    }
+    #[test]
+    fn a_saved_profile_with_that_pair_loads_whole_on_a_german_layout() {
+        // Saved with Talk on Backslash and Roster on Backtick, plus a key of
+        // the player's own; then played on a German layout.
+        let de = Some(0xDC);
+        let rows = ACTIONS
+            .iter()
+            .map(|(a, id, _, key, pad)| {
+                let key = match a {
+                    Talk => 0xDC,
+                    Chat => b'U' as u32,
+                    _ => *key,
+                };
+                json!({"id":id,"key":key,"pad":pad})
+            })
+            .collect::<Vec<_>>();
+        let body = json!({"layout": LAYOUT, "rows": rows});
+        let p = parse_saved(body.clone()).unwrap();
+        assert!(validate_on(&p, de).is_err(), "the pair is one key there");
+        // Every key kept, not the defaults.
+        assert_eq!(
+            (p[Talk as usize].key, p[Chat as usize].key, p[Roster as usize].key),
+            (0xDC, b'U' as u32, BACKTICK)
+        );
+        // Only Talk answers to that key there.
+        assert_eq!((answers_to(&p, Talk, de), answers_to(&p, Roster, de)), (0xDC, 0));
+        // And from the file, the way the game loads it.
+        let dir = std::env::temp_dir().join(format!("sixm-keys-de-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("bindings.json"), body.to_string()).unwrap();
+        let loaded = load_profile(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        let keys = |p: &Profile| p.iter().map(|b| (b.key, b.pad)).collect::<Vec<_>>();
+        assert_eq!(keys(&loaded), keys(&p));
+    }
+
     use super::*;
     #[test]
     fn recovery_wins_over_rebound_ride_but_plain_f8_still_works() {
@@ -1194,15 +1378,22 @@ mod tests {
         assert_eq!((p[Chat as usize].key, p[Talk as usize].key, p[VoiceMap as usize].key), (b'U' as u32, b'N' as u32, vk::F11));
     }
     #[test]
-    fn only_talking_takes_the_hold_keys() {
+    fn only_talking_and_the_radio_take_the_hold_keys() {
         for k in HOLD_KEYS {
-            let mut p = defaults();
-            p[Talk as usize].key = k.1;
-            assert!(validate(&p).is_ok(), "{}", k.0);
-            assert_eq!(code(&name_of(k.1)), Some(k.1));
-            p[Chat as usize].key = k.1;
-            p[Talk as usize].key = b'N' as u32;
-            assert!(validate(&p).is_err(), "{}", k.0);
+            for held in [Talk, Radio] {
+                let mut p = defaults();
+                p[held as usize].key = k.1;
+                assert!(validate(&p).is_ok(), "{}", k.0);
+                assert_eq!(code(&name_of(k.1)), Some(k.1));
+                p[Chat as usize].key = k.1;
+                p[held as usize].key = if held == Talk { b'N' as u32 } else { 0 };
+                assert!(validate(&p).is_err(), "{}", k.0);
+            }
+            assert!(
+                takes("radio", k.1) && takes("talk", k.1) && !takes("chat", k.1),
+                "{}",
+                k.0
+            );
         }
         assert_eq!((code("mouse4"), code("CapsLock")), (Some(0x05), Some(0x14)));
         // In order: an action's place in the list is its number.
@@ -1232,7 +1423,63 @@ mod tests {
         assert_eq!(assign(&d, Chat, false, 0).unwrap().0[Chat as usize].key, 0);
         assert!(assign(&d, Console, false, 0).is_err(), "no way left into the console");
         assert!(assign(&d, Menu, false, b'G' as u32).is_err(), "a typing key for the browser");
-        assert!(assign(&d, Chat, false, 0x05).is_err(), "only talking takes the mouse");
+        assert!(assign(&d, Chat, false, 0x05).is_err(), "only talking and the radio take the mouse");
+        // The radio's key is Talk's own to refuse: neither shares it, and giving it one swaps them.
+        let (p, _) = assign(&d, Radio, false, 0x14).unwrap();
+        assert_eq!((p[Radio as usize].key, validate(&p).is_ok()), (0x14, true));
+        let mut same = p.clone();
+        same[Talk as usize].key = 0x14;
+        assert!(validate(&same).is_err(), "Caps Lock on both");
+        let (p, moved) = assign(&p, Radio, false, b'N' as u32).unwrap();
+        assert_eq!(
+            (p[Radio as usize].key, p[Talk as usize].key, moved),
+            (b'N' as u32, 0x14, vec![Talk])
+        );
+    }
+    #[test]
+    fn the_radio_has_no_key_until_one_is_chosen() {
+        let d = defaults();
+        assert_eq!((d[Radio as usize].key, d[Radio as usize].pad), (0, 0));
+        // A saved file from before the radio has no row for it: it gets the row with no key.
+        let rows = ACTIONS.iter().filter(|r| r.0 != Radio)
+            .map(|(a, id, _, key, pad)| json!({"id":id,"key":if *a == Chat { b'U' as u32 } else { *key },"pad":pad}))
+            .collect::<Vec<_>>();
+        let p = parse_saved(json!({"rows":rows})).unwrap();
+        assert_eq!(
+            (
+                p[Chat as usize].key,
+                p[Radio as usize].key,
+                p[Talk as usize].key
+            ),
+            (b'U' as u32, 0, b'N' as u32)
+        );
+        // And one from before the voice map and the talk key gets all three.
+        let rows = ACTIONS
+            .iter()
+            .filter(|r| !matches!(r.0, Radio | VoiceMap | Talk))
+            .map(|(_, id, _, key, pad)| json!({"id":id,"key":key,"pad":pad}))
+            .collect::<Vec<_>>();
+        let p = parse_saved(json!({"rows":rows})).unwrap();
+        assert_eq!(
+            (
+                p[Talk as usize].key,
+                p[VoiceMap as usize].key,
+                p[Radio as usize].key
+            ),
+            (b'N' as u32, vk::F11, 0)
+        );
+        // A mouse button saved for it is read back.
+        let mut p = defaults();
+        p[Radio as usize].key = 0x05;
+        let saved = ACTIONS
+            .iter()
+            .enumerate()
+            .map(|(i, r)| json!({"id":r.1,"key":p[i].key,"pad":p[i].pad}))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parse_saved(json!({"rows":saved})).unwrap()[Radio as usize].key,
+            0x05
+        );
     }
     #[test]
     fn quick_confirm_and_back_work_even_after_release() {

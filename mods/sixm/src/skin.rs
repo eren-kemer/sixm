@@ -23,12 +23,14 @@ const FIND_RADIUS: f32 = 3.0;
 
 #[derive(Clone, Copy)]
 enum Ask {
-    Become(u64),
+    /// A model, and the preset key of its look (the game picks one at random without).
+    Become(u64, Option<u32>),
     Back,
 }
 
 struct Pending {
     model: u64,
+    preset: Option<u32>,
     since: Instant,
     /// Where the ped was asked for, and who stood nearest before.
     made: Option<(Vector3, Option<Guid>)>,
@@ -86,12 +88,18 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 /// Done at the next [`tick`] (a script asks while the connection is locked).
-pub fn become_model(model: u64) {
-    state().asked = Some(Ask::Become(model));
+pub fn become_model(model: u64, preset: Option<u32>) {
+    state().asked = Some(Ask::Become(model, preset));
 }
 
 pub fn back() {
     state().asked = Some(Ask::Back);
+}
+
+/// Whether a change of the model we play as is asked for or under way.
+pub(crate) fn changing() -> bool {
+    let s = state();
+    s.asked.is_some() || s.pending.is_some()
 }
 
 /// The model we play as; `None` as ourselves.
@@ -99,9 +107,22 @@ pub fn current() -> Option<u64> {
     state().active.map(|s| s.model)
 }
 
+/// The preset key of the look we play in: `Some(None)` when the ped has
+/// none (our own character), `None` when it can't be read on this build.
+pub fn preset(m: &Mod) -> Option<Option<u32>> {
+    crate::outfit::preset_of(game::player_ped(m)?)
+}
+
 /// Our hidden character is not one of the crowd, nor a puppet's.
 pub fn is_own(g: Guid) -> bool {
     state().active.is_some_and(|s| s.own == g)
+}
+
+/// Whether `g` is our own character, hidden here (unseen, no collision,
+/// held still) while we play another. Not once we are in it again, even
+/// before the skin is tidied up: then it is shown and moves as ever.
+pub fn hides(m: &Mod, g: Guid) -> bool {
+    is_own(g) && game::player_ped(m) != Some(g)
 }
 
 fn living(m: &Mod, g: Guid) -> bool {
@@ -137,6 +158,13 @@ fn own_style(m: &Mod, g: Guid) -> Option<i32> {
     if living(m, g) && ped::is_ped_human(m, g) == Some(true) { style(m, g) } else { None }
 }
 
+// The story character's style for this model's sex (`moves`), the one the
+// copy in other games gets too; our own character's when that's unknown (sex
+// unread, or not human).
+fn style_for(human: Option<bool>, model: Option<i32>, own: Option<i32>) -> Option<i32> {
+    if human == Some(true) { model.or(own) } else { own }
+}
+
 // None: no event (animal, or ordinary successful maintenance).
 fn verify(human: Option<bool>, wanted: Option<i32>, initial: bool,
     mut read: impl FnMut() -> Option<i32>, write: impl FnOnce(i32) -> bool) -> Option<bool>
@@ -150,6 +178,12 @@ fn verify(human: Option<bool>, wanted: Option<i32>, initial: bool,
 
 fn apply_style(m: &Mod, g: Guid, wanted: Option<i32>, initial: bool) {
     let human = if game::player_ped(m) == Some(g) && living(m, g) { ped::is_ped_human(m, g) } else { None };
+    // Aiming and the first move need the personalities too: once a second,
+    // as a respawn can put the model's back. The writers skip a value already set.
+    if human == Some(true) && !crate::moves::apply_player(m, g) && initial {
+        crate::stats::event("ev=skin_moves failed".into());
+    }
+    let wanted = style_for(human, crate::moves::brawl(m, g), wanted);
     if let Some(ok) = verify(human, wanted, initial, || style(m, g), |v| ped::set_ped_brawling_style(m, g, v).is_some()) {
         crate::stats::event(if ok { "ev=skin_style ok" } else { "ev=skin_style failed" }.into());
     }
@@ -285,12 +319,12 @@ pub fn tick(m: &Mod) {
             state().pending = None;
             restore(m, false);
         }
-        Some(Ask::Become(model)) => {
+        Some(Ask::Become(model, preset)) => {
             if state().last.is_some_and(|at| at.elapsed() < BETWEEN) {
                 crate::ui::notify(&m, "wait a few seconds between ped changes", 3000);
                 crate::stats::event("ev=skin_too_fast".into());
             } else if world::model_valid(m, model) {
-                state().pending = Some(Pending { model, since: Instant::now(), made: None });
+                state().pending = Some(Pending { model, preset, since: Instant::now(), made: None });
             } else {
                 crate::ui::notify(&m, "the game has no such ped", 4000);
             }
@@ -315,7 +349,8 @@ pub fn tick(m: &Mod) {
             {
                 at.z += 0.5;
                 let before = world::closest_ped(m, at, FIND_RADIUS);
-                if world::request_ped(m, p.model, at, heading) {
+                // A preset that isn't one of this model's is left out: a look at random, as before.
+                if world::request_ped_with_preset(m, p.model, at, heading, p.preset).0 {
                     p.made = Some((at, before));
                 }
             }
@@ -437,6 +472,18 @@ mod tests {
             assert_eq!(hidden, [own, borrowed]);
             assert_eq!(deleted, [borrowed]);
         }
+    }
+
+    #[test]
+    fn an_unread_sex_keeps_our_own_style() {
+        use crate::moves::{JASON, LUCIA, pick};
+        let own = Some(0x1234);
+        let model = |male| pick(Some(true), male).map(|m| m.brawl as i32);
+        assert_eq!(style_for(Some(true), model(Some(true)), own), Some(JASON.brawl as i32));
+        assert_eq!(style_for(Some(true), model(Some(false)), own), Some(LUCIA.brawl as i32));
+        // Sex unread: no story style, so our own, never a guess.
+        assert_eq!(style_for(Some(true), model(None), own), own);
+        assert_eq!(style_for(None, Some(JASON.brawl as i32), own), own);
     }
 
     #[test]

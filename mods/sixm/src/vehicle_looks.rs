@@ -1,5 +1,5 @@
 // Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle/read.rs, crates/gottwoapples-game/src/vehicle/apply.rs, and mp/src/sync/vehicles.rs, by TideOPL, GPL-3.0-or-later.
-//! Full vehicle appearance synchronization: mod kit, preset, and up to 64
+//! Full vehicle appearance synchronization: mod kit, preset, and up to 256
 //! fitted `(slot_hash, item_hash)` mod items (paint, liveries, lightbars, and
 //! body mods) for manually spawned, street-enrolled, parked, and traffic
 //! vehicles.
@@ -14,9 +14,15 @@
 //! - the copy reads back stopped and empty. A moving or occupied copy waits:
 //!   it is checked every second for 3 minutes, then every 10 seconds.
 //!
-//! `_APPLY_VEHICLE_PRESET_BY_HASH` and `_REMOVE_MOD_ITEM_FROM_VEHICLE` cannot be
-//! checked that way yet, so remote looks never call them: the preset travels as
-//! information, and a part the owner took off stays on copies.
+//! A police or taxi version of a car is one of its presets, with a mod kit of
+//! its own. When the kits differ, `_APPLY_VEHICLE_PRESET_BY_HASH` puts the
+//! sender's preset on first. It makes its own checks (title+0x3815BE0, read in
+//! 1.0.2.1): the hash is looked up in the game's preset catalog, and an entry
+//! that is off or of another model gives the model's default preset instead,
+//! so a made-up hash from another player only gives the plain car.
+//!
+//! `_REMOVE_MOD_ITEM_FROM_VEHICLE` is never called from remote looks: a part
+//! the owner took off stays on copies.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -54,6 +60,8 @@ const VEHICLE_LOOKS_MAX_DEFERS: u8 = 180;
 /// Wait between checks after that, for as long as the copy stays moving or
 /// occupied (a long drive, NPC traffic). A check is a speed read and seat reads.
 const VEHICLE_LOOKS_SLOW_DEFER_RETRY: Duration = Duration::from_secs(10);
+/// A preset goes on below this speed (m/s), with people in the car or not.
+const PRESET_SPEED: f32 = 3.0;
 /// First resend of a revision the server has not echoed; doubles per try.
 const VEHICLE_LOOKS_RESEND_FIRST: Duration = Duration::from_secs(1);
 /// Longest wait between resends of an unconfirmed revision.
@@ -264,16 +272,35 @@ pub fn copy_writable(speed: Option<f32>, empty: Option<bool>) -> Result<(), &'st
     }
 }
 
-/// Items are only fitted on a copy whose kit is the sender's: a preset would
-/// change the kit, and presets are not applied from remote data.
+/// Looks that only name a preset: what the server stores for a car a script
+/// spawned in a version of its model, until its owner's game sends the rest.
+#[inline]
+pub fn names_version(looks: &VehicleLooks) -> bool {
+    looks.kit == 0 && looks.parts.is_empty() && looks.preset != 0 && looks.preset != u32::MAX
+}
+
+/// Whether the copy needs the sender's preset before parts are any use: its
+/// kit is another one, or the looks name nothing but a preset.
+fn wants_preset(want: &VehicleLooks, have: &VehicleLooks) -> bool {
+    want.preset != 0
+        && want.preset != u32::MAX
+        && want.preset != have.preset
+        && (names_version(want) || !kit_matches(want.kit, have.kit))
+}
+
+/// Items are only fitted on a copy whose kit is the sender's.
 #[inline]
 pub fn kit_matches(want: u32, have: u32) -> bool {
     want != 0 && want != u32::MAX && want == have
 }
 
 /// `true` when `have` holds all of `want` and nothing else: the same kit, every
-/// part, no extra part, and neither side truncated. The preset is not compared.
+/// part, no extra part, and neither side truncated. The preset is compared only
+/// when it is all `want` names.
 pub fn holds_exactly(want: &VehicleLooks, have: &VehicleLooks) -> bool {
+    if names_version(want) {
+        return want.preset == have.preset;
+    }
     want.parts_complete
         && have.parts_complete
         && kit_matches(want.kit, have.kit)
@@ -321,6 +348,8 @@ pub struct VehicleLooksApplyReport {
     pub converged: bool,
     /// The copy holds the full remote looks (see [`holds_exactly`]).
     pub exact: bool,
+    /// The preset was asked for and does not read back yet.
+    pub preset_waits: bool,
 }
 
 /// Outcome returned by [`apply_detailed`].
@@ -415,6 +444,8 @@ trait CopyMods {
     /// `_ADD_MOD_ITEM_TO_VEHICLE`. It returns nothing: `true` only says the
     /// call was made.
     fn add(&mut self, item: u32) -> bool;
+    /// `_APPLY_VEHICLE_PRESET_BY_HASH`: `true` only says the call was made.
+    fn apply_preset(&mut self, preset: u32) -> bool;
     fn set_dirt(&mut self, level: f32) -> bool;
     /// The fitted looks now, read from the mod component.
     fn read(&mut self) -> Option<VehicleLooks>;
@@ -444,6 +475,18 @@ impl CopyMods for LiveCopy<'_> {
                 &Args::new().guid(self.car).uint(item),
             )
             .is_some()
+    }
+
+    fn apply_preset(&mut self, preset: u32) -> bool {
+        crate::paint_factory::preset_supported()
+            && self.m.native_exists(n::_APPLY_VEHICLE_PRESET_BY_HASH)
+            && self
+                .m
+                .call(
+                    n::_APPLY_VEHICLE_PRESET_BY_HASH,
+                    &Args::new().guid(self.car).uint(preset),
+                )
+                .is_some()
     }
 
     fn set_dirt(&mut self, level: f32) -> bool {
@@ -491,7 +534,8 @@ pub(crate) fn apply_detailed(
     if want.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
         return VehicleLooksApplyOutcome::Skipped("too many parts");
     }
-    if crate::flight::kind(m, model) != crate::flight::Kind::Ground {
+    let road = crate::flight::kind(m, model) == crate::flight::Kind::Ground;
+    if !road && !names_version(want) {
         return VehicleLooksApplyOutcome::Skipped("non-road vehicle class");
     }
     if !crate::paint_factory::looks_supported() {
@@ -515,9 +559,12 @@ pub(crate) fn apply_detailed(
     let speed = m
         .call(n::GET_ENTITY_SPEED, &Args::new().guid(car))
         .map(|r| r.float());
-    if let Err(why) = copy_writable(speed, seats_empty(m, car)) {
-        return VehicleLooksApplyOutcome::Deferred(why);
+    match speed {
+        Some(v) if (0.0..PRESET_SPEED).contains(&v) => {}
+        Some(_) => return VehicleLooksApplyOutcome::Deferred("moving"),
+        None => return VehicleLooksApplyOutcome::Deferred("unreadable"),
     }
+    let parts_wait = copy_writable(speed, seats_empty(m, car)).err();
 
     let model_loaded = !m.native_exists(n::HAS_MODEL_LOADED)
         || m.call(n::HAS_MODEL_LOADED, &Args::new().u64(model))
@@ -525,8 +572,23 @@ pub(crate) fn apply_detailed(
     let snap = crate::paint_factory::inspect_mod_comp(car);
     if let Some(ref s) = snap
         && !s.road_or_bike
+        && !names_version(want)
     {
         return VehicleLooksApplyOutcome::Skipped("non-road vehicle class");
+    }
+    // A boat's or aircraft's parts can't be read here: its preset is asked for
+    // once and not confirmed.
+    if let Some(ref s) = snap
+        && !s.road_or_bike
+        && s.has_draw_handler
+        && model_loaded
+    {
+        let sent = LiveCopy { m, car, model }.apply_preset(want.preset);
+        return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
+            converged: true,
+            dispatch_failed: usize::from(!sent),
+            ..VehicleLooksApplyReport::default()
+        });
     }
     let has_draw_handler = snap.as_ref().is_some_and(|s| s.has_draw_handler);
     let has_mod_comp = snap.as_ref().is_some_and(|s| s.comp != 0);
@@ -545,12 +607,14 @@ pub(crate) fn apply_detailed(
         have,
         awaiting,
         siren_on,
+        parts_wait,
         crate::paint_factory::catalog_slot,
         paint_ok,
     )
 }
 
-/// The part of [`apply_detailed`] after the guards: checks the kit, vets the
+/// The part of [`apply_detailed`] after the guards: puts the sender's preset on
+/// when the copy needs it, then, unless `parts_wait`, checks the kit, vets the
 /// items against the catalog (`slot_of`, `paint_ok`), fits the missing ones on
 /// `copy` and confirms them by readback. `have` is the copy's reading at the
 /// start of the pass.
@@ -566,13 +630,46 @@ fn fit_copy(
     have: VehicleLooks,
     awaiting: &[u32],
     siren_on: bool,
+    parts_wait: Option<&'static str>,
     slot_of: impl Fn(u32) -> Option<u32>,
     paint_ok: impl Fn(u32) -> bool,
 ) -> VehicleLooksApplyOutcome {
+    let (mut have, mut siren_on) = (have, siren_on);
+    if wants_preset(want, &have) {
+        siren_on |= copy.siren_on();
+        let sent = copy.apply_preset(want.preset);
+        match copy.read() {
+            Some(now) if sent && now.preset == want.preset => have = now,
+            _ => {
+                return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
+                    kit: have.kit,
+                    dispatch_failed: usize::from(!sent),
+                    awaiting: awaiting.to_vec(),
+                    siren_on,
+                    remaining_missing: want.parts.len(),
+                    preset_waits: true,
+                    ..VehicleLooksApplyReport::default()
+                });
+            }
+        }
+        if siren_on && (names_version(want) || parts_wait.is_some()) {
+            siren_on = !copy.reassert_siren();
+        }
+    }
+    if names_version(want) {
+        return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
+            kit: have.kit,
+            siren_on,
+            converged: true,
+            exact: true,
+            ..VehicleLooksApplyReport::default()
+        });
+    }
+    if let Some(why) = parts_wait {
+        return VehicleLooksApplyOutcome::Deferred(why);
+    }
     if !kit_matches(want.kit, have.kit) {
-        return VehicleLooksApplyOutcome::Skipped(
-            "kit differs (presets are not applied from remote data)",
-        );
+        return VehicleLooksApplyOutcome::Skipped("kit differs and the preset did not bring it");
     }
     let Some(vetted) = vet_remote_looks(want, slot_of, paint_ok) else {
         return VehicleLooksApplyOutcome::Skipped("looks outside the wire limits");
@@ -585,7 +682,6 @@ fn fit_copy(
     };
     let (confirmed_before, mut waiting) = split_confirmed(awaiting, &have);
     let plan = plan_vehicle_looks_fit(&vetted.looks, &have, true);
-    let mut siren_on = siren_on;
 
     if !plan.add.is_empty() {
         let was_on = copy.siren_on();
@@ -681,6 +777,9 @@ pub struct LocalVehicleLooksTracker {
     active_object_id: Option<u32>,
     active_model: u64,
     next_poll_at: Option<Instant>,
+    /// The object `next_poll_at` was set for: another one is read at once,
+    /// this one not before its time, even while nothing of it was sent.
+    polled_object: Option<u32>,
     /// Highest version seen from the server or sent, per object.
     versions: HashMap<u32, u32>,
     /// The reading changes are compared with, for the current ownership and
@@ -712,6 +811,7 @@ impl LocalVehicleLooksTracker {
             active_object_id: None,
             active_model: 0,
             next_poll_at: None,
+            polled_object: None,
             versions: HashMap::new(),
             last_sent_canon: None,
             last_sent_wire: None,
@@ -740,6 +840,10 @@ impl LocalVehicleLooksTracker {
     ///   author whose copy may have been recreated stock), start reconciling:
     ///   nothing is sent until the copy fully holds them. Who sent the stored
     ///   version does not matter.
+    /// - So do stored looks that are not what we sent but are as new as it
+    ///   (a server script set them): they win over a reading of ours, a
+    ///   revision still waiting to be sent, and a copy that gave up on older
+    ///   stored looks. A newer set while reconciling replaces the target.
     pub fn sync_baseline(&mut self, object_id: u32, model: u64, baseline: Option<&VehicleLooks>) {
         let Some(base) = baseline else { return };
         if self
@@ -750,11 +854,25 @@ impl LocalVehicleLooksTracker {
             self.unconfirmed = None;
         }
         let seen = self.versions.entry(object_id).or_insert(0);
-        if base.version > *seen {
+        let fresh = base.version > *seen;
+        if fresh {
             *seen = base.version;
         }
         let no_reference = self.last_sent_canon.is_none() && self.unconfirmed.is_none();
-        if no_reference && base.model == model && self.handover == Handover::Clear {
+        let set_over_ours = self.last_sent_wire.as_ref().is_some_and(|sent| {
+            sent.model == base.model && base.version >= sent.version && sent != base
+        });
+        let start = match self.handover {
+            Handover::Clear => no_reference || set_over_ours,
+            Handover::Held => fresh,
+            Handover::Reconciling => {
+                if fresh && base.model == model {
+                    self.reconcile.accept(0, base);
+                }
+                false
+            }
+        };
+        if start && base.model == model {
             self.handover = Handover::Reconciling;
             self.reconcile = RemoteVehicleLooksState::default();
             self.reconcile.accept(0, base);
@@ -824,7 +942,9 @@ impl LocalVehicleLooksTracker {
             self.handover = Handover::Held;
             return;
         };
-        let mut canon = reading.canonicalized();
+        // Looks that only named a version are no reference: the next reading
+        // differs from them, so the car's own paint and parts go out.
+        let mut canon = if names_version(&stored) { &stored } else { reading }.canonicalized();
         canon.version = 0;
         canon.model = stored.model;
         let seen = self.versions.entry(object_id).or_insert(0);
@@ -843,6 +963,7 @@ impl LocalVehicleLooksTracker {
         self.active_object_id = None;
         self.active_model = 0;
         self.next_poll_at = None;
+        self.polled_object = None;
         self.last_sent_canon = None;
         self.last_sent_wire = None;
         self.pending_change = None;
@@ -868,14 +989,18 @@ impl LocalVehicleLooksTracker {
         if self.handover != Handover::Clear || self.unconfirmed.is_some() {
             return false;
         }
-        if object_id.is_some() && self.active_object_id != object_id {
+        // A car never sent (a stock street car reads as nothing) is not the
+        // active one: without `polled_object` it was read every frame, for
+        // every such car we own (80 owned cars: 1.5 ms a frame, 2026-12-16).
+        if object_id.is_some() && self.active_object_id != object_id && self.polled_object != object_id {
             return true;
         }
         self.next_poll_at.is_none_or(|t| now >= t)
     }
 
     /// Records a poll attempt, so an unreadable car is not read every frame.
-    pub fn mark_polled(&mut self, now: Instant) {
+    pub fn mark_polled(&mut self, object_id: Option<u32>, now: Instant) {
+        self.polled_object = object_id;
         self.next_poll_at = Some(now + self.poll_interval);
     }
 
@@ -1267,6 +1392,8 @@ impl RemoteVehicleLooksState {
                             report.extra_kept,
                         )
                     });
+                } else if report.preset_waits {
+                    self.next_try_at = Some(now + VEHICLE_LOOKS_NOT_READY_RETRY);
                 } else {
                     self.next_try_at = Some(now + VEHICLE_LOOKS_RETRY_INTERVAL);
                 }
@@ -1383,12 +1510,13 @@ fn reconcile_step(
     if !tracker.reconcile.is_done() {
         return None;
     }
-    let reading = tracker
-        .reconcile
-        .exact()
+    // A version the copy would not take is nobody's paint to keep: what the car
+    // became is sent instead.
+    let version = names_version(&stored);
+    let reading = (version || tracker.reconcile.exact())
         .then(&mut read)
         .flatten()
-        .filter(|r| holds_exactly(&stored, r));
+        .filter(|r| version || holds_exactly(&stored, r));
     tracker.finish_handover(object_id, reading.as_ref(), now);
     reading.is_none().then_some(stored.version)
 }
@@ -1434,7 +1562,7 @@ pub(crate) fn drive_local(
     }
 
     if tracker.poll_due(Some(object_id), now) {
-        tracker.mark_polled(now);
+        tracker.mark_polled(Some(object_id), now);
         if let Some(reading) = read(m, car, model) {
             let _ = tracker.observe(object_id, model, &reading, now);
         }
@@ -1579,7 +1707,7 @@ mod tests {
         assert_eq!(vetted.dropped, 5);
         assert_eq!(
             vetted.looks.preset, 0,
-            "a remote preset never drives a native"
+            "the preset is not a part: it goes on before them"
         );
         assert!(
             !vetted.looks.parts_complete,
@@ -1659,7 +1787,7 @@ mod tests {
             vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)],
         );
         assert!(holds_exactly(&want, &want));
-        // The preset is not compared: it is never applied from remote data.
+        // With a kit and parts named, the preset is not compared.
         assert!(holds_exactly(
             &want,
             &VehicleLooks {
@@ -1703,6 +1831,24 @@ mod tests {
             split_confirmed(&[0xB1, 0xC1, 0xC1], &fitted),
             (1, vec![0xC1])
         );
+    }
+
+    #[test]
+    fn a_car_that_reads_as_nothing_waits_its_turn() {
+        let mut tracker = LocalVehicleLooksTracker::default();
+        tracker.set_poll_interval(VEHICLE_LOOKS_IDLE_POLL_INTERVAL);
+        let t0 = Instant::now();
+        // A stock car: read, nothing to observe or send.
+        assert!(tracker.poll_due(Some(7), t0));
+        tracker.mark_polled(Some(7), t0);
+        assert!(!tracker.poll_due(Some(7), t0 + Duration::from_millis(16)), "not every frame");
+        assert!(!tracker.poll_due(Some(7), t0 + VEHICLE_LOOKS_IDLE_POLL_INTERVAL - Duration::from_millis(1)));
+        assert!(tracker.poll_due(Some(7), t0 + VEHICLE_LOOKS_IDLE_POLL_INTERVAL));
+        // Another car is read at once.
+        assert!(tracker.poll_due(Some(8), t0 + Duration::from_millis(16)));
+        // Leaving the car forgets it: read at once when it is ours again.
+        tracker.on_leave_driver_seat();
+        assert!(tracker.poll_due(Some(7), t0 + Duration::from_millis(32)));
     }
 
     #[test]
@@ -1939,6 +2085,158 @@ mod tests {
             .observe(id, model + 1, &partial, t0)
             .expect("its own car");
         assert_eq!(own.version, 6);
+    }
+
+    #[test]
+    fn looks_a_script_sets_win_over_the_owners_own_readings_and_unsent_edits() {
+        let t0 = Instant::now();
+        let id = 9;
+        let model = 0xC09;
+        let mut owner = LocalVehicleLooksTracker::default();
+        let first = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)])
+        };
+        let v1 = owner
+            .observe(id, model, &first, t0)
+            .expect("the first reading is sent");
+        // The server's echo of our own send is no one else's set.
+        owner.sync_baseline(id, model, Some(&v1));
+        assert!(!owner.reconciling() && !owner.held());
+        let edited = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB2)])
+        };
+        let later = t0 + Duration::from_secs(5);
+        assert!(
+            owner.observe(id, model, &edited, later).is_none(),
+            "an edit waits out its debounce"
+        );
+
+        // A script sets other looks, the next version.
+        let set = VehicleLooks {
+            version: 2,
+            model,
+            ..make_looks(0x55, 0, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA1)])
+        };
+        owner.sync_baseline(id, model, Some(&set));
+        assert!(owner.reconciling());
+        // Nothing of ours is sent while the copy is brought to it, not even the edit that waited.
+        let at = later + VEHICLE_LOOKS_DEBOUNCE;
+        assert!(owner.observe(id, model, &edited, at).is_none());
+        assert_eq!(owner.take_send(at, |_| true), None);
+        assert_eq!(owner.take_newcomer_resend(at, |_| true), None);
+        assert!(!owner.poll_due(Some(id), at));
+
+        // Once the copy holds them, they are the reference: no send for them.
+        let held = VehicleLooks {
+            model,
+            ..set.clone()
+        };
+        owner.finish_handover(id, Some(&held), at);
+        assert!(!owner.reconciling() && !owner.held());
+        let after = at + Duration::from_secs(3);
+        assert!(owner.observe(id, model, &held, after).is_none());
+        assert_eq!(owner.take_send(after, |_| true), None);
+        // The owner's next real change is a revision above the script's.
+        assert!(owner.observe(id, model, &edited, after).is_none());
+        let v3 = owner
+            .observe(id, model, &edited, after + VEHICLE_LOOKS_DEBOUNCE)
+            .expect("a change after it is sent");
+        assert_eq!(v3.version, 3);
+    }
+
+    #[test]
+    fn a_revision_waiting_for_the_server_gives_way_to_a_set_of_the_same_or_a_newer_version() {
+        let t0 = Instant::now();
+        let id = 9;
+        let model = 0xC09;
+        let ours = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)])
+        };
+        let set_at = |version, item| VehicleLooks {
+            version,
+            model,
+            ..make_looks(0x55, 0, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, item)])
+        };
+
+        // The server held a script's v1 when ours (also v1) was sent: it keeps its own.
+        let mut owner = LocalVehicleLooksTracker::default();
+        let wire = owner.observe(id, model, &ours, t0).unwrap();
+        assert_eq!(wire.version, 1);
+        owner.sync_baseline(id, model, Some(&set_at(1, 0xA1)));
+        assert!(owner.reconciling());
+        assert_eq!(
+            owner.take_send(t0 + Duration::from_secs(9), |_| true),
+            None,
+            "the unsent revision is dropped"
+        );
+
+        // An older stored version, while a newer revision of ours waits, is only the server being behind.
+        let mut owner = LocalVehicleLooksTracker::new(VEHICLE_LOOKS_POLL_INTERVAL, Duration::ZERO);
+        let v1 = owner.observe(id, model, &ours, t0).unwrap();
+        owner.sync_baseline(id, model, Some(&v1));
+        let changed = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB2)])
+        };
+        let v2 = owner
+            .observe(id, model, &changed, t0)
+            .expect("sent at once without a debounce");
+        assert_eq!(v2.version, 2);
+        owner.sync_baseline(id, model, Some(&set_at(1, 0xA1)));
+        assert!(!owner.reconciling());
+        // A set that took the same version as the one waiting is the one the server kept.
+        owner.sync_baseline(id, model, Some(&set_at(2, 0xA1)));
+        assert!(owner.reconciling());
+    }
+
+    #[test]
+    fn a_newer_set_replaces_what_a_copy_is_brought_to_and_ends_a_give_up() {
+        let t0 = Instant::now();
+        let id = 9;
+        let model = 0xC09;
+        let set_at = |version, item| VehicleLooks {
+            version,
+            model,
+            ..make_looks(0x55, 0, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, item)])
+        };
+        let mut owner = LocalVehicleLooksTracker::default();
+        owner.sync_baseline(id, model, Some(&set_at(5, 0xA1)));
+        assert!(owner.reconciling());
+        // Another set arrives before the copy has taken the first.
+        owner.sync_baseline(id, model, Some(&set_at(6, 0xA2)));
+        assert_eq!(
+            owner
+                .reconcile
+                .desired()
+                .map(|l| (l.version, l.parts.clone())),
+            Some((6, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA2)]))
+        );
+        // The same version again changes nothing.
+        owner.sync_baseline(id, model, Some(&set_at(6, 0xA3)));
+        assert_eq!(owner.reconcile.desired().map(|l| l.version), Some(6));
+        assert_eq!(owner.reconcile.desired().map(|l| l.parts[0].1), Some(0xA2));
+
+        // A copy that gave up on one set tries the next.
+        owner.finish_handover(id, None, t0);
+        assert!(owner.held());
+        owner.sync_baseline(id, model, Some(&set_at(6, 0xA2)));
+        assert!(owner.held());
+        owner.sync_baseline(id, model, Some(&set_at(7, 0xA4)));
+        assert!(owner.reconciling());
+        assert_eq!(owner.reconcile.desired().map(|l| l.version), Some(7));
+
+        // Looks of another model are no set for this car.
+        let mut npc = LocalVehicleLooksTracker::default();
+        let own = VehicleLooks {
+            model: model + 1,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)])
+        };
+        npc.observe(id, model + 1, &own, t0).unwrap();
+        npc.sync_baseline(id, model + 1, Some(&set_at(9, 0xA1)));
+        assert!(!npc.reconciling());
     }
 
     #[test]
@@ -2283,6 +2581,8 @@ mod tests {
         reasserts: usize,
         /// Re-asserts that fail before one goes through.
         reassert_failures: usize,
+        /// The presets the game has for this model, with their kits.
+        presets: Vec<(u32, u32)>,
     }
 
     impl FakeCopy {
@@ -2310,6 +2610,12 @@ mod tests {
             self.queued.push(item);
             true
         }
+        fn apply_preset(&mut self, preset: u32) -> bool {
+            if let Some(&(preset, kit)) = self.presets.iter().find(|p| p.0 == preset) {
+                self.looks = make_looks(kit, preset, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA1)]);
+            }
+            true
+        }
         fn set_dirt(&mut self, _level: f32) -> bool {
             true
         }
@@ -2327,6 +2633,83 @@ mod tests {
         }
     }
 
+    fn plain_copy() -> FakeCopy {
+        FakeCopy {
+            looks: make_looks(0x100, 0x10, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA2)]),
+            queued: Vec::new(),
+            siren: false,
+            reasserts: 0,
+            reassert_failures: 0,
+            presets: vec![(0x10, 0x100), (0x99, 0x900)],
+        }
+    }
+
+    fn fit(copy: &mut FakeCopy, want: &VehicleLooks, wait: Option<&'static str>) -> VehicleLooksApplyOutcome {
+        let have = copy.looks.clone();
+        fit_copy(copy, want, have, &[], false, wait, catalog, paint)
+    }
+
+    #[test]
+    fn a_police_version_goes_on_by_name_and_with_its_own_kit() {
+        // What the server stores for a car spawned in a version.
+        let named = VehicleLooks { version: 1, model: 0x1234, preset: 0x99, ..Default::default() };
+        assert!(names_version(&named));
+        assert!(!names_version(&make_looks(0x100, 0x99, Vec::new())));
+        let mut copy = plain_copy();
+        // The driver sits in it already: a preset goes on all the same.
+        let VehicleLooksApplyOutcome::Applied(r) = fit(&mut copy, &named, Some("occupied")) else { panic!() };
+        assert!(r.converged && r.exact);
+        assert!(holds_exactly(&named, &copy.looks));
+        assert_eq!(copy.looks.kit, 0x900);
+
+        // The owner's full looks, on a copy of another kit: preset, then parts.
+        let full = versioned(2, &make_looks(0x900, 0x99, vec![(LIGHTBAR_SLOT, 0xC1)]));
+        let mut copy = plain_copy();
+        assert_eq!(fit(&mut copy, &full, Some("occupied")), VehicleLooksApplyOutcome::Deferred("occupied"));
+        assert_eq!((copy.looks.kit, copy.queued.len()), (0x900, 0));
+        let VehicleLooksApplyOutcome::Applied(r) = fit(&mut copy, &full, None) else { panic!() };
+        assert_eq!((r.dispatched, copy.queued.as_slice()), (1, &[0xC1][..]));
+
+        // The same kit: the preset is left alone, parts do it.
+        let mut copy = plain_copy();
+        fit(&mut copy, &versioned(1, &make_looks(0x100, 0x77, vec![(LIGHTBAR_SLOT, 0xC1)])), None);
+        assert_eq!(copy.looks.preset, 0x10);
+    }
+
+    #[test]
+    fn a_made_up_version_is_given_up_on_and_changes_nothing() {
+        let t0 = Instant::now();
+        let mut copy = plain_copy();
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.accept(2, &VehicleLooks { version: 1, model: 0x1234, preset: 0xBAD, ..Default::default() });
+        for i in 0..20 {
+            let at = t0 + Duration::from_secs(i);
+            if remote.is_due(0x1234, at) { fit_frame(&mut remote, &mut copy, at); }
+        }
+        assert!(remote.is_done() && !remote.exact());
+        assert_eq!(copy.looks, plain_copy().looks);
+    }
+
+    #[test]
+    fn the_holder_sends_the_whole_car_after_its_version_is_on() {
+        let t0 = Instant::now();
+        let named = VehicleLooks { version: 1, model: 0x1234, preset: 0x99, ..Default::default() };
+        let copy = std::cell::RefCell::new(plain_copy());
+        let mut tracker = LocalVehicleLooksTracker::default();
+        tracker.sync_baseline(5, 0x1234, Some(&named));
+        assert!(tracker.reconciling());
+        for i in 0..3 {
+            reconcile_step(&mut tracker, 5, t0 + Duration::from_secs(i), || Some(copy.borrow().looks.clone()),
+                |want, _, _| fit(&mut copy.borrow_mut(), want, Some("occupied")), |_| {});
+        }
+        assert!(!tracker.reconciling());
+        let car = copy.borrow().looks.clone();
+        let later = t0 + Duration::from_secs(10);
+        assert!(tracker.observe(5, 0x1234, &car, later).is_none(), "debounced first");
+        let sent = tracker.observe(5, 0x1234, &car, later + VEHICLE_LOOKS_DEBOUNCE).expect("the full looks");
+        assert_eq!((sent.version, sent.kit, sent.parts.len()), (2, 0x900, 1));
+    }
+
     /// One frame's apply pass on `copy`, through the production pass and fit.
     fn fit_frame(
         remote: &mut RemoteVehicleLooksState,
@@ -2335,7 +2718,7 @@ mod tests {
     ) -> RemoteLooksStepResult {
         remote.pass(7, at, |want, awaiting, siren_on| {
             let have = copy.read().expect("readable");
-            fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
+            fit_copy(copy, want, have, awaiting, siren_on, None, catalog, paint)
         })
     }
 
@@ -2497,7 +2880,7 @@ mod tests {
                 || reading.clone(),
                 |want, awaiting, siren_on| {
                     let have = copy.read().expect("readable");
-                    fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
+                    fit_copy(copy, want, have, awaiting, siren_on, None, catalog, paint)
                 },
                 |_| {},
             )
@@ -2563,7 +2946,7 @@ mod tests {
             || reading.clone(),
             |want, awaiting, siren_on| {
                 let have = copy.read().expect("readable");
-                fit_copy(&mut copy, want, have, awaiting, siren_on, catalog, paint)
+                fit_copy(&mut copy, want, have, awaiting, siren_on, None, catalog, paint)
             },
             |_| {},
         );
