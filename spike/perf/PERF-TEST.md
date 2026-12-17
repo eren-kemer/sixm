@@ -12,7 +12,8 @@ painted textures don't leak memory (one long session with the logger, mods on).
 | `vodka-pr` / `jaxe-base` | texture API without the VRAM fix (current Jaxe release) |
 | `vodka-base077` / `vodka-pr077` | Vodka v0.7.7 without / with the PR (rebased, test branch) |
 | `vodka-bench077` / `vodka-bench077-np` | v0.7.7 PR + self-painting, with / without the VRAM fix |
-| `vodka-bench` / `jaxe-bench` (+ `-noprune`) | 0.7.6 / Jaxe PR + self-painting, with / without the fix |
+| `jaxe-1217` / `jaxe-1217-bench` / `jaxe-1217-bench-np` | Jaxe 2026.12.17.1 (ships the API and the VRAM fix) / + self-painting / + self-painting without the fix |
+| `vodka-bench` / `jaxe-bench` (+ `-noprune`) | (older, 0.7.6 / Jaxe 12.16) 0.7.6 / Jaxe PR + self-painting, with / without the fix |
 
 Bench copies of each live in `F:\SixM\bench\ports\<label>\` (no mods folder).
 

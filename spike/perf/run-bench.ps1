@@ -13,9 +13,9 @@ $bench = 'F:\SixM\bench'
 $game = 'F:\Grand Theft Auto VI\game'
 $labels = if ($Paint -gt 0) {
     if ($Runner -eq 'vodka') { 'vodka-base076', 'vodka-bench', 'vodka-bench-noprune' }
-    else { 'jaxe-base1215', 'jaxe-bench', 'jaxe-bench-noprune' }
+    else { 'jaxe-1217', 'jaxe-1217-bench', 'jaxe-1217-bench-np' }
 } elseif ($Runner -eq 'vodka') { 'vodka-base076', 'vodka-pr2', 'vodka-pr' }
-else { 'jaxe-base1215', 'jaxe-pr3', 'jaxe-base' }
+else { 'jaxe-1217' }  # Jaxe 2026.12.17.1 already ships the API and the VRAM fix
 $tag = if ($Paint -gt 0) { "-paint$Paint" } else { '' }
 foreach ($i in 1..$Runs) {
     foreach ($label in $labels) {
