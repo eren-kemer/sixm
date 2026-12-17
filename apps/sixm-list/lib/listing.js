@@ -4,10 +4,12 @@
 // the payload signed (Ed25519) by the server's key, which it names.
 
 import { createPublicKey, verify } from "node:crypto";
+import { isIP } from "node:net";
 import { clientAddress, readLimits } from "./limits.js";
+import { HASH as ICON_HASH } from "./icons.js";
 
 /** How long a server stays listed after its last heartbeat (s). */
-export const KEEP_FOR = 180;
+export const KEEP_FOR = 300;
 /** Heartbeats closer together than this are refused (s). */
 export const BEAT_AT_MOST_EVERY = 10;
 /** How far a heartbeat's clock may be from ours (s). */
@@ -30,8 +32,14 @@ export function signedBy(keyHex, payload, sigHex) {
 
 const text = (v, most) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, most) : "");
 const int = (v, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi ? v : null);
-// A host name or an IP (v4 or v6): letters, digits, dots, dashes, colons.
+// A host name: labels of letters, digits and inner dashes, 63 at most each,
+// joined by dots, with an optional dot at the end.
+const LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+// Only letters, digits, dots, dashes and colons.
 const HOST = /^[A-Za-z0-9.\-:]{1,253}$/;
+// A host name or an IP (v4 or v6). Anything else (a port on the end, a lone
+// dash or dots) would be listed with a join no game can reach.
+const isHost = (v) => HOST.test(v) && (isIP(v) !== 0 || v.replace(/\.$/, "").split(".").every((l) => LABEL.test(l)));
 
 /**
  * The listing a payload describes, or an error string.
@@ -51,11 +59,14 @@ export function listingOf(p, from) {
   }
   let address = null;
   if (p.address !== undefined && p.address !== null && p.address !== "") {
-    if (typeof p.address !== "string" || !HOST.test(p.address)) return "an address that is a host name or an ip";
+    if (typeof p.address !== "string" || !isHost(p.address)) return "an address that is a host name or an ip";
     address = p.address;
   }
   const host = address || from;
   if (!host) return "no address, and none seen";
+  // An icon is optional, and older servers send none: a hash that isn't
+  // one is dropped, never a reason to refuse the listing.
+  const icon = typeof p.icon === "string" && ICON_HASH.test(p.icon) ? p.icon : undefined;
   const tags = Array.isArray(p.tags) ? p.tags.map((t) => text(t, 20).toLowerCase()).filter(Boolean).slice(0, 8) : [];
   // Older servers can send the whole roster. A newer one may send fewer
   // names and a total. In both cases keep at most 256 names.
@@ -83,6 +94,7 @@ export function listingOf(p, from) {
     max_players,
     fingerprint: p.fingerprint.toLowerCase(),
     version,
+    ...(icon ? { icon } : {}),
     join: host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`,
   };
 }

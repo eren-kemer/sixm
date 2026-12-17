@@ -21,6 +21,8 @@ use larp_net::{Client, EntityRef, Impact, ObjectKind, PlayerState, View, flags};
 
 use crate::{puppets, world};
 
+mod street;
+
 /// How often the leader looks for people to share, and a follower for its
 /// own people to clear.
 const SCAN_EVERY: Duration = Duration::from_millis(500);
@@ -166,7 +168,10 @@ struct Npcs {
     taken: u32,
     shared: u32,
     coverage: Option<Coverage>,
+    local_walkers: street::Scan,
     vehicle_source: Option<u32>,
+    /// The assigned street source and when it was first assigned.
+    source_since: Option<(u32, Instant)>,
     last_coverage_report: Option<Instant>,
     /// Empty cars moving near us, and when they were last looked at.
     ghosts: crate::ghost_cars::Watch,
@@ -253,18 +258,249 @@ fn hold_population(m: &Mod, next: Caps, force: bool) {
     }
 }
 
+/// The game's own street police (`SET_CREATE_RANDOM_COPS`), as last set by us:
+/// `None` while the game's own choice stands. Only a change is sent, and while
+/// they are off it is said again every second, in case a game script turned
+/// them back on.
+static COPS: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+const COPS_AGAIN: Duration = Duration::from_secs(1);
+
+/// Whether the game may make police: only a free roam server that said
+/// `cops = false` stops it.
+fn street_cops(world: Option<larp_net::World>) -> bool {
+    world.is_none_or(|w| w.cops != Some(false))
+}
+
+fn cops_due(held: Option<(bool, Instant)>, on: bool, now: Instant) -> bool {
+    match held {
+        None => !on,
+        Some((sent, at)) => sent != on || (!on && now.saturating_duration_since(at) >= COPS_AGAIN),
+    }
+}
+
+fn hold_cops(m: &Mod, on: bool) {
+    let mut held = COPS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !cops_due(*held, on, now) { return; }
+    // A failed call leaves the record as it was: the next tick tries again.
+    if m.call(n::SET_CREATE_RANDOM_COPS, &Args::new().bool(on)).is_some() {
+        *held = (!on).then_some((false, now));
+    }
+}
+
+/// The game's police: the `COP` relationship group, as GTA V numbered it
+/// (joaat "COP"). Read live on 1.0.2.1 with `copprobe` inside a police
+/// station: the officers there, and nobody else, were in it.
+const COP_GROUP: u32 = 0xA49E_591C;
+const COP_SWEEP_EVERY: Duration = Duration::from_millis(400);
+/// At most this many people and cars together go a sweep (a car with two
+/// officers is three): the retirement queue takes them a few at a time
+/// (puppets::retire_car).
+const COP_SWEEP_MOST: usize = 6;
+static COP_SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long the last sweep took, and the longest since the game started: for
+/// `copprobe`, to check the cost in a busy place.
+static COP_SWEEP_TIME: Mutex<(Duration, Duration)> = Mutex::new((Duration::ZERO, Duration::ZERO));
+
+fn is_cop_group(group: u64) -> bool {
+    group as u32 == COP_GROUP
+}
+
+/// Why the sweep leaves this police officer, or `None` when it takes them: for
+/// `copprobe`.
+fn cop_kept_because(g: Guid, player: Guid) -> Option<&'static str> {
+    if g == player || crate::skin::is_own(g) { return Some("you"); }
+    if puppets::player_of(g).is_some() { return Some("a player"); }
+    if puppets::retired(g) { return Some("going already"); }
+    if puppets::is_puppet(g) { return Some("another player's game runs them: it takes them"); }
+    None
+}
+
+/// The sweep takes every police officer there is in this game but players and
+/// the copies of people another player's game runs (that game takes those, or
+/// they would come straight back). The game's own scripts make some of its
+/// police too (population type 8, mission entities: a patrol car on
+/// 2026-12-17); a resource that places one sees it go.
+fn sweepable_cop(m: &Mod, g: Guid, player: Guid) -> bool {
+    cop_kept_because(g, player).is_none()
+        && m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]))
+}
+
+/// A car may go with its police only when it is nobody's (`car_free`), every
+/// seat was read, and everyone in it is police the sweep takes. `seats` is
+/// `None` when the number of seats or any seat could not be read; in it, a seat
+/// is `None` when confirmed empty and `Some(cop)` for whoever sits there.
+fn car_goes(car_free: bool, seats: Option<&[Option<bool>]>) -> bool {
+    car_free && seats.is_some_and(|s| s.iter().any(|o| o.is_some()) && s.iter().all(|o| o.is_none_or(|cop| cop)))
+}
+
+/// What a car's police cost the sweep's budget: each of them, and the car.
+fn car_cost(seats: &[Option<bool>]) -> usize {
+    seats.iter().flatten().count() + 1
+}
+
+#[test]
+fn only_the_police_and_cars_holding_only_police_go() {
+    assert!(is_cop_group(0xA49E_591C));
+    assert!(is_cop_group(0xFFFF_FFFF_A49E_591C), "the slot may come sign-extended");
+    assert!(!is_cop_group(0x7669_4550));
+    assert!(!is_cop_group(0xFFFF_FFFF_BAB1_EA96));
+    assert!(car_goes(true, Some(&[Some(true), None, Some(true)])));
+    assert!(!car_goes(true, Some(&[Some(true), Some(false)])), "someone else rides along");
+    assert!(!car_goes(false, Some(&[Some(true)])), "the player's, or anything ours");
+    assert!(!car_goes(true, None), "a seat, or the number of seats, could not be read");
+    assert!(!car_goes(true, Some(&[None, None])), "nobody read in it at all");
+    assert_eq!(car_cost(&[Some(true), None, Some(true)]), 3);
+}
+
+/// Who sits in each seat of `car`, the driver's first, or `None` when the
+/// number of seats or any seat can't be read (`world::seat_occupant`, which
+/// tells an unread seat from an empty one).
+fn seats_of(m: &Mod, car: Guid) -> Option<Vec<Option<Guid>>> {
+    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))?.int();
+    if !(0..=15).contains(&seats) { return None; }
+    (-1..seats).map(|seat| world::seat_occupant(m, car, seat)).collect()
+}
+
+/// With `cops = false`: the game's police near this game, and the cars only
+/// they sit in, are retired as the shared crowd's are. Spawning is switched
+/// off too ([`hold_cops`]), but the game still sends some (2026-12-17: one
+/// patrol car within minutes): this takes those, however they came.
+fn sweep_cops(m: &Mod, player: Guid) {
+    {
+        let mut last = COP_SWEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|t| now.saturating_duration_since(t) < COP_SWEEP_EVERY) { return; }
+        *last = Some(now);
+    }
+    let began = Instant::now();
+    crate::timed(m, "npcs/cops", || sweep_cops_now(m, player));
+    let took = began.elapsed();
+    let mut t = COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    *t = (took, t.1.max(took));
+}
+
+fn sweep_cops_now(m: &Mod, player: Guid) {
+    let Some(all) = crate::pool::peds() else { return };
+    let mine = world::vehicle_of(m, player);
+    let here = game::coords(m, player);
+    let far = |g: Guid| match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => -1.0 };
+    // People and cars taken this sweep: a car's police count each.
+    let mut gone = 0;
+    for g in all {
+        if gone >= COP_SWEEP_MOST { break; }
+        if !world::exists(m, g) || !sweepable_cop(m, g, player) { continue; }
+        let Some(car) = world::vehicle_of(m, g) else {
+            m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
+            delete_ambient(m, g);
+            gone += 1;
+            continue;
+        };
+        // The car goes too only when it is nobody's, every seat was read, and
+        // everyone read in it is police. Otherwise only this officer does.
+        let free = mine != Some(car)
+            && !puppets::is_puppet(car)
+            && !puppets::retired(car)
+            && !crate::objects::is_object(car)
+            && !crate::is_ours(car)
+            && !crate::parked::protected_car(car);
+        let seated = seats_of(m, car);
+        let cops: Option<Vec<Option<bool>>> = seated.as_ref()
+            .map(|s| s.iter().map(|o| o.map(|p| sweepable_cop(m, p, player))).collect());
+        if car_goes(free, cops.as_deref()) {
+            let (Some(seated), Some(cops)) = (seated, cops) else { continue };
+            let cost = car_cost(&cops);
+            if gone + cost > COP_SWEEP_MOST && gone > 0 {
+                continue; // the next sweep, with its whole budget
+            }
+            if cost <= COP_SWEEP_MOST {
+                m.log(&format!("cops: took a police car and {} in it {:.0} m away", cost - 1, far(car)));
+                // Exactly those read above: nobody is looked for again.
+                for p in seated.into_iter().flatten() {
+                    delete_ambient(m, p);
+                }
+                delete_car(m, car);
+                gone += cost;
+                continue;
+            }
+        }
+        m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
+        delete_ambient(m, g);
+        gone += 1;
+    }
+}
+
+/// The player belongs in `PLAYER`. A body a script gives the player (a new
+/// character's model, `skin.set`) can start in the group scripts' people start
+/// in, which the player and the street like (world::REL_GROUP_FRIEND): then
+/// nobody on the street can be hit or shot, and the enter button takes the
+/// back seat of someone's car instead of the driver's (2026-12-17). Checked
+/// once a second in free roam; only a wrong group is written, and said once.
+static GROUP_CHECKED: Mutex<Option<(Instant, Guid)>> = Mutex::new(None);
+/// When a fix was last said, and how many since.
+static GROUP_SAID: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+
+fn group_fix(have: Option<u32>) -> bool {
+    have.is_some_and(|g| g != world::REL_GROUP_PLAYER)
+}
+
+#[test]
+fn only_a_known_wrong_group_is_put_right() {
+    assert!(group_fix(Some(world::REL_GROUP_FRIEND)));
+    assert!(!group_fix(Some(world::REL_GROUP_PLAYER)));
+    assert!(!group_fix(None), "unread: left alone");
+}
+
+fn keep_player_group(m: &Mod, player: Guid) {
+    {
+        let mut last = GROUP_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|(t, _)| now.saturating_duration_since(t) < Duration::from_secs(1)) { return; }
+        *last = Some((now, player));
+    }
+    let have = world::group_of(m, player);
+    if group_fix(have) && world::set_group(m, player, world::REL_GROUP_PLAYER) {
+        let back = world::group_of(m, player);
+        let mut said = GROUP_SAID.lock().unwrap_or_else(|e| e.into_inner());
+        said.1 += 1;
+        let now = Instant::now();
+        if said.0.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10)) {
+            m.log(&format!("player: relationship group {:x} put back to PLAYER (now {}; {} fixes so far)", have.unwrap_or(0), back.map_or("?".into(), |g| format!("{g:x}")), said.1));
+            said.0 = Some(now);
+        }
+    }
+}
+
 /// Disconnect and unload get one immediate attempt, even during backoff.
 pub fn release_population(m: &Mod) {
     hold_population(m, STOCK, true);
+    hold_cops(m, true);
 }
 
 pub fn stock_tick(m: &Mod) {
     hold_population(m, STOCK, false);
+    hold_cops(m, true);
 }
 
 pub fn retry_restore(m: &Mod) {
-    let pending = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.failed.is_some());
+    let pending = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.failed.is_some())
+        || COPS.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if pending { stock_tick(m); }
+}
+
+#[test]
+fn street_cops_stop_only_when_the_server_says_so() {
+    let with = |cops| larp_net::World { cops, ..Default::default() };
+    assert!(street_cops(None));
+    assert!(street_cops(Some(with(None))), "an older server leaves them");
+    assert!(street_cops(Some(with(Some(true)))));
+    assert!(!street_cops(Some(with(Some(false)))));
+    let t = Instant::now();
+    assert!(!cops_due(None, true, t), "the game's own choice is left alone");
+    assert!(cops_due(None, false, t));
+    assert!(!cops_due(Some((false, t)), false, t));
+    assert!(cops_due(Some((false, t)), false, t + COPS_AGAIN), "said again while off");
+    assert!(cops_due(Some((false, t)), true, t), "given back");
 }
 
 #[test]
@@ -365,6 +601,69 @@ pub fn riders(m: &Mod) -> String {
     format!("{} peds, {} in vehicles: {}", all.len(), said.len(), said.join(", "))
 }
 
+/// `mod sixm copprobe [metres]`: the people near, nearest first, with what could
+/// tell the game's police apart from everyone else (their model, relationship
+/// group and population type, and what they drive), then how many of each
+/// group. Reads only; nothing is changed.
+pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
+    const SHOWN: usize = 20;
+    let range = match range {
+        None => 80.0,
+        Some(t) => t.parse::<f32>().ok().filter(|v| (1.0..=300.0).contains(v)).ok_or("copprobe [metres, 1-300]")?,
+    };
+    let player = game::player_ped(m).ok_or("no player")?;
+    let here = game::coords(m, player).ok_or("no player")?;
+    let all = crate::pool::peds().ok_or("this build's ped list is not known")?;
+    let mut near: Vec<(f32, Guid)> = all.into_iter()
+        .filter(|&g| g != player)
+        .filter_map(|g| game::coords(m, g).map(|at| (at.distance(here), g)))
+        .filter(|(d, _)| *d <= range)
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // How the player stands with each of them (GET_RELATIONSHIP_BETWEEN_PEDS:
+    // a group the player likes, 2, can't be locked on to or hit; see
+    // world::make_fightable).
+    let mut groups: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut lines = Vec::new();
+    for (i, &(d, g)) in near.iter().enumerate() {
+        let group = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).map_or("?".to_owned(), |r| format!("{:x}", r.0[0]));
+        let rel = m.call(n::GET_RELATIONSHIP_BETWEEN_PEDS, &Args::new().guid(player).guid(g)).map_or("?".to_owned(), |r| r.int().to_string());
+        groups.entry(group.clone()).or_insert((0, rel.clone())).0 += 1;
+        if i >= SHOWN {
+            continue;
+        }
+        let model = world::model_of(m, g).map_or("?".to_owned(), |v| format!("{v:016x}"));
+        let pop = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map_or("?".to_owned(), |r| r.int().to_string());
+        let who = if puppets::is_puppet(g) { " player" } else { "" };
+        let car = world::vehicle_of(m, g).map_or(String::new(), |v| format!(
+            " {} car {}",
+            if world::ped_in_seat(m, v, -1) == Some(g) { "drives" } else { "rides" },
+            world::model_of(m, v).map_or("?".to_owned(), |c| format!("{c:016x}")),
+        ));
+        let cop = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]));
+        let mission = if is(m, n::IS_ENTITY_A_MISSION_ENTITY, g) { " mission" } else { "" };
+        let swept = if !cop { String::new() } else {
+            match cop_kept_because(g, player) {
+                Some(why) => format!(" POLICE kept: {why}"),
+                None => " POLICE going".to_owned(),
+            }
+        };
+        lines.push(format!("{d:.0}m model {model} group {group} rel {rel} pop {pop}{mission}{who}{car}{swept}"));
+    }
+    let tally: Vec<String> = groups.iter().map(|(g, (n, rel))| format!("{g} x{n} rel {rel}")).collect();
+    let mine = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(player)).map_or("?".to_owned(), |r| format!("{:x}", r.uint()));
+    let (last, worst) = *COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let head = format!("you are in group {mine}; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
+        last.as_secs_f64() * 1000.0, worst.as_secs_f64() * 1000.0,
+        near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
+    m.log(&format!("copprobe: {head}"));
+    for l in &lines {
+        m.log(&format!("copprobe: {l}"));
+    }
+    lines.insert(0, head);
+    Ok(lines.join("\n"))
+}
+
 fn is(m: &Mod, native: u64, g: Guid) -> bool {
     m.call(native, &Args::new().guid(g)).is_some_and(|r| r.bool())
 }
@@ -452,6 +751,22 @@ pub fn authority(players: &[(u32, [f32; 3])], at: [f32; 3]) -> Option<u32> {
         .map(|(id, _)| *id)
         .min()
         .or_else(|| players.iter().min_by(|a, b| far(&a.1).total_cmp(&far(&b.1))).map(|(id, _)| *id))
+}
+
+// An assignment names the game responsible for new street life. Existing
+// objects keep their own IDs and owners through a change of source.
+fn local_source(me: u32, here: Vector3, assigned: Option<u32>, sample: Option<(Vector3, Duration)>) -> Option<(u32, Vector3)> {
+    let id = assigned?;
+    if id == me { return Some((me, here)); }
+    let (at, age) = sample?;
+    (age <= REPLICA_MAX_AGE && here.distance(at) < larp_net::world::LOCAL_LEAVE
+        && (here.z - at.z).abs() < 6.0).then_some((id, at))
+}
+
+fn source_at(players: &[(u32, [f32; 3])], sources: &[(u32, [f32; 3])], at: Vector3) -> Option<u32> {
+    let pos = [at.x, at.y, at.z];
+    larp_net::world::local_population_owner(pos, sources.iter().copied())
+        .or_else(|| authority(players, pos))
 }
 
 /// A car of ours this close (m) to another game's is the same spot taken
@@ -627,12 +942,17 @@ fn moving_scan_keeps_the_original_boundary() {
 /// Every tick while connected.
 pub fn tick(m: &Mod, client: &Client, view: &View) {
     if !crate::story::free(m) { return; }
+    hold_cops(m, street_cops(view.world_now()));
     let Some(me) = view.id else { return };
     if !world::screen_faded_in(m) {
         return;
     }
     let Some(player) = game::player_ped(m) else { return };
     let Some(here) = game::coords(m, player) else { return };
+    if !street_cops(view.world_now()) {
+        sweep_cops(m, player);
+    }
+    keep_player_group(m, player);
     crate::parked::note_used(m, player);
     take_ghosts(m, player, here);
     // The server groups players near enough to see each other's world; alone
@@ -640,32 +960,44 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // A race without traffic, or a server without ambient life, shares none
     // of this game's street life: it is cleared there, not shown.
     let quiet = crate::race::no_street_life(view.world_now().map(|w| w.ambient), !crate::story::active(m));
-    let together = !quiet && (view.population_leader.is_some() || view.population_followers > 0);
+    let together = !quiet && (view.population_source.is_some() || view.population_leader.is_some() || view.population_followers > 0);
     let now = Instant::now();
     let mut players: Vec<(u32, [f32; 3])> = view.states.iter()
         .filter(|(id, (_, at))| **id != me && now.saturating_duration_since(*at) <= OBSERVER_GRACE)
         .map(|(id, (s, _))| (*id, s.pos))
         .collect();
     players.push((me, [here.x, here.y, here.z]));
-    let assigned = view.population_leader.filter(|_| {
-        clearing() && !crate::story::active(m) && view.world_now().is_some_and(|w| w.ambient)
-    });
-    let source_pose = assigned.and_then(|id| view.states.get(&id)).map(|(state, received)| {
+    let local = view.population_source.filter(|_| together);
+    // A local source can itself follow someone in the wider streaming group.
+    // In that case it must still generate traffic on its own street.
+    let remote = local.or(view.population_leader).filter(|id| *id != me);
+    let pose = remote.and_then(|id| view.states.get(&id)).map(|(state, received)| {
         let [x, y, z] = state.pos;
         (Vector3::new(x, y, z), now.saturating_duration_since(*received))
     });
+    let source = local_source(me, here, local, pose);
+    let assigned = remote.filter(|_| {
+        clearing() && !crate::story::active(m) && view.world_now().is_some_and(|w| w.ambient)
+    });
+    let source_pose = pose.filter(|(at, _)| local.is_none() || (here.z - at.z).abs() < 6.0);
     let sample = source_pose.map(|(at, age)| (here.distance(at), age));
-    let leader = vehicle_source(None, assigned, sample);
+    // The server already applies the two distance thresholds. Applying
+    // the older 85 m threshold again would restart local traffic too early.
+    let chosen = assigned.filter(|id| source.is_some_and(|(owner, _)| owner == *id));
+    let leader = chosen.or_else(|| vehicle_source(None, assigned, sample));
     let (traffic_source, old_source, foot) = with(|s| {
         let old_source = s.vehicle_source;
-        s.vehicle_source = vehicle_source(old_source, assigned, sample);
+        s.vehicle_source = chosen.or_else(|| vehicle_source(old_source, assigned, sample));
         let foot = s.coverage.as_ref().is_some_and(|c| c.usable(now, here, leader) && c.foot(now));
         (s.vehicle_source, old_source, foot)
     });
     // With copies waiting for room, the gap they leave is not the game's to
     // fill: its own people would take that room.
     let short = leader.is_some() && crate::crashfix::people_short();
-    let foot = foot || short;
+    // A fresh assignment stops a second generator while the shared
+    // crowd loads. Removing a local walker needs separate evidence.
+    let loading = with(|s| street::source_loading(&mut s.source_since, chosen, now));
+    let foot = street::suppress(loading, foot, short);
     let lanes = [foot, traffic_source.is_some(), traffic_source.is_some()];
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }
@@ -812,23 +1144,40 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     with(|s| s.scanned = Some(now));
     // A third of the way between spots further each look.
     let turn = (start.elapsed().as_secs() % 3) as f32 / 3.0;
-    let ours_at = |c: Vector3| authority(&players, [c.x, c.y, c.z]) == Some(me);
+    let mut streets = Vec::new();
+    if let Some((id, p)) = source {
+        streets.push((id, [p.x, p.y, p.z]));
+        for &other in &view.population_adjacent {
+            if let Some((s, seen)) = view.states.get(&other)
+                && now.saturating_duration_since(*seen) <= REPLICA_MAX_AGE {
+                streets.push((other, s.pos));
+            }
+        }
+    }
+    let ours_at = |c: Vector3| source_at(&players, &streets, c) == Some(me);
     let seen_by_others = |c: Vector3| players.iter().any(|(p, q)| *p != me && (q[0] - c.x).hypot(q[1] - c.y) < SEEN);
     let replicas = if together && clearing() {
         realized_population(m, view, now)
     } else { RealizedPopulation::default() };
     let (expected, ready) = traffic_source.map_or(([0; LANES], [0; LANES]), |id| leader_coverage(m, view, &replicas, id, here, now));
     let next = with(|s| Coverage::next(s.coverage.as_ref(), now, here, leader, expected, ready));
-    let new_lanes = [next.foot(now) || short, lanes[MOVING], lanes[PARKED]];
+    let verified = source.filter(|(id, _)| chosen == Some(*id)
+        && street::complete(&next, now, expected[FOOT], ready[FOOT])
+        && crate::race::current_lock().is_none()
+        && world::health(m, player).is_some_and(|hp| hp > 0));
+    let new_lanes = [street::suppress(loading, next.foot(now), short), lanes[MOVING], lanes[PARKED]];
     if new_lanes != lanes || old_source != traffic_source || (traffic_source.is_some() && with(|s| s.last_coverage_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)))) {
         with(|s| s.last_coverage_report = Some(now));
-        let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b}",
+        let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b} street={}",
             ready[FOOT], expected[FOOT], ready[MOVING], expected[MOVING], ready[PARKED], expected[PARKED],
-            u8::from(new_lanes[FOOT]) | (u8::from(new_lanes[MOVING]) << 1) | (u8::from(new_lanes[PARKED]) << 2));
+            u8::from(new_lanes[FOOT]) | (u8::from(new_lanes[MOVING]) << 1) | (u8::from(new_lanes[PARKED]) << 2), chosen.is_some());
         m.log(&status);
         if crate::crash::enabled() { client.emit("sixm:stats", vec![status.into()]); }
     }
-    with(|s| s.coverage = Some(next));
+    let previous = with(|s| {
+        s.coverage = Some(next);
+        std::mem::take(&mut s.local_walkers)
+    });
     // The extra grace prevents new local traffic, but never authorizes
     // cleanup using an old position.
     let vehicle_leader_at = source_pose.filter(|(_, age)| *age <= REPLICA_MAX_AGE).map(|(at, _)| at);
@@ -841,8 +1190,10 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         return;
     }
     // People on foot.
+    let mut walkers = street::Scan::default();
     let mut cleared = 0;
     let mut new_foot = 0;
+    let mut candidates = Vec::new();
     for g in crate::low_fps::span("npc_scan", || people_around(m, here, turn)) {
         if !ambient(m, g, player) {
             continue;
@@ -852,9 +1203,19 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         if puppets::pending_player_ped(g, model, c) {
             continue;
         }
+        // Fill the limited first batch with people closest to a viewer.
+        let rank = if local == Some(me) { street::priority(&players, me, c) } else { f32::INFINITY };
+        candidates.push((rank, g, model, c));
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, g, model, c) in candidates {
         if !ours_at(c) {
-            // Never retire an actor for an unfulfilled remote spawn.
-            if cleared < CLEAR_MOST && clearing() && near_replica(&replicas.foot, model, c, 1.8) {
+            let replaced = || near_replica(&replicas.foot, model, c, 1.8);
+            if cleared < CLEAR_MOST && clearing() && (if local.is_none() { replaced() } else {
+                verified.is_some_and(|(id, at)| in_authoritative_vehicle_scope(here, at, c)
+                    && (at.z - c.z).abs() < 6. && source_at(&players, &streets, c) == Some(id)
+                    && walkers.removable(&previous, m, id, g, model, now))
+            }) {
                 delete_ambient(m, g);
                 with(|s| s.cleared += 1);
                 cleared += 1;
@@ -873,6 +1234,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now);
         new_foot += 1;
     }
+    with(|s| s.local_walkers = walkers);
     if !traffic() {
         return;
     }
@@ -945,6 +1307,126 @@ fn traffic_group_is_driver_only(
 ) -> bool {
     let Some(count) = passenger_count.and_then(crate::world::capped_passengers) else { return false; };
     seat(-1) == Some(Some(driver)) && (0..count).all(|index| seat(index) == Some(None))
+}
+
+/// Our traffic the server's cleanup (`sixm:traffic_clear`) may take away is
+/// never within this (m) of our player ...
+const STUCK_KEEP_NEAR: f32 = 60.0;
+/// ... and at most this many cars go in [`STUCK_WINDOW`], whatever the server
+/// asks: a busy or faulty script never empties a street at once.
+const STUCK_MOST: usize = 12;
+const STUCK_WINDOW: Duration = Duration::from_secs(10);
+
+static STUCK_CLEARED: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+/// What was read of one car before taking it away ([`clear_stuck`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct StuckReads {
+    /// Metres from our player; None unread.
+    distance: Option<f32>,
+    on_screen: Option<bool>,
+    /// Our player is in it (or that could not be read).
+    ours: bool,
+    /// Every seat read, and only the game's own people in them.
+    aboard_ok: bool,
+}
+
+/// Unread is never proof: each read must say the car can go unnoticed.
+fn stuck_may_go(r: StuckReads) -> bool {
+    !r.ours && r.aboard_ok && r.on_screen == Some(false) && r.distance.is_some_and(|d| d > STUCK_KEEP_NEAR)
+}
+
+/// How many more may go now, cars taken away at `cleared`.
+fn stuck_room(cleared: &mut Vec<Instant>, now: Instant) -> usize {
+    cleared.retain(|t| now.saturating_duration_since(*t) < STUCK_WINDOW);
+    STUCK_MOST.saturating_sub(cleared.len())
+}
+
+/// The server's traffic cleanup asks for these drivers of ours (object ids)
+/// to go with their cars: traffic stuck where no player is. Its view is
+/// positions only, so this game has the last say: never a car a player is
+/// in or near, one on our screen, or one with anyone aboard but the game's
+/// own people. The rest go as any retired car does (hidden, then deleted a
+/// few a tick), and their shared ids with them, so every copy goes too.
+/// Returns how many cars went.
+pub fn clear_stuck(m: &Mod, client: &Client, ids: &[u32]) -> usize {
+    let now = Instant::now();
+    let Some(player) = game::player_ped(m) else { return 0 };
+    let here = game::coords(m, player);
+    let mut room = stuck_room(&mut STUCK_CLEARED.lock().unwrap_or_else(|e| e.into_inner()), now);
+    let mut gone = 0;
+    for id in ids {
+        if room == 0 { break; }
+        let driver = with(|s| s.mine.get(id)
+            .filter(|x| x.driving && x.dead_since.is_none() && x.remove_requested.is_none())
+            .map(|x| x.guid));
+        let Some(driver) = driver else { continue };
+        let Some(car) = world::vehicle_of(m, driver) else { continue };
+        if world::ped_in_seat(m, car, -1) != Some(driver) { continue; }
+        // The car the driver is in now must still be the game's own traffic:
+        // a driver that moved to a car someone claims, a mission or a kept
+        // car, or one our player has used, keeps it.
+        let native = traffic_driver(m, car, player) == Some(driver)
+            && m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(driver)).is_some_and(|r| matches!(r.int(), 4 | 6))
+            && m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car)).is_some_and(|r| !r.bool())
+            && !crate::parked::protected_car(car);
+        if !native { continue; }
+        let aboard = occupants(m, car);
+        let aboard_ok = aboard.as_ref().is_some_and(|people| people.iter().all(|&p| p != player
+            && !puppets::is_puppet(p) && !crate::is_ours(p)
+            && m.call(n::IS_PED_A_PLAYER, &Args::new().guid(p)).map(|r| r.bool()) == Some(false)));
+        let reads = StuckReads {
+            distance: here.zip(game::coords(m, car)).map(|(a, b)| a.distance(b)),
+            on_screen: m.call(n::IS_ENTITY_ON_SCREEN, &Args::new().guid(car)).map(|r| r.bool()),
+            ours: !puppets::car_is_clear(m, car),
+            aboard_ok,
+        };
+        if !stuck_may_go(reads) { continue; }
+        for p in aboard.unwrap_or_default() {
+            let shared = with(|s| s.mine.iter_mut().find(|(_, x)| x.guid == p)
+                .and_then(|(oid, x)| x.ask_remove(now).then_some(*oid)));
+            if let Some(oid) = shared { client.remove_object(oid); }
+            puppets::retire(m, p);
+        }
+        puppets::retire_car(m, car);
+        STUCK_CLEARED.lock().unwrap_or_else(|e| e.into_inner()).push(now);
+        room -= 1;
+        gone += 1;
+    }
+    gone
+}
+
+/// Everyone in `car`, driver first; None if a seat or its size can't be read.
+fn occupants(m: &Mod, car: Guid) -> Option<Vec<Guid>> {
+    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
+        .and_then(|v| world::capped_passengers(v.int()))?;
+    let mut people = Vec::new();
+    for seat in -1..seats {
+        if let Some(p) = world::seat_occupant(m, car, seat)? { people.push(p); }
+    }
+    Some(people)
+}
+
+#[test]
+fn stuck_traffic_goes_only_unseen_and_far() {
+    let far = StuckReads { distance: Some(120.0), on_screen: Some(false), ours: false, aboard_ok: true };
+    assert!(stuck_may_go(far));
+    assert!(!stuck_may_go(StuckReads { distance: Some(40.0), ..far }));
+    assert!(!stuck_may_go(StuckReads { distance: None, ..far }));
+    assert!(!stuck_may_go(StuckReads { on_screen: Some(true), ..far }));
+    assert!(!stuck_may_go(StuckReads { on_screen: None, ..far }));
+    assert!(!stuck_may_go(StuckReads { ours: true, ..far }));
+    assert!(!stuck_may_go(StuckReads { aboard_ok: false, ..far }));
+}
+
+#[test]
+fn stuck_traffic_goes_a_few_at_a_time() {
+    let start = Instant::now();
+    let mut cleared = vec![start; STUCK_MOST - 2];
+    assert_eq!(stuck_room(&mut cleared, start), 2);
+    cleared.extend([start, start]);
+    assert_eq!(stuck_room(&mut cleared, start + Duration::from_secs(1)), 0);
+    assert_eq!(stuck_room(&mut cleared, start + STUCK_WINDOW), STUCK_MOST);
 }
 
 /// Retires traffic through the occupancy check before hiding or freezing it.
@@ -1102,7 +1584,8 @@ pub fn apply(m: &Mod, impact: &Impact, source: Option<Guid>) -> bool {
 pub fn report(view: Option<&View>) -> String {
     let Some(view) = view else { return "not connected".into() };
     let theirs = view.objects.values().filter(|o| o.kind == ObjectKind::Ped && Some(o.owner) != view.id).count();
-    let who = match view.population_leader {
+    let who = match view.population_source.or(view.population_leader) {
+        Some(id) if Some(id) == view.id => "sharing our street with nearby players".into(),
         Some(l) => format!("one world with #{l} and those near"),
         None if view.population_followers > 0 => format!("one world with {} near", view.population_followers),
         None => "nobody near: our world as it is".into(),
@@ -1223,6 +1706,42 @@ mod tests {
         let near = [(2, Vector3::new(SAME_SPOT - 0.1, 0.0, 0.0))];
         assert!(!near_replica(&near, 3, here, SAME_SPOT));
         assert!(near_replica(&near, 2, here, SAME_SPOT));
+    }
+
+    #[test]
+    fn local_population_uses_the_driver_even_when_the_passenger_joined_first() {
+        let players = [(1, [0.; 3]), (2, [1., 0., 0.])];
+        let driver = &players[1..];
+        let at = Vector3::new(5., 0., 0.);
+        assert_eq!(source_at(&players, &[], at), Some(1));
+        assert_eq!(source_at(&players, driver, at), Some(2));
+        // Outside the assignment the established per-spot rule still applies.
+        assert_eq!(source_at(&players, driver, Vector3::new(5., 0., 6.)), Some(1));
+        assert_eq!(source_at(&players, driver, Vector3::new(-199., 0., 0.)), Some(1));
+    }
+
+    #[test]
+    fn local_population_neighbours_agree_at_a_junction() {
+        let players = [(1, [0.; 3]), (2, [100., 0., 0.])];
+        for sources in [players, [players[1], players[0]]] {
+            assert_eq!(source_at(&players, &sources, Vector3::new(50., 0., 0.)), Some(1));
+            assert_eq!(source_at(&players, &sources, Vector3::new(60., 0., 0.)), Some(2));
+        }
+    }
+
+    #[test]
+    fn local_population_stops_using_a_stale_or_distant_street() {
+        let here = Vector3::default();
+        let other = Vector3::new(80., 0., 0.);
+        let at = |age| Some((other, age));
+        assert_eq!(local_source(7, here, Some(7), None), Some((7, here)));
+        assert_eq!(local_source(7, here, Some(9), at(REPLICA_MAX_AGE)), Some((9, other)));
+        assert_eq!(local_source(7, here, None, at(Duration::ZERO)), None);
+        assert_eq!(local_source(7, here, Some(9), None), None);
+        assert_eq!(local_source(7, here, Some(9), at(Duration::from_secs(3))), None);
+        for observer in [Vector3::new(-61., 0., 0.), Vector3::new(80., 0., 6.)] {
+            assert_eq!(local_source(7, observer, Some(9), at(Duration::ZERO)), None);
+        }
     }
 
     #[test]
