@@ -21,7 +21,7 @@ Bench copies of each live in `F:\SixM\bench\ports\<label>\` (no mods folder).
 
 1. Close other heavy programs. Open PowerShell in `F:\SixM\perf`.
 2. `.\run-bench.ps1 -Runner vodka` runs all three Vodka builds, three times each, taking turns.
-   `.\run-bench.ps1 -Runner jaxe` does Jaxe. On Jaxe, press A on the title screen yourself each run.
+   `.\run-bench.ps1 -Runner jaxe` does Jaxe. On Jaxe, A on the title screen is pressed by Jaxe's own input script (`jaxe-press-a.txt`).
 3. Don't touch mouse or keyboard while a run measures. Each run starts and closes the game itself.
 4. Reports: `F:\SixM\bench\results\<label>\<run>\*.html`. Send me the folders (or the `data\report.json`
    if kept) and I compare them with `GTAVI-Bench.exe compare`.
