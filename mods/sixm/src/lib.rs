@@ -444,6 +444,7 @@ fn main(m: Mod, provider: *const ()) {
         protect_story(&ticker);
         #[cfg(windows)]
         own_models::tick(&ticker);
+        texture::tick();
         if modeswitch::tick(&ticker) {
             protection::tick(&ticker);
             #[cfg(windows)]
