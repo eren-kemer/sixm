@@ -846,6 +846,21 @@ mod tests {
     }
 
     #[test]
+    fn known_textures_names_hash_to_their_hash() {
+        // docs/modding/textures.json: a name is listed only when proven.
+        let list: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/modding/textures.json")).unwrap();
+        let textures = list["textures"].as_array().unwrap();
+        assert!(!textures.is_empty());
+        for t in textures {
+            let hash = hash_of_text(t["hash"].as_str().unwrap()).unwrap();
+            if let Some(name) = t["name"].as_str() {
+                assert_eq!(name_hash(name), hash, "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn hashes_and_names() {
         assert_eq!(
             hash_of_text("0x59932052cc65cbee").unwrap(),
