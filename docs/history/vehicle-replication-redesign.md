@@ -1,11 +1,11 @@
 > Historical note. The [vehicle design](../vehicle-replication-system.md) supersedes this draft. The [server](../../crates/larp-net/src/server.rs) now checks player sequence numbers and seat parents.
 
-# SixM vehicle replication redesign
+# FasterMP vehicle replication redesign
 
 Status: architecture and test gates, not live behavior. Build 93 is the
 pre-redesign baseline.
 
-## What SixM does now
+## What FasterMP does now
 
 Protocol 11 player state carries a vehicle model and seat, not a vehicle
 instance ID. A remote passenger hunts for the same model within 8 m and keeps
@@ -33,7 +33,7 @@ failure paths; no trace yet attributes this particular drive to one of them.
   refer to vehicle identity. This does not establish the closed SA:MP
   client's smoothing implementation.
 - GTA Connected (`GTA Connected wiki: Element.setSyncer`):
-  this GTA IV-capable project documents why the driver should sync a driven
+  this project documents why the driver should sync a driven
   car, not a second client adding a relay. This does not establish every IV
   multiplayer project's internals.
 - FiveM network IDs (`FiveM docs: scripting-manual/networking/ids/`)

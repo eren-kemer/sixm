@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id), frame=$('chat'), log=$('history'), form=$('compose'), line=$('line');
-const tones={dim:'#d0bacc',warn:'#ffbd90',text:'#fff1e6',accent:'#ffae96',good:'#8cebd7',value:'#f1e2fb'};
+const tones={dim:'#a1a1aa',warn:'#fbbf24',text:'#fafafa',accent:'#93c5fd',good:'#86efac',value:'#e4e4e7'};
 let state=null,recall=null,draft='',pending=false,epoch=0;
 const toBottom=()=>{log.scrollTop=log.scrollHeight;};
 let lastEdit=null;
@@ -95,7 +95,7 @@ async function action(kind){
     const r=await fetch('/server-chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:kind,text:kind==='send'?line.value:'',session:state.session})});
     const payload=await r.json();
     if(own===epoch&&payload?.error)$('chat-status').textContent=payload.error;
-  }catch(_){if(own===epoch)$('chat-status').textContent='Chat could not reach SixM.';}
+  }catch(_){if(own===epoch)$('chat-status').textContent='Chat could not reach FasterMP.';}
   finally{if(own===epoch)pending=false;}
 }
 window.addEventListener('message',({data:d})=>{
@@ -107,7 +107,7 @@ window.addEventListener('message',({data:d})=>{
 line.oninput=e=>{recall=null;resetTab();if(!composing&&!e.isComposing){checkLength();suggestions();}};
 form.onsubmit=e=>{e.preventDefault();void action('send');};
 $('send').onclick=()=>void action('send');
-$('close').onclick=()=>action('close');
+$('close').onclick=()=>void action('close');
 window.addEventListener('keydown',e=>{
   if(!state?.open||e.isComposing||e.keyCode===229)return;
   // Do not rely on WebView's implicit form submission. Consume repeats too
@@ -120,7 +120,7 @@ window.addEventListener('keydown',e=>{
   if(e.key==='Tab'&&e.target===line&&!e.shiftKey){e.preventDefault();void complete();return;}
   if(e.repeat)return;
   if(e.key==='Escape'){e.preventDefault();void action('close');return;}
-  // The spawn menu's key, when it is one that types nothing (F3): SixM
+  // The spawn menu's key, when it is one that types nothing (F3): FasterMP
   // opens the menu, the box keeps what was typed.
   if(/^F\d{1,2}$/.test(state.spawnKey||'')&&e.key.toUpperCase()===state.spawnKey){e.preventDefault();void action('spawn');return;}
   if(e.key==='PageUp'||e.key==='PageDown'){e.preventDefault();log.scrollTop+=(e.key==='PageUp'?-1:1)*log.clientHeight*.8;return;}

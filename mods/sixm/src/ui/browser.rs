@@ -11,11 +11,23 @@ use sixm_egui::egui::{self, Color32, RichText};
 use super::list::{self, Filter, Mode, Sort};
 use super::store::{self, Visit};
 
-pub(super) const PINK: Color32 = Color32::from_rgb(255, 105, 180);
-pub(super) const DIM: Color32 = Color32::from_rgb(150, 150, 160);
-pub(super) const GOOD: Color32 = Color32::from_rgb(120, 210, 140);
-pub(super) const WARN: Color32 = Color32::from_rgb(240, 190, 90);
-pub(super) const RED: Color32 = Color32::from_rgb(236, 96, 96);
+// FasterMP's colours, as the new F8 page has them (`directory/night.css`):
+// near-black panels, thin grey lines, one lime accent.
+pub(super) const LIME: Color32 = Color32::from_rgb(192, 250, 84);
+pub(super) const DIM: Color32 = Color32::from_rgb(171, 176, 186);
+pub(super) const GOOD: Color32 = Color32::from_rgb(101, 215, 160);
+pub(super) const WARN: Color32 = Color32::from_rgb(245, 196, 81);
+pub(super) const RED: Color32 = Color32::from_rgb(255, 122, 122);
+const BASE: Color32 = Color32::from_rgb(9, 11, 14);
+const PANEL: Color32 = Color32::from_rgb(17, 20, 24);
+pub(super) const PANEL2: Color32 = Color32::from_rgb(22, 26, 31);
+/// A row or button under the pointer: a step lighter than `PANEL2`.
+pub(super) const HOVER: Color32 = Color32::from_rgb(30, 35, 41);
+pub(super) const LINE: Color32 = Color32::from_rgb(41, 45, 50);
+pub(super) const LINE2: Color32 = Color32::from_rgb(58, 63, 70);
+pub(super) const INK: Color32 = Color32::from_rgb(246, 247, 243);
+pub(super) const SOFT: Color32 = Color32::from_rgb(214, 217, 222);
+pub(super) const MUTE: Color32 = Color32::from_rgb(125, 131, 141);
 
 /// The name being asked for.
 pub struct Naming<'a> {
@@ -32,6 +44,18 @@ pub struct Naming<'a> {
     pub valid: fn(&str) -> bool,
 }
 
+/// A server's files waiting for the player's yes.
+#[derive(Clone, Copy)]
+pub struct Files<'a> {
+    /// What the answer names.
+    pub code: &'a str,
+    /// Needed to join: no joining without them.
+    pub required: bool,
+    pub files: usize,
+    /// Their size, in words.
+    pub size: &'a str,
+}
+
 /// What `menu` knows this frame.
 pub struct View<'a> {
     pub servers: &'a [Listed],
@@ -46,6 +70,8 @@ pub struct View<'a> {
     /// The server the game is in, or is joining: its button disconnects.
     pub connected: Option<list::Connected<'a>>,
     pub naming: Option<Naming<'a>>,
+    /// A server's files to agree to: asked before anything else.
+    pub files: Option<Files<'a>>,
     pub name: &'a str,
     /// The protocol this game speaks.
     pub version: u32,
@@ -116,8 +142,12 @@ pub enum Action {
     FluxerSignOut,
     /// Play under the Fluxer username.
     FluxerName,
-    /// Open SixM's community on Fluxer in the player's web browser.
+    /// Open FasterMP's community on Fluxer in the player's web browser.
     FluxerCommunity,
+    /// Go back to the F8 page from this, the classic browser.
+    NewBrowser,
+    /// The answer to a server's files: `download`, `without` or `leave`, for the offer `code`.
+    Files { choice: &'static str, code: String },
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -141,6 +171,9 @@ pub struct State {
     reset_click: bool,
     /// The key of the server picked in the list.
     picked: Option<String>,
+    /// The server the menu last asked to switch modes for: a new one moves the
+    /// pick to it, so the switch key and Enter act on that row.
+    confirm_seen: Option<String>,
     favourites: Vec<String>,
     history: Vec<Visit>,
     address: String,
@@ -154,10 +187,43 @@ pub struct State {
 }
 
 pub fn style(context: &egui::Context) {
+    use egui::Stroke;
     let mut visuals = egui::Visuals::dark();
-    visuals.selection.bg_fill = Color32::from_rgb(120, 50, 90);
-    visuals.selection.stroke = egui::Stroke::new(1.0, PINK);
-    visuals.hyperlink_color = PINK;
+    visuals.panel_fill = PANEL;
+    visuals.window_fill = PANEL;
+    visuals.window_stroke = Stroke::new(1.0, LINE);
+    visuals.extreme_bg_color = BASE;
+    visuals.faint_bg_color = PANEL2;
+    // Lime text on a dark lime: picked rows, chosen tabs, selected text.
+    visuals.selection.bg_fill = Color32::from_rgb(66, 84, 41);
+    visuals.selection.stroke = Stroke::new(1.0, LIME);
+    visuals.hyperlink_color = LIME;
+    visuals.text_cursor.stroke = Stroke::new(2.0, LIME);
+    visuals.warn_fg_color = WARN;
+    visuals.error_fg_color = RED;
+    let w = &mut visuals.widgets;
+    w.noninteractive.bg_fill = PANEL;
+    w.noninteractive.weak_bg_fill = PANEL;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, SOFT);
+    w.inactive.weak_bg_fill = PANEL2;
+    w.inactive.bg_fill = LINE;
+    w.inactive.bg_stroke = Stroke::new(1.0, LINE);
+    w.inactive.fg_stroke = Stroke::new(1.0, SOFT);
+    w.hovered.weak_bg_fill = HOVER;
+    w.hovered.bg_fill = LINE2;
+    w.hovered.bg_stroke = Stroke::new(1.0, LINE2);
+    w.hovered.fg_stroke = Stroke::new(1.5, INK);
+    // Pressed, or focused from the keyboard or a pad: lime-edged, as the
+    // page's focus ring is.
+    w.active.weak_bg_fill = HOVER;
+    w.active.bg_fill = LINE2;
+    w.active.bg_stroke = Stroke::new(1.0, LIME);
+    w.active.fg_stroke = Stroke::new(2.0, INK);
+    w.open.weak_bg_fill = PANEL2;
+    w.open.bg_fill = PANEL;
+    w.open.bg_stroke = Stroke::new(1.0, LINE);
+    w.open.fg_stroke = Stroke::new(1.0, SOFT);
     context.set_visuals(visuals);
     context.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -238,12 +304,12 @@ pub(super) fn panel(ui: &mut egui::Ui) -> egui::Rect {
     painter.rect_filled(
         panel,
         10.0,
-        Color32::from_rgba_unmultiplied(22, 22, 28, 245),
+        Color32::from_rgba_unmultiplied(17, 20, 24, 245),
     );
     painter.rect_stroke(
         panel,
         10.0,
-        egui::Stroke::new(1.0, Color32::from_gray(70)),
+        egui::Stroke::new(1.0, LINE2),
         egui::StrokeKind::Inside,
     );
     panel
@@ -333,10 +399,10 @@ fn server_row(
     if chosen {
         painter.rect_filled(rect, 5.0, ui.visuals().selection.bg_fill);
     } else if row.hovered() || star.hovered() {
-        painter.rect_filled(rect, 5.0, Color32::from_gray(38));
+        painter.rect_filled(rect, 5.0, HOVER);
     }
     let star_colour = if starred {
-        PINK
+        LIME
     } else if star.hovered() {
         text
     } else {
@@ -436,9 +502,10 @@ impl State {
         }
     }
 
-    pub fn joined(&mut self, dir: &Path, visit: Visit) {
-        self.history = store::visited(std::mem::take(&mut self.history), visit);
-        let _ = store::save_history(dir, &self.history);
+    /// Favourites and history read again: the F8 page also changes them.
+    pub fn reload(&mut self, dir: &Path) {
+        self.favourites = store::favourites(dir);
+        self.history = store::history(dir);
     }
 
     /// The interface's size in percent.
@@ -463,9 +530,10 @@ impl State {
 
     pub fn show(&mut self, ui: &mut egui::Ui, view: &View, dir: &Path, actions: &mut Vec<Action>) {
         let panel = panel(ui);
-        region(ui, panel.shrink(20.0), |ui| match &view.naming {
-            Some(naming) => self.name_prompt(ui, naming, actions),
-            None => {
+        region(ui, panel.shrink(20.0), |ui| match (&view.files, &view.naming) {
+            (Some(files), _) => files_prompt(ui, files, view.pad, actions),
+            (None, Some(naming)) => self.name_prompt(ui, naming, actions),
+            (None, None) => {
                 self.naming = false;
                 self.browser(ui, view, dir, actions);
             }
@@ -482,12 +550,12 @@ impl State {
             ui.add_space(40.0);
             ui.label(
                 RichText::new(if naming.required {
-                    "Welcome to SixM"
+                    "Welcome to FasterMP"
                 } else {
                     "Your name"
                 })
                 .heading()
-                .color(PINK),
+                .color(LIME),
             );
             ui.add_space(6.0);
             ui.label(match naming.server {
@@ -570,7 +638,7 @@ impl State {
             actions.push(Action::Refresh);
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("SixM").heading().color(PINK));
+            ui.label(RichText::new("FasterMP").heading().color(LIME));
             ui.label(RichText::new("servers").heading());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").clicked() {
@@ -591,6 +659,13 @@ impl State {
                 }
                 if ui.button("Settings").clicked() {
                     actions.push(Action::Settings);
+                }
+                if ui
+                    .button("New browser")
+                    .on_hover_text("The F8 browser with news and ping; this one stays as Classic view")
+                    .clicked()
+                {
+                    actions.push(Action::NewBrowser);
                 }
                 if ui.button("Change name").clicked() {
                     actions.push(Action::Rename);
@@ -719,6 +794,9 @@ impl State {
         if self.tab == Tab::Favourites {
             shown.retain(|&i| self.favourites.contains(&view.servers[i].key));
         }
+        follow_confirm(&mut self.picked, &mut self.confirm_seen, view.confirm, |k| {
+            shown.iter().any(|&i| view.servers[i].key == k)
+        });
         // The keys and the pad move the pick and join it.
         let at = self
             .picked
@@ -859,7 +937,7 @@ impl State {
         ui.label(RichText::new(name).heading());
         ui.horizontal_wrapped(|ui| {
             if let Some(story) = story {
-                ui.label(RichText::new(if story { "Story mode" } else { "Online" }).color(PINK));
+                ui.label(RichText::new(if story { "Story mode" } else { "Online" }).color(LIME));
             }
             for tag in l.tags.iter().filter(|t| !t.starts_with("fluxer")).take(8) {
                 ui.label(RichText::new(tag).small().color(DIM));
@@ -867,7 +945,7 @@ impl State {
         });
         let fluxer_required = needs_fluxer(l);
         if fluxer_required {
-            let said = ui.colored_label(PINK, FLUXER_SHARED).rect;
+            let said = ui.colored_label(LIME, FLUXER_SHARED).rect;
             let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
             // Pushed out by a long name or many tags, it wasn't read.
             let whole = ui.clip_rect().expand(1.0).contains_rect(said);
@@ -895,7 +973,7 @@ impl State {
             ui.colored_label(
                 WARN,
                 format!("Runs protocol {} (yours is {}). {}", l.version, view.version,
-                    if l.version > view.version { "Update SixM and restart." } else { "Ask the host to update SixM." }),
+                    if l.version > view.version { "Update FasterMP and restart." } else { "Ask the host to update FasterMP." }),
             );
         }
         ui.label(
@@ -992,7 +1070,7 @@ impl State {
         let busy = view.joining.is_some() || view.fluxer.waiting || view.fluxer.finishing;
         if let Some(server) = asked {
             ui.add(egui::Label::new(RichText::new(list::mode(&server.listing.name).1).strong()).truncate());
-            ui.colored_label(PINK, FLUXER_SHARED);
+            ui.colored_label(LIME, FLUXER_SHARED);
             let mut done = false;
             ui.horizontal(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Join with Fluxer")).clicked() {
@@ -1129,6 +1207,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_files_question_says_what_comes_and_whether_it_is_needed() {
+        let files = Files { code: "abc", required: false, files: 1, size: "4.2 MB" };
+        let (what, then) = files_words(&files);
+        assert!(what.contains("1 file (4.2 MB)"), "{what}");
+        assert!(then.contains("without"), "{then}");
+        let (what, then) = files_words(&Files { required: true, files: 3, ..files });
+        assert!(what.contains("3 files"), "{what}");
+        assert!(then.contains("need them to join"), "{then}");
+    }
+
+    #[test]
     fn reset_waits_for_release_and_drain() {
         let mut state = State::default();
         state.reset_filters();
@@ -1223,6 +1312,7 @@ mod tests {
             joining: None,
             connected: None,
             naming: None,
+            files: None,
             name: "Ann",
             version: larp_net::proto::VERSION,
             now: 0,
@@ -1306,6 +1396,7 @@ mod tests {
                 pin: Some(&print),
             }),
             naming: None,
+            files: None,
             name: "Ann",
             version: larp_net::proto::VERSION,
             now: 0,
@@ -1442,6 +1533,63 @@ impl Notice {
 
 /// Whether joining shares the player's Fluxer account: said beside every
 /// button that does.
+/// The words of the question about a server's files: what comes, and what an answer means.
+pub fn files_words(files: &Files) -> (String, &'static str) {
+    let count = match files.files {
+        1 => "1 file".to_owned(),
+        n => format!("{n} files"),
+    };
+    (
+        format!(
+            "This server sends {count} ({}) for its resources. Your game checks each one before it uses it.",
+            files.size
+        ),
+        if files.required {
+            "You need them to join. Leave if you'd rather not download them."
+        } else {
+            "You can play without them, but parts of the server may look different."
+        },
+    )
+}
+
+/// Asks the player whether to download a server's files.
+fn files_prompt(ui: &mut egui::Ui, files: &Files, pad: Pad, actions: &mut Vec<Action>) {
+    let answer = |choice: &'static str| Action::Files { choice, code: files.code.to_owned() };
+    let (what, then) = files_words(files);
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape)) || pad.back;
+    ui.vertical_centered(|ui| {
+        ui.add_space(40.0);
+        ui.label(RichText::new("Server files").heading().color(LIME));
+        ui.add_space(6.0);
+        ui.label(what);
+        ui.label(RichText::new(then).color(DIM));
+        ui.add_space(18.0);
+        if ui.button("Download").clicked() || pad.accept {
+            actions.push(answer("download"));
+        }
+        if !files.required {
+            ui.add_space(4.0);
+            if ui.button("Join without them").clicked() {
+                actions.push(answer("without"));
+            }
+        }
+        ui.add_space(4.0);
+        if ui.button("Leave this server").clicked() {
+            actions.push(answer("leave"));
+        }
+        ui.add_space(4.0);
+        if ui.button("Not now").clicked() || escape {
+            actions.push(Action::Close);
+        }
+        ui.add_space(22.0);
+        ui.label(
+            RichText::new("Not now leaves the question open: F8 asks again, or answer with streams in the console.")
+                .small()
+                .color(DIM),
+        );
+    });
+}
+
 fn needs_fluxer(l: &larp_net::list::Listing) -> bool {
     l.tags.iter().any(|t| t == "fluxer-required")
 }
@@ -1460,7 +1608,7 @@ fn fluxer_status(ui: &mut egui::Ui, fluxer: &Fluxer, actions: &mut Vec<Action>) 
         {
             actions.push(Action::FluxerName);
         }
-        ui.label(RichText::new(account).color(PINK));
+        ui.label(RichText::new(account).color(LIME));
         ui.label(RichText::new("Fluxer:").color(DIM));
     } else if fluxer.waiting {
         if ui.small_button("Cancel").clicked() {
@@ -1475,12 +1623,45 @@ fn fluxer_status(ui: &mut egui::Ui, fluxer: &Fluxer, actions: &mut Vec<Action>) 
         ui.label(RichText::new("Signing in...").color(DIM));
         ui.spinner();
     } else if ui
-        .button(RichText::new("Sign in with Fluxer").color(PINK))
+        .button(RichText::new("Sign in with Fluxer").color(LIME))
         .on_hover_text(
             "Opens your browser. Only servers you join with Fluxer receive your account.",
         )
         .clicked()
     {
         actions.push(Action::FluxerSignIn);
+    }
+}
+
+/// A server newly marked for a mode switch becomes the pick (when it is in the
+/// list shown), once: the player can still move away from it afterwards.
+fn follow_confirm(picked: &mut Option<String>, seen: &mut Option<String>, confirm: Option<&str>, shown: impl Fn(&str) -> bool) {
+    if seen.as_deref() == confirm {
+        return;
+    }
+    *seen = confirm.map(str::to_owned);
+    if let Some(key) = confirm.filter(|k| shown(k)) {
+        *picked = Some(key.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::follow_confirm;
+
+    #[test]
+    fn a_new_switch_prompt_moves_the_pick_to_its_row_once() {
+        let (mut picked, mut seen) = (Some("first".to_owned()), None);
+        let shown = |k: &str| k == "first" || k == "third";
+        follow_confirm(&mut picked, &mut seen, Some("third"), shown);
+        assert_eq!(picked.as_deref(), Some("third"), "the switch and Enter act on the launcher's row");
+        picked = Some("first".to_owned());
+        follow_confirm(&mut picked, &mut seen, Some("third"), shown);
+        assert_eq!(picked.as_deref(), Some("first"), "the player may move away afterwards");
+        follow_confirm(&mut picked, &mut seen, Some("hidden"), shown);
+        assert_eq!(picked.as_deref(), Some("first"), "a row not shown is not picked");
+        follow_confirm(&mut picked, &mut seen, None, shown);
+        follow_confirm(&mut picked, &mut seen, Some("third"), shown);
+        assert_eq!(picked.as_deref(), Some("third"), "a fresh prompt for it moves the pick again");
     }
 }

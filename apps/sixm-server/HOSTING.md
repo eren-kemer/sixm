@@ -1,15 +1,15 @@
-# Hosting a sixm server
+# Hosting a FasterMP server
 
-Reference: [server.toml](https://github.com/traidy2222/sixm/blob/main/docs/hosting/server-toml.md) · [Console and admins](https://github.com/traidy2222/sixm/blob/main/docs/hosting/admin.md) · [Updating](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md)
+Reference: [server.toml](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/server-toml.md) · [Console and admins](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/admin.md) · [Updating](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/updates.md)
 
-A sixm server is one program, `sixm-server.exe`. It needs no game, no GPU
+A FasterMP server is one program, `sixm-server.exe`. It needs no game, no GPU
 and no account: a spare PC or a small Windows VPS will do. Players join it
 from their game with sixm.
 
 ## 1. Start it
 
 Download `sixm-server-p<N>.zip` from the
-[releases](https://github.com/traidy2222/sixm/releases/latest), unzip it into
+[releases](https://github.com/traidy2222/FasterMP/releases/latest), unzip it into
 a folder of its own and double-click `start.bat`. The first start asks two
 things:
 
@@ -30,6 +30,10 @@ access, allow only the network profiles you intend to host on.
 
 Only have `sixm-server.exe`? Put it in a folder of its own and double-click
 it: it asks the same and writes the rest.
+
+**On Linux:** download `sixm-server-linux-x64.tar.gz` from the same release,
+then `tar -xzf sixm-server-linux-x64.tar.gz && cd sixm-server && ./sixm-server`.
+It asks the same questions. To run it in Docker instead, see section 9.
 
 The window is the server's **console**: type `help` there. Close the window
 or press Ctrl+C to stop it.
@@ -102,7 +106,13 @@ who = "everyone"
 [list]
 # Set an optional name and description here.
 story = true      # listed twice: "(free roam)" and "(story mode)"
+icon = "icon.png" # optional: a square PNG, 128x128, at most 16 KiB
 ```
+
+The F8 browser shows the icon on the server's tile; without one it shows
+the server's initials. The list site doesn't draw icons yet. The icon's rules
+are in
+[server.toml](../../docs/hosting/server-toml.md#server-icon).
 
 ### Fluxer sign-in
 
@@ -110,7 +120,7 @@ Players can sign in with their Fluxer account from the server browser (F8).
 The game opens the browser, Fluxer asks the player to allow it, and the server
 list (<https://sixm-servers.vercel.app>) finishes the sign-in: it asks Fluxer
 who it was, revokes Fluxer's tokens at once, and gives the game a **pass**: the
-Fluxer account and the player's sixm key, signed with the list's pass key. The
+Fluxer account and the player's FasterMP key, signed with the list's pass key. The
 game stores it for up to 30 days. Only the disclosed **Join with Fluxer**
 button on a pinned, required listing allows sharing, and only if the server
 also asks in its challenge. This gives the server your account including
@@ -127,11 +137,11 @@ it checks the pass's signature against the list's key, built into sixm.
   `Fluxer sign-in required:`, and their game offers to sign in. Listed with a
   `fluxer-required` tag. Players there play under their Fluxer name: the
   account's display name, or its username when that one is empty or blocked
-  (by `names.txt` or SixM's own filter). The name a player chose in the game
+  (by `names.txt` or FasterMP's own filter). The name a player chose in the game
   isn't used, and character names (`first_join`) aren't claimed.
 - `[fluxer] trust = ["<key>"]` (or `--fluxer-trust <key>`): also take passes
   signed by another key (64 hex digits), for a list of your own that signs
-  passes. The SixM list's are always taken. Whoever holds such a key can say
+  passes. The FasterMP list's are always taken. Whoever holds such a key can say
   that a player is any Fluxer account, also one of your admins: only add a
   key you trust that far.
 
@@ -150,7 +160,7 @@ in two ways, by itself, and either is enough:
 
 1. It asks the router to open the port (UPnP, as game consoles do), and closes
    it again when it stops.
-2. Where the router won't, the public sixm server introduces each player to
+2. Where the router won't, the public FasterMP server introduces each player to
    you: it tells your server and their game where the other is, both write to
    each other at the same moment, and both routers then let them through. The
    game connects to your server **directly**; the public one carries none of the
@@ -170,18 +180,19 @@ or advertise a friends invite.
   public IPv4 address.
 - **If neither helps,** a tunnel that supports UDP, such as playit.gg's, can forward to
   `localhost:30120`. Put the endpoint it supplies under `[list]` in
-  `server.toml`, for example `public = "example.com:12345"`.
+  `server.toml`, for example `public = "example.com:12345"`. An IPv6 address
+  goes in brackets: `public = "[2001:db8::1]:12345"`.
 - **Still no connection:** check the firewall for the profile and UDP port
   you intend to serve.
 - **Only some friends can't:** check their exact refusal against the
-  [player troubleshooting guide](https://github.com/traidy2222/sixm/blob/main/docs/players/troubleshooting.md).
+  [player troubleshooting guide](https://github.com/traidy2222/FasterMP/blob/main/docs/players/troubleshooting.md).
 
 On a rented server (a VPS) there is no router to ask: set `open_port = false`
 and let UDP 30120 through its firewall.
 
 ## 4. How players join
 
-In the game, with sixm loaded: **F8**, and pick a server. Or in the F9
+In the game, with FasterMP loaded: **F8**, and pick a server. Or in the F9
 console, `connect` with an invite code (`connect <invite-code>`) or an
 address (`connect 203.0.113.10:30120`).
 
@@ -240,10 +251,11 @@ The console itself can always run everything.
 | `players` | who is in |
 | `admin`, `admin add <player>`, `admin remove <player>` | admins |
 | `time 18:30`, `weather rain` (fades in over 30 s), `weather instant rain`, `weather none`, `ambient on\|off`, `world` | the world |
+| `anticheat`, `anticheat off\|log\|kick` | opt-in server-side god mode anticheat (`log` records `ev=anticheat` triggers and near-misses without kicking; `kick`/`on` kicks); admins and resource-exempt players bypass it (`anticheat = "log"` or `true` in `server.toml`, or `--anticheat [log\|kick]` at start) |
 | `objects`, `remove <id>` | the shared cars and objects |
 | `resources` | the resources and whether they run |
 | `start <name>`, `stop <name>`, `restart <name>`, `refresh` | run them; `restart` after editing one sends players the new version at once; `refresh` looks for new folders |
-| `restart`, `restart now`, `restart cancel` | restart the whole server after telling everyone (30 s, or `restart 5m`), on the latest release if it is newer ([how](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md#restart-from-the-console)) |
+| `restart`, `restart now`, `restart cancel` | restart the whole server after telling everyone (30 s, or `restart 5m`), on the latest release if it is newer ([how](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/updates.md#restart-from-the-console)) |
 | anything else | a resource's command, as the console: `say hello` (the chat's) |
 
 ### Optional local dashboard
@@ -287,15 +299,15 @@ To turn one off for good, set `autostart = false` in its `resource.toml`.
 Deleting its folder works too, but `sixm-server init` (which Docker runs at
 each start) puts a missing default one back.
 
-See the [script reference](https://github.com/traidy2222/sixm/blob/main/docs/modding/reference.md) for exposed APIs
+See the [script reference](https://github.com/traidy2222/FasterMP/blob/main/docs/modding/reference.md) for exposed APIs
 and resource limits. Script sandboxing limits access; it is not a safety
 guarantee. Only join hosts and run resources you trust.
 
 ## 8. Versions
 
-A server and the games joining it must run the same sixm protocol. A game of
-another version is refused with the reason: "your sixm is older ... update
-sixm", or "this server runs an older sixm ... it needs updating". The list
+A server and the games joining it must run the same FasterMP protocol. A game of
+another version is refused with the reason: "your FasterMP is older ... update
+FasterMP", or "this server runs an older FasterMP ... it needs updating". The list
 shows a server of another version as such.
 
 Within that protocol, everyone plays on the server's own build
@@ -331,7 +343,7 @@ The mod tests fail if the numbers differ.
 latest release is a newer build, and keeps the previous program to fall back
 on. A newer build also updates the default resources, except files you
 changed: their new versions wait in `resources/.new/`. Follow
-[Updating a server](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md) for what it does, and for the stop,
+[Updating a server](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/updates.md) for what it does, and for the stop,
 backup, resource update and restart order when updating by hand.
 
 ## 9. On Linux, in Docker
@@ -341,7 +353,7 @@ container: for a rented server or a box that is always on. From the
 repository's root, on the machine that will run it:
 
 ```
-git clone https://github.com/traidy2222/sixm.git && cd sixm
+git clone https://github.com/traidy2222/FasterMP.git sixm && cd sixm
 mkdir -p apps/sixm-server/docker/data
 sudo chown 10001:10001 apps/sixm-server/docker/data   # the container's user
 docker compose -f apps/sixm-server/docker/compose.yml up -d --build
@@ -390,7 +402,7 @@ from this repository first (as part 9 does in Docker). On the machine:
 sudo apt-get update && sudo apt-get install -y build-essential git curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . ~/.cargo/env
-git clone https://github.com/traidy2222/sixm && cd sixm
+git clone https://github.com/traidy2222/FasterMP.git sixm && cd sixm
 cargo build --locked --release -p sixm-server
 ```
 
@@ -428,7 +440,10 @@ Run the program in a terminal instead when you need the console.
 - **"UDP port 30120 is in use":** another server runs on this PC; this one
   takes the next free port by itself.
 - **`not listed:`** the reason follows. The list only takes servers whose
-  heartbeats it can trust (signed by the key).
+  heartbeats it can trust (signed by the key). `403 ... not accepted on this
+  list` means the list's maintainers have blocked the server (its address, key,
+  name or tags); it still runs and players can join it by address. Ask the
+  list's maintainers if you think that's a mistake.
 - **A resource didn't start:** the console says why (a script error, with its
   line). Fix it and `restart <name>`.
 - **A misspelt setting:** the server refuses to start and names it.

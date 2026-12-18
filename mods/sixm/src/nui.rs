@@ -1,4 +1,4 @@
-//! Coordinates browser pages, their generations and focus on the SixM side.
+//! Coordinates browser pages, their generations and focus on the FasterMP side.
 //!
 //! Resource pages are registered when their resource starts and loaded into
 //! the helper's shared view only when first wanted (a message, focus, being
@@ -218,7 +218,7 @@ mod platform {
     impl Engine {
         fn start(shared: bool) -> Result<Self, String> {
             if HOST.is_empty() {
-                return Err("This build was packaged without the SixM NUI helper.".into());
+                return Err("This build was packaged without the FasterMP NUI helper.".into());
             }
             let folder = tempfile::Builder::new()
                 .prefix("sixm-nui-")
@@ -868,7 +868,7 @@ mod platform {
             let now = Instant::now();
             if let Some((old, _, _)) = s.focus.clone() {
                 if old == crate::directory::OWNER && old != resource {
-                    return Err("The SixM server browser has focus.".into());
+                    return Err("The FasterMP server browser has focus.".into());
                 }
                 if !on && old != resource {
                     return Ok(());
@@ -1065,6 +1065,7 @@ mod platform {
                 }
             }
             let taps = if owner.is_some() { crate::pad_source::taps(m) } else { 0 };
+            s.controller.wheel = (owner.is_some() && crate::keys::wheel_bound(m)).then(|| crate::keys::wheel_nav(m));
             if let Some(action) = s.controller.tick_sample(owner, crate::pad_source::sample(m), Instant::now(), mapping, pressed, taps)
                 && let Some((resource, _, _)) = s.focus.as_ref()
                 && let Some(engine) = s.engine.as_mut()
@@ -1370,7 +1371,7 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::{BTreeMap, Note, Value};
-    const UNSUPPORTED: &str = "SixM's browser backend is only available on Windows.";
+    const UNSUPPORTED: &str = "FasterMP's browser backend is only available on Windows.";
     pub fn mount(_: &str, _: &str, _: BTreeMap<String, Vec<u8>>) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
@@ -1574,7 +1575,7 @@ mod tests {
     }
 }
 
-/// SixM's side with the real helper and embedded browser: pages load on first
+/// FasterMP's side with the real helper and embedded browser: pages load on first
 /// use, messages sent before wait for them, idle pages unload, overlays stay,
 /// and a page loaded again says so.
 ///   cargo test --release -p sixm --lib nui::live -- --ignored
@@ -1625,7 +1626,7 @@ mod live {
             }
         }
     }
-    /// Runs SixM's frame until `done` holds; callbacks are answered with their data.
+    /// Runs FasterMP's frame until `done` holds; callbacks are answered with their data.
     fn run(what: &str, secs: u64, log: &mut Vec<String>, mut done: impl FnMut(&[String]) -> bool) {
         let end = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < end {
