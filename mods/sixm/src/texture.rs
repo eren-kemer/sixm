@@ -88,7 +88,7 @@ const MOST_HASHES: usize = 4_000_000;
 /// The largest picture the runner takes, a side.
 pub(crate) const MOST_SIDE: u32 = 8192;
 
-pub(crate) const USAGE: &str = "tex replace <path:index|texture name|0x hash> <file.bmp> | tex clear <path:index|texture name|0x hash> | tex name <texture name|0x hash> (its game hash and id) | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour). Needs a runner with the texture override patch";
+pub(crate) const USAGE: &str = "tex replace <path:index|texture name|0x hash> <file.bmp> | tex clear <path:index|texture name|0x hash> | tex name <texture name|0x hash> (its game hash and id) | tex near [min px | min-max] (the textures on screen and where you are, added to a file on this PC) | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour). Needs a runner with the texture override patch";
 
 /// The pick's colours, in the order the pick paints them.
 const PICK_COLOURS: [&str; 4] = ["magenta", "green", "cyan", "yellow"];
@@ -440,13 +440,13 @@ pub(crate) mod runner {
     /// One texture of `larp_texture_list` (the runner's `LarpTexture`).
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct Listed {
-        path: u32,
-        index: u32,
-        width: u32,
-        height: u32,
-        format: u32,
-        overridden: u32,
+    pub(super) struct Listed {
+        pub(super) path: u32,
+        pub(super) index: u32,
+        pub(super) width: u32,
+        pub(super) height: u32,
+        pub(super) format: u32,
+        pub(super) overridden: u32,
     }
 
     fn find(what: &str) -> Option<usize> {
@@ -512,7 +512,7 @@ pub(crate) mod runner {
         Ok(unsafe { f(ids.as_ptr(), (ids.len() / 2) as u32) })
     }
 
-    fn list(min: u32, max: u32) -> Result<Vec<Listed>, String> {
+    pub(super) fn list(min: u32, max: u32) -> Result<Vec<Listed>, String> {
         let f: List = export("list")?;
         // SAFETY: a null list of none asks only for the count.
         let n = unsafe { f(min, max, std::ptr::null_mut(), 0) }.max(0) as usize;
@@ -694,8 +694,112 @@ pub(crate) mod runner {
     }
 }
 
-pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String, String> {
+/// The file `tex near` adds to, in the mod's data folder.
+const NEAR_FILE: &str = "textures-near.jsonl";
+/// `tex near` stops adding once its file is this big.
+const NEAR_MOST_BYTES: u64 = 16 << 20;
+
+/// One texture `tex near` saw: its runner id, its game hash when known,
+/// its size and its DXGI format.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    id: Id,
+    hash: Option<u64>,
+    width: u32,
+    height: u32,
+    format: u32,
+}
+
+/// One line of `tex near`'s file: where the player stood and the textures
+/// on screen, largest first. Ids, hashes, sizes and formats only: no pixels.
+fn near_line(at: [f32; 3], seen: &[Seen]) -> String {
+    let textures: Vec<serde_json::Value> = seen
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "hash": s.hash.map(|h| format!("{h:#018x}")),
+                "id": format!("{:08x}:{}", s.id.0, s.id.1),
+                "size": [s.width, s.height],
+                "format": s.format,
+            })
+        })
+        .collect();
+    let round = |v: f32| (f64::from(v) * 10.0).round() / 10.0;
+    serde_json::json!({
+        "at": [round(at[0]), round(at[1]), round(at[2])],
+        "textures": textures,
+    })
+    .to_string()
+}
+
+/// `tex near`: the streamed textures on screen now, with the player's
+/// position, added to a file in the mod's data folder on this PC. Nothing
+/// is sent anywhere.
+fn near(m: &larp_mod_api::Mod, sizes: Option<&str>) -> Result<String, String> {
+    let (min, max) = match sizes.map(|w| pick_word(Some(w))) {
+        None => (128, u32::MAX),
+        Some(Some(PickWord::Start(min, max))) => (min, max),
+        Some(_) => return Err(USAGE.into()),
+    };
+    let me = larp_mod_api::game::player_ped(m).ok_or("no player")?;
+    let at = larp_mod_api::game::coords(m, me).ok_or("where you are can't be read")?;
+    let mut seen: Vec<Seen> = runner::list(min, max)?
+        .into_iter()
+        .map(|t| Seen {
+            id: (t.path, t.index),
+            hash: hash_of_id(t.path, t.index),
+            width: t.width,
+            height: t.height,
+            format: t.format,
+        })
+        .collect();
+    seen.sort_by_key(|s| {
+        (
+            std::cmp::Reverse(u64::from(s.width) * u64::from(s.height)),
+            s.id,
+        )
+    });
+    seen.dedup_by_key(|s| s.id);
+    if seen.is_empty() {
+        return Err("no streamed texture of that size on screen".into());
+    }
+    let dir = m.data_dir();
+    let file = dir.join(NEAR_FILE);
+    if std::fs::metadata(&file).is_ok_and(|f| f.len() >= NEAR_MOST_BYTES) {
+        return Err(format!(
+            "{NEAR_FILE} in the mod's data folder is full (16 MB): move it away to start a new one"
+        ));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .map_err(|e| format!("{NEAR_FILE}: {e}"))?;
+    writeln!(out, "{}", near_line([at.x, at.y, at.z], &seen))
+        .map_err(|e| format!("{NEAR_FILE}: {e}"))?;
+    let top: Vec<String> = seen
+        .iter()
+        .take(5)
+        .map(|s| format!("{} {}x{}", named(s.id.0, s.id.1), s.width, s.height))
+        .collect();
+    Ok(format!(
+        "{} textures on screen at ({:.0}, {:.0}, {:.0}) added to {NEAR_FILE} in the mod's data folder. Largest: {}",
+        seen.len(),
+        at.x,
+        at.y,
+        at.z,
+        top.join(", ")
+    ))
+}
+
+pub(crate) fn command<'a>(
+    m: &larp_mod_api::Mod,
+    mut w: impl Iterator<Item = &'a str>,
+) -> Result<String, String> {
     match w.next() {
+        Some("near") => near(m, w.next()),
         Some("replace") => {
             let (path, index) = target_id(w.next().ok_or(USAGE)?)?;
             let file = w.collect::<Vec<_>>().join(" ");
@@ -858,6 +962,36 @@ mod tests {
                 assert_eq!(name_hash(name), hash, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_near_line_holds_ids_hashes_and_sizes() {
+        let seen = [
+            Seen {
+                id: (0xd007_8bc8, 12116),
+                hash: Some(0xb0e6_62fa_42a9_fb79),
+                width: 2048,
+                height: 1024,
+                format: 98,
+            },
+            Seen {
+                id: (0x0ef4_382c, 7),
+                hash: None,
+                width: 128,
+                height: 128,
+                format: 71,
+            },
+        ];
+        let line: serde_json::Value =
+            serde_json::from_str(&near_line([-3502.76, 3628.83, 33.09], &seen)).unwrap();
+        assert_eq!(line["at"], serde_json::json!([-3502.8, 3628.8, 33.1]));
+        let t = &line["textures"];
+        assert_eq!(t[0]["hash"], "0xb0e662fa42a9fb79");
+        assert_eq!(t[0]["id"], "d0078bc8:12116");
+        assert_eq!(t[0]["size"], serde_json::json!([2048, 1024]));
+        assert_eq!(t[1]["hash"], serde_json::Value::Null);
+        assert_eq!(t[1]["format"], 71);
+        assert_eq!(t.as_array().unwrap().len(), 2);
     }
 
     #[test]

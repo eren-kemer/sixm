@@ -934,7 +934,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "objects" => Ok(objects::report(net::view().as_deref())),
         "slowtime" => slow_time::command(m),
         "crashcam" => crash_cam::command(m),
-        "tex" => texture::command(w),
+        "tex" => texture::command(m, w),
         "npcs" => Ok(npcs::report(net::view().as_deref())),
         "traffic" => Ok(npcs::traffic_report(m)),
         "ghosts" => Ok(npcs::set_ghosts(w.next() != Some("off"))),
