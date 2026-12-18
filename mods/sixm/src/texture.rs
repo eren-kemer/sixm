@@ -12,7 +12,9 @@ mod holders;
 
 use std::sync::Mutex;
 
-pub(crate) use holders::{Holder, Id, Paint};
+pub(crate) use holders::{Holder, Id, Paint, Picture};
+
+use std::sync::Arc;
 
 /// Every override this game holds, and who holds it.
 static BOOK: Mutex<Option<holders::Book>> = Mutex::new(None);
@@ -47,6 +49,12 @@ pub(crate) fn paint(who: &Holder, paints: &[Paint]) -> Result<i32, String> {
 /// Gives back those of `ids` that `who` holds, or anyone's with no `who`.
 pub(crate) fn give_back(ids: &[Id], who: Option<&Holder>) -> Result<usize, String> {
     with_book(|b, r| b.give_back(r, ids, who))
+}
+
+/// Every frame: tries a failed give-back again, at most once a second
+/// ([`holders::Book::retry`]).
+pub(crate) fn tick() {
+    with_book(|b, r| b.retry(r, std::time::Instant::now()));
 }
 
 /// What `who` holds now.
@@ -335,9 +343,11 @@ pub(crate) mod runner {
             .zip(&COLOURS)
             .map(|(ids, c)| super::Paint {
                 ids: ids.clone(),
-                width: 1,
-                height: 1,
-                rgba: c,
+                picture: super::Arc::new(super::Picture {
+                    width: 1,
+                    height: 1,
+                    rgba: c.to_vec(),
+                }),
             })
             .collect();
         super::paint(&super::Holder::Pick, &paints).map(|_| ())
@@ -474,9 +484,11 @@ pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String
             let (wd, ht, rgba) = bmp(&bytes, MOST_SIDE).map_err(|e| format!("{file}: {e}"))?;
             let picture = Paint {
                 ids: vec![(path, index)],
-                width: wd,
-                height: ht,
-                rgba: &rgba,
+                picture: Arc::new(Picture {
+                    width: wd,
+                    height: ht,
+                    rgba,
+                }),
             };
             let n = paint(&Holder::Console, &[picture])?;
             Ok(format!(

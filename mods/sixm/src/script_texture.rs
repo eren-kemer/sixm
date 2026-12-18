@@ -20,7 +20,9 @@ use std::collections::BTreeMap;
 use base64::Engine;
 use mlua::{Lua, Value};
 
-use crate::texture::{Holder, Id, Paint, bmp, held_by, parse_id};
+use std::sync::Arc;
+
+use crate::texture::{Holder, Id, Paint, Picture, bmp, held_by, parse_id};
 
 /// Textures one resource may hold painted at once.
 const MOST_IDS: usize = 64;
@@ -33,6 +35,20 @@ pub(crate) struct Ids(pub Vec<((u32, u32), &'static str)>);
 
 fn id(text: &str) -> Result<(u32, u32), String> {
     parse_id(text.trim()).ok_or_else(|| format!("{text:?} is no texture id (path:index)"))
+}
+
+/// Adds one id to a target, refusing at the first past [`MOST_IDS`], so a
+/// long list is not read to its end.
+fn add(
+    out: &mut Vec<((u32, u32), &'static str)>,
+    id: (u32, u32),
+    role: &'static str,
+) -> Result<(), String> {
+    if out.len() == MOST_IDS {
+        return Err(format!("more than {MOST_IDS} textures"));
+    }
+    out.push((id, role));
+    Ok(())
 }
 
 fn target(v: &Value) -> Result<Ids, String> {
@@ -57,25 +73,19 @@ fn target(v: &Value) -> Result<Ids, String> {
                     }
                     Value::Table(fs) => {
                         for f in fs.sequence_values::<String>() {
-                            out.push((id(&f.map_err(|e| e.to_string())?)?, "far"));
+                            add(&mut out, id(&f.map_err(|e| e.to_string())?)?, "far")?;
                         }
                     }
                     _ => return Err("far is an id or a list of ids".into()),
-                }
-                if out.len() > MOST_IDS {
-                    return Err(format!("more than {MOST_IDS} textures"));
                 }
                 return Ok(Ids(out));
             }
             let mut out = Vec::new();
             for item in t.clone().sequence_values::<String>() {
-                out.push((id(&item.map_err(|e| e.to_string())?)?, ""));
+                add(&mut out, id(&item.map_err(|e| e.to_string())?)?, "")?;
             }
             if out.is_empty() {
                 return Err("an empty target".into());
-            }
-            if out.len() > MOST_IDS {
-                return Err(format!("more than {MOST_IDS} textures"));
             }
             Ok(Ids(out))
         }
@@ -169,14 +179,15 @@ pub(crate) fn replace(
                 "a resource holds at most {MOST_IDS} textures painted"
             ));
         }
-        let plan = plan(ids, &image, files)?;
-        let paints: Vec<Paint> = plan
-            .iter()
-            .map(|(_, ids, (w, h, rgba))| Paint {
-                ids: ids.clone(),
-                width: *w,
-                height: *h,
-                rgba,
+        let paints: Vec<Paint> = plan(ids, &image, files)?
+            .into_iter()
+            .map(|(_, ids, (width, height, rgba))| Paint {
+                ids,
+                picture: Arc::new(Picture {
+                    width,
+                    height,
+                    rgba,
+                }),
             })
             .collect();
         Ok(crate::texture::paint(&who, &paints)?.max(0) as usize)
@@ -273,6 +284,36 @@ mod tests {
         big[18..22].copy_from_slice(&(MOST_SIDE as i32 + 1).to_le_bytes());
         let big = base64::engine::general_purpose::STANDARD.encode(&big);
         assert!(picture(&big).unwrap_err().contains("a side"));
+    }
+
+    #[test]
+    fn a_long_target_is_refused_at_the_limit() {
+        let lua = Lua::new();
+        // Ids past the limit are not even read: the bad ones there would
+        // give another error.
+        let long: Value = lua
+            .load(
+                r#"local t = {}
+                for i = 1, 100000 do t[i] = i <= 65 and ("1:" .. i) or "bad" end
+                return t"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(target(&long).unwrap_err(), "more than 64 textures");
+        let far: Value = lua
+            .load(
+                r#"local f = {}
+                for i = 1, 100000 do f[i] = i <= 64 and ("1:" .. i) or "bad" end
+                return {near = "2:1", far = f}"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(target(&far).unwrap_err(), "more than 64 textures");
+        let just: Value = lua
+            .load(r#"local t = {} for i = 1, 64 do t[i] = "1:" .. i end return t"#)
+            .eval()
+            .unwrap();
+        assert_eq!(target(&just).unwrap().0.len(), 64);
     }
 
     #[test]
