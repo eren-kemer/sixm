@@ -10,30 +10,22 @@
 //! being text only; with a pair, `{near = file, far = file}` gives the far
 //! model its own picture.
 //!
-//! What a resource painted is given back when it stops.
+//! What a resource painted is given back when it stops, unless someone
+//! painted it since: the newer picture stays (`crate::texture::Holder`). A
+//! request is checked whole, every picture decoded, before anything is
+//! painted.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::collections::BTreeMap;
 
 use base64::Engine;
 use mlua::{Lua, Value};
 
-use crate::texture::{bmp, parse_id, runner};
+use crate::texture::{Holder, Id, Paint, bmp, held_by, parse_id};
 
 /// Textures one resource may hold painted at once.
 const MOST_IDS: usize = 64;
 /// The largest picture, a side.
 const MOST_SIDE: u32 = 2048;
-
-/// Who painted each texture last.
-static OWNERS: Mutex<Option<HashMap<(u32, u32), String>>> = Mutex::new(None);
-
-fn with_owners<R>(f: impl FnOnce(&mut HashMap<(u32, u32), String>) -> R) -> R {
-    f(OWNERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new))
-}
 
 /// What a target names: (id, its role: "near", "far" or "").
 #[derive(Debug, PartialEq)]
@@ -97,32 +89,66 @@ pub(crate) fn picture(text: &str) -> Result<(u32, u32, Vec<u8>), String> {
     let text = text.trim();
     let text = text.split_once(";base64,").map_or(text, |(_, b)| b);
     let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    // The largest BMP of that size: a header with masks, then 32-bit rows.
+    let most = 4 * (138 + 4 * (MOST_SIDE as usize).pow(2)) / 3 + 4;
+    if clean.len() > most {
+        return Err(format!("larger than a {MOST_SIDE} a side BMP"));
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(clean)
         .map_err(|e| format!("not base64: {e}"))?;
-    let (w, h, rgba) = bmp(&bytes)?;
-    if w > MOST_SIDE || h > MOST_SIDE {
-        return Err(format!("{w}x{h}: at most {MOST_SIDE} a side"));
-    }
-    Ok((w, h, rgba))
+    bmp(&bytes, MOST_SIDE)
 }
 
-/// Gives back every texture `resource` painted (it stopped).
+fn holder(resource: &str) -> Holder {
+    Holder::Resource(resource.to_string())
+}
+
+/// Gives back every texture `resource` still holds (it stopped). One the
+/// runner fails to give back is tried again later.
 pub(crate) fn release(resource: &str) {
-    let mine: Vec<(u32, u32)> = with_owners(|o| {
-        let mine: Vec<_> = o
-            .iter()
-            .filter(|(_, r)| *r == resource)
-            .map(|(k, _)| *k)
-            .collect();
-        for k in &mine {
-            o.remove(k);
+    let who = holder(resource);
+    let _ = crate::texture::give_back(&held_by(&who), Some(&who));
+}
+
+/// The pictures a request names, each with the textures it goes on, all
+/// decoded: the whole request is checked before anything is painted.
+fn plan(
+    ids: Ids,
+    image: &Value,
+    files: &BTreeMap<String, String>,
+) -> Result<Vec<(String, Vec<Id>, (u32, u32, Vec<u8>))>, String> {
+    let file_of = |role: &str| -> Result<String, String> {
+        match image {
+            Value::String(s) => Ok(s.to_str().map_err(|e| e.to_string())?.to_string()),
+            Value::Table(i) => {
+                if role.is_empty() {
+                    return Err("{near=, far=} pictures need a {near=, far=} target".into());
+                }
+                let f: Option<String> = i.get(role).map_err(|e| e.to_string())?;
+                f.ok_or_else(|| format!("no {role} picture"))
+            }
+            _ => Err("a picture is a bundle file (base64 BMP) or {near=, far=}".into()),
         }
-        mine
-    });
-    for (path, index) in mine {
-        let _ = runner::clear(path, index);
+    };
+    let mut groups: Vec<(String, Vec<Id>)> = Vec::new();
+    for (id, role) in ids.0 {
+        let file = file_of(role)?;
+        match groups.iter_mut().find(|(f, _)| *f == file) {
+            Some((_, g)) => g.push(id),
+            None => groups.push((file, vec![id])),
+        }
     }
+    groups
+        .into_iter()
+        .map(|(file, ids)| {
+            let text = files
+                .get(&file)
+                .ok_or_else(|| format!("{file}: not in the resource's files"))?;
+            let picture = picture(text).map_err(|e| format!("{file}: {e}"))?;
+            Ok((file, ids, picture))
+        })
+        .collect()
 }
 
 /// `texture.replace(target, picture)` for resource `owner`, its bundle `files`.
@@ -135,73 +161,38 @@ pub(crate) fn replace(
 ) -> mlua::Result<mlua::MultiValue> {
     let answer = (|| -> Result<usize, String> {
         let ids = target(&t)?;
-        let file_of = |role: &str| -> Result<String, String> {
-            match &image {
-                Value::String(s) => Ok(s.to_str().map_err(|e| e.to_string())?.to_string()),
-                Value::Table(i) => {
-                    if role.is_empty() {
-                        return Err("{near=, far=} pictures need a {near=, far=} target".into());
-                    }
-                    let f: Option<String> = i.get(role).map_err(|e| e.to_string())?;
-                    f.ok_or_else(|| format!("no {role} picture"))
-                }
-                _ => Err("a picture is a bundle file (base64 BMP) or {near=, far=}".into()),
-            }
-        };
-        let mine = with_owners(|o| {
-            o.iter()
-                .filter(|(k, r)| *r == owner && !ids.0.iter().any(|(i, _)| i == *k))
-                .count()
-        });
-        if mine + ids.0.len() > MOST_IDS {
+        let who = holder(owner);
+        let mine = held_by(&who);
+        let more = ids.0.iter().filter(|(i, _)| !mine.contains(i)).count();
+        if mine.len() + more > MOST_IDS {
             return Err(format!(
                 "a resource holds at most {MOST_IDS} textures painted"
             ));
         }
-        let mut painted = 0;
-        let mut decoded: HashMap<String, (u32, u32, Vec<u8>)> = HashMap::new();
-        for ((path, index), role) in ids.0 {
-            let file = file_of(role)?;
-            if !decoded.contains_key(&file) {
-                let text = files
-                    .get(&file)
-                    .ok_or_else(|| format!("{file}: not in the resource's files"))?;
-                decoded.insert(
-                    file.clone(),
-                    picture(text).map_err(|e| format!("{file}: {e}"))?,
-                );
-            }
-            let (w, h, rgba) = &decoded[&file];
-            let n = runner::replace(path, index, *w, *h, rgba)?;
-            if n < 0 {
-                return Err(format!("the runner refused {path:08x}:{index}"));
-            }
-            with_owners(|o| o.insert((path, index), owner.to_string()));
-            painted += n as usize;
-        }
-        Ok(painted)
+        let plan = plan(ids, &image, files)?;
+        let paints: Vec<Paint> = plan
+            .iter()
+            .map(|(_, ids, (w, h, rgba))| Paint {
+                ids: ids.clone(),
+                width: *w,
+                height: *h,
+                rgba,
+            })
+            .collect();
+        Ok(crate::texture::paint(&who, &paints)?.max(0) as usize)
     })();
     answer_lua(lua, answer)
 }
 
-/// `texture.clear(target?)` for resource `owner`.
+/// `texture.clear(target?)` for resource `owner`: only what it still holds.
 pub(crate) fn clear(lua: &Lua, owner: &str, t: Value) -> mlua::Result<mlua::MultiValue> {
     let answer = (|| -> Result<usize, String> {
-        let ids: Vec<(u32, u32)> = match t {
-            Value::Nil => with_owners(|o| {
-                o.iter()
-                    .filter(|(_, r)| *r == owner)
-                    .map(|(k, _)| *k)
-                    .collect()
-            }),
+        let who = holder(owner);
+        let ids: Vec<Id> = match t {
+            Value::Nil => held_by(&who),
             t => target(&t)?.0.into_iter().map(|(k, _)| k).collect(),
         };
-        let mut n = 0;
-        for (path, index) in ids {
-            with_owners(|o| o.remove(&(path, index)));
-            n += usize::from(runner::clear(path, index)? > 0);
-        }
-        Ok(n)
+        crate::texture::give_back(&ids, Some(&who))
     })();
     answer_lua(lua, answer)
 }
@@ -242,6 +233,46 @@ mod tests {
         assert_eq!((w, h), (1, 1));
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         assert!(picture("!!!").is_err());
+    }
+
+    #[test]
+    fn a_request_is_checked_whole_before_painting() {
+        let lua = Lua::new();
+        let pair: Value = lua
+            .load(r#"return {near = "d0078bc8:12116", far = {"e9236582:14228", "0ef4382c:2095"}}"#)
+            .eval()
+            .unwrap();
+        let pictures: Value = lua
+            .load(r#"return {near = "near.b64", far = "far.b64"}"#)
+            .eval()
+            .unwrap();
+        let mut b = vec![0u8; 54];
+        b[0..2].copy_from_slice(b"BM");
+        b[10] = 54;
+        b[18] = 1;
+        b[22] = 1;
+        b[28] = 24;
+        b.extend_from_slice(&[0, 0, 255, 0]);
+        let good = base64::engine::general_purpose::STANDARD.encode(&b);
+        let mut files = BTreeMap::from([
+            ("near.b64".to_string(), good.clone()),
+            ("far.b64".to_string(), "not a picture".to_string()),
+        ]);
+        // A bad far picture fails the whole request, before any paint.
+        let why = plan(target(&pair).unwrap(), &pictures, &files).unwrap_err();
+        assert!(why.starts_with("far.b64:"), "{why}");
+        files.remove("far.b64");
+        assert!(plan(target(&pair).unwrap(), &pictures, &files).is_err());
+        // A good one: one picture per file, the far ids together.
+        files.insert("far.b64".into(), good);
+        let p = plan(target(&pair).unwrap(), &pictures, &files).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[1].1, vec![(0xe923_6582, 14228), (0x0ef4_382c, 2095)]);
+        // Larger than the script's limit: refused while decoding.
+        let mut big = b.clone();
+        big[18..22].copy_from_slice(&(MOST_SIDE as i32 + 1).to_le_bytes());
+        let big = base64::engine::general_purpose::STANDARD.encode(&big);
+        assert!(picture(&big).unwrap_err().contains("a side"));
     }
 
     #[test]
