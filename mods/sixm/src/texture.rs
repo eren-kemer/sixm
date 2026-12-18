@@ -86,7 +86,7 @@ fn held(id: Id) -> bool {
 /// The largest picture the runner takes, a side.
 pub(crate) const MOST_SIDE: u32 = 8192;
 
-pub(crate) const USAGE: &str = "tex replace <path:index|texture name|0x hash> <file.bmp> | tex clear <path:index|texture name|0x hash> | tex name <texture name|0x hash> (its game hash and id) | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour). Needs a runner with the texture override patch";
+pub(crate) const USAGE: &str = "tex replace <path:index|texture name|0x hash> <file.bmp> | tex clear <path:index|texture name|0x hash> | tex name <texture name|0x hash> (its game hash and id) | tex held (what is painted, and what waits on the runner) | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour). Needs a runner with the texture override patch";
 
 /// The pick's colours, in the order the pick paints them.
 const PICK_COLOURS: [&str; 4] = ["magenta", "green", "cyan", "yellow"];
