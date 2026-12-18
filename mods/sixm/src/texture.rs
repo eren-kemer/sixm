@@ -506,7 +506,7 @@ pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String
         Some("held") => Ok(with_book(|b, _| {
             let (owed, unshown) = b.pending();
             format!(
-                "{} texture(s) painted, {:.1} of {:.0} MB of pictures kept; waiting on the runner: {owed} give-back(s), {unshown} earlier picture(s) to paint back (tried every second)",
+                "{} texture(s) painted, {:.1} of {:.0} MB of pictures kept; waiting on the runner: {owed} clear(s), {unshown} earlier picture(s) to paint back (tried every second)",
                 b.held_count(),
                 b.kept_bytes() as f64 / (1 << 20) as f64,
                 holders::MOST_BYTES as f64 / (1 << 20) as f64,
