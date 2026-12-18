@@ -88,7 +88,7 @@ const MOST_HASHES: usize = 4_000_000;
 /// The largest picture the runner takes, a side.
 pub(crate) const MOST_SIDE: u32 = 8192;
 
-pub(crate) const USAGE: &str = "tex replace <path:index|texture name|0x hash> <file.bmp> | tex clear <path:index|texture name|0x hash> | tex name <texture name|0x hash> (its game hash and id) | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour). Needs a runner with the texture override patch";
+pub(crate) const USAGE: &str = "tex replace <path:index|texture name|0x hash> <file.bmp> | tex clear <path:index|texture name|0x hash> | tex name <texture name|0x hash> (its game hash and id) | tex held (what is painted, and what waits on the runner) | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour). Needs a runner with the texture override patch";
 
 /// The pick's colours, in the order the pick paints them.
 const PICK_COLOURS: [&str; 4] = ["magenta", "green", "cyan", "yellow"];
@@ -735,6 +735,15 @@ pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String
                 Err(why) => format!("{text}: {hash:#018x}, {why}"),
             })
         }
+        Some("held") => Ok(with_book(|b, _| {
+            let (owed, unshown) = b.pending();
+            format!(
+                "{} texture(s) painted, {:.1} of {:.0} MB of pictures kept; waiting on the runner: {owed} give-back(s), {unshown} earlier picture(s) to paint back (tried every second)",
+                b.held_count(),
+                b.kept_bytes() as f64 / (1 << 20) as f64,
+                holders::MOST_BYTES as f64 / (1 << 20) as f64,
+            )
+        })),
         Some("pick") => match pick_word(w.next()).ok_or(PICK_HELP)? {
             PickWord::Start(min, max) => {
                 let n = runner::pick_start(min, max)?;
