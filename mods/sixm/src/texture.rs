@@ -37,13 +37,16 @@ fn with_book<R>(f: impl FnOnce(&mut holders::Book, &mut dyn holders::Runner) -> 
 
 /// Paints for `who` (see [`holders::Book::paint`]): the textures painted now.
 pub(crate) fn paint(who: &Holder, paints: &[Paint]) -> Result<i32, String> {
+    let painted = with_book(|b, r| b.paint(r, who, paints))?;
     if *who != Holder::Pick {
         // Taken over by hand or by a script: no longer the pick's to answer.
+        // Only once the book has them: a refused request leaves the pick's
+        // colours the pick's, so `tex pick stop` still gives them back.
         for p in paints {
             runner::pick_forget(&p.ids);
         }
     }
-    with_book(|b, r| b.paint(r, who, paints))
+    Ok(painted)
 }
 
 /// Gives back those of `ids` that `who` holds, or anyone's with no `who`.
@@ -55,6 +58,14 @@ pub(crate) fn give_back(ids: &[Id], who: Option<&Holder>) -> Result<usize, Strin
 /// ([`holders::Book::retry`]).
 pub(crate) fn tick() {
     with_book(|b, r| b.retry(r, std::time::Instant::now()));
+}
+
+/// The mod is going, with no tick to come: ends the pick and clears every
+/// override this game made ([`holders::Book::retire`]). The textures the
+/// runner still refused to clear, which keep a picture until the game ends.
+pub(crate) fn unload() -> usize {
+    runner::pick_end();
+    with_book(|b, r| b.retire(r))
 }
 
 /// What `who` holds now.
@@ -433,6 +444,11 @@ pub(crate) mod runner {
         let Some(p) = taken else { return Ok(0) };
         give_back(&p.left)?;
         Ok(p.left.len() as i32)
+    }
+
+    /// Forgets the pick without a runner call (the book clears its colours).
+    pub(super) fn pick_end() {
+        PICK.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     /// Textures overridden by hand or by a script leave the pick.

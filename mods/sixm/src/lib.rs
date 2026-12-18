@@ -537,6 +537,14 @@ fn main(m: Mod, provider: *const ()) {
         protection::drain(&unloader);
         skin::stop(&unloader);
         resources::unload(&unloader);
+        // After the resources: nothing ticks again to retry a refused clear,
+        // so every texture override still on the runner is cleared now.
+        let kept = texture::unload();
+        if kept > 0 {
+            unloader.log(&format!(
+                "tex: the runner refused to clear {kept} texture override(s); they show until the game ends"
+            ));
+        }
         // After the resources: noclip they leave puts the body back now.
         noclip::stop(&unloader);
         // After the resources: a clip they leave is stopped now, with no tick to come.
