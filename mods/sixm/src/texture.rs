@@ -733,6 +733,15 @@ pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String
                 Err(why) => format!("{text}: {hash:#018x}, {why}"),
             })
         }
+        Some("held") => Ok(with_book(|b, _| {
+            let (owed, unshown) = b.pending();
+            format!(
+                "{} texture(s) painted, {:.1} of {:.0} MB of pictures kept; waiting on the runner: {owed} clear(s), {unshown} earlier picture(s) to paint back (tried every second)",
+                b.held_count(),
+                b.kept_bytes() as f64 / (1 << 20) as f64,
+                holders::MOST_BYTES as f64 / (1 << 20) as f64,
+            )
+        })),
         Some("pick") => match pick_word(w.next()).ok_or(PICK_HELP)? {
             PickWord::Start(min, max) => {
                 let n = runner::pick_start(min, max)?;
@@ -770,6 +779,15 @@ pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tex_held_answers() {
+        // Needs no runner: it reads the book only.
+        let held = command(["held"].into_iter()).unwrap();
+        assert!(held.contains("texture(s) painted"), "{held}");
+        assert!(held.contains("of 256 MB"), "{held}");
+        assert!(held.contains("clear(s)"), "{held}");
+    }
 
     #[test]
     fn files_offset_is_larp_games() {
