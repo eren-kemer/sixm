@@ -17,14 +17,20 @@
 mod holders;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::pool;
 
-pub(crate) use holders::{Holder, Id, Paint, Picture};
+/// `g_tex_mip_files` (`larp_game::mips`, checked in the tests): pointers to
+/// the registered mip files' 56-byte records (+0 the file's texinfos, +0x10
+/// its sorted name hashes, +0x20 their count, +0x24 its path's hash).
+const FILES: usize = 0x929_CF20;
+/// A texinfo's file index is a byte.
+const MOST_FILES: usize = 256;
+const MOST_HASHES: usize = 4_000_000;
 
-use std::sync::Arc;
+pub(crate) use holders::{Holder, Id, Paint, Picture};
 
 /// Every override this game holds, and who holds it.
 static BOOK: Mutex<Option<holders::Book>> = Mutex::new(None);
@@ -76,14 +82,6 @@ pub(crate) fn held_by(who: &Holder) -> Vec<Id> {
 fn held(id: Id) -> bool {
     with_book(|b, _| b.holder(id).is_some())
 }
-
-/// `g_tex_mip_files` (`larp_game::mips`, checked in the tests): pointers to
-/// the registered mip files' 56-byte records (+0 the file's texinfos, +0x10
-/// its sorted name hashes, +0x20 their count, +0x24 its path's hash).
-const FILES: usize = 0x929_CF20;
-/// A texinfo's file index is a byte.
-const MOST_FILES: usize = 256;
-const MOST_HASHES: usize = 4_000_000;
 
 /// The largest picture the runner takes, a side.
 pub(crate) const MOST_SIDE: u32 = 8192;
@@ -738,7 +736,7 @@ pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String
         Some("held") => Ok(with_book(|b, _| {
             let (owed, unshown) = b.pending();
             format!(
-                "{} texture(s) painted, {:.1} of {:.0} MB of pictures kept; waiting on the runner: {owed} give-back(s), {unshown} earlier picture(s) to paint back (tried every second)",
+                "{} texture(s) painted, {:.1} of {:.0} MB of pictures kept; waiting on the runner: {owed} clear(s), {unshown} earlier picture(s) to paint back (tried every second)",
                 b.held_count(),
                 b.kept_bytes() as f64 / (1 << 20) as f64,
                 holders::MOST_BYTES as f64 / (1 << 20) as f64,
@@ -781,6 +779,15 @@ pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tex_held_answers() {
+        // Needs no runner: it reads the book only.
+        let held = command(["held"].into_iter()).unwrap();
+        assert!(held.contains("texture(s) painted"), "{held}");
+        assert!(held.contains("of 256 MB"), "{held}");
+        assert!(held.contains("clear(s)"), "{held}");
+    }
 
     #[test]
     fn files_offset_is_larp_games() {
