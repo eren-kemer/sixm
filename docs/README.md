@@ -1,6 +1,8 @@
-# SixM documentation
+# FasterMP documentation
 
-Pick what you want to do. SixM is independent and is not affiliated with Rockstar Games, Take-Two Interactive or FiveM.
+FasterMP was previously called SixM. File names and commands keep the old name (`sixm.dll`, `sixm-server`, `mod sixm ...`).
+
+Pick what you want to do. FasterMP is independent and is not affiliated with Rockstar Games, Take-Two Interactive or FiveM.
 
 ## Play
 
@@ -16,24 +18,28 @@ Pick what you want to do. SixM is independent and is not affiliated with Rocksta
 - [Settings reference](hosting/server-toml.md): Each supported server setting.
 - [Administration](hosting/admin.md): Server commands and administrator permissions.
 - [Updating a server](hosting/updates.md): Files to replace, build warnings and compatibility.
+- [Resource downloads](hosting/stream-files.md): Texture files a server sends, used in place of the game's own while a player is on it.
 
 ## Make mods
 
-- [First resource](modding/README.md): Write and run a SixM resource.
+- [First resource](modding/README.md): Write and run a FasterMP resource.
 - [Script reference](modding/reference.md): Resource manifests, APIs, events and compatibility.
 - [Recipes](modding/recipes.md): Small complete resources you can adapt.
+- [Map files](modding/maps.md): The format for placed objects; checked and sent, not shown in the game yet.
 - [Porting a resource](modding/fivem.md): What the compatibility layer supports.
 - [Native mods](modding/native-mods.md): Work with the native mod API rather than Luau.
 - [Browser UI](../NUI.md): Build a browser page for a resource.
+- [Stream files](modding/stream-files.md): Names, limits and the header a texture file in a resource must have.
 - [UI composition](../NUI-COMPOSITION.md): Rendering and composition design notes.
 - [Native mod API](../crates/larp-mod-api/README.md): Rust, C and C++ API entry points.
 - [Native reference](../crates/larp-mod-api/natives/reference/README.md): Generated title-native catalogue.
 
-## Work on SixM
+## Work on FasterMP
 
 - [Contributing](../CONTRIBUTING.md): Repository workflow and contribution expectations.
 - [Architecture](dev/architecture.md): Components, threads and how updates reach another client.
 - [Network](dev/network.md): Protocol, transport, zones, ownership and limits.
+- [Friend presence proposal](dev/friend-presence.md) for optional sharing on public servers.
 - [Building](dev/building.md): Build and test locally.
 - [Code map](dev/code-map.md): Find the source for a subsystem.
 - [Races](dev/races.md): How car races use the game's markers and stay in sync.
@@ -43,7 +49,7 @@ Pick what you want to do. SixM is independent and is not affiliated with Rocksta
 - [Voice notes](../mods/sixm/VOICE.md): The voice transport and client behavior.
 - [Replication notes](../mods/sixm/REPLICATION.md): Client-side movement and entity replication.
 - [Client updates](UPDATES.md): How staged client updates work.
-- [Credits](CREDITS.md): Other projects whose ideas SixM uses.
+- [Credits](CREDITS.md): Other projects whose ideas FasterMP uses.
 - [Launcher packaging](../apps/sixm-launcher/README.txt): Optional launcher; not required to install the mod ZIP.
 - [World research](world/README.md): Engine research and proposed world work, not a promise of implemented features.
 - [Animation research](animation/README.md): Animation engine notes and validation plans.

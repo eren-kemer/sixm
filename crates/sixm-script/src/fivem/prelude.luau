@@ -8,6 +8,7 @@ local SIDE_SERVER = SERVER == true
 local sixm_on, sixm_net, sixm_register = on, net, register_command
 local set_timeout, clear_timer, sixm_print = set_timeout, clear_timer, print
 local sixm_json, sixm_now, me_name = json, now, resource
+local sixm_provide = provide
 local sixm_execute, sixm_input, sixm_ui, sixm_files = execute, input, ui, files
 local raw_type = type
 local create, resume, status, yield, running =
@@ -19,7 +20,7 @@ for _, name in { "table", "math", "string", "os", "coroutine", "bit32", "utf8" }
 end
 host.string_methods(string)
 _G = host.env
-on, emit, net, register_command = nil, nil, nil, nil
+on, emit, net, register_command, provide, call = nil, nil, nil, nil, nil, nil
 
 function math.tointeger(v)
     v = tonumber(v)
@@ -388,10 +389,41 @@ local function chat_line(name, ...)
 end
 local CHAT = { ["chat:addMessage"] = true, chatMessage = true }
 
+-- The chat box's command suggestions this resource gave, so they can be
+-- taken back when it stops: the chat cannot tell which resource sent one.
+-- A resource has up to SUGGESTED_MOST at a time; past that its new ones are
+-- not passed on, as the chat box keeps no more than that either.
+local SUGGESTED_MOST = 256
+local suggestion_name = __chat_suggestion_name
+local suggested, suggested_count = {}, 0
+local function suggestion(name, a)
+    a = suggestion_name(a)
+    if a == nil then return false end
+    if name == "chat:removeSuggestion" then
+        if suggested[a] then
+            suggested[a] = nil
+            suggested_count -= 1
+        end
+    elseif not suggested[a] then
+        if suggested_count >= SUGGESTED_MOST then return false end
+        suggested[a] = true
+        suggested_count += 1
+    end
+    return true
+end
+
 local function dispatch(name, ...)
     run(name, source, ...)
     if CHAT[name] and not SIDE_SERVER then
         host.others("chat:add", chat_line(name, ...))
+    elseif (name == "chat:addSuggestion" or name == "chat:removeSuggestion") and not SIDE_SERVER then
+        if suggestion(name, (...)) then
+            host.others(name, cleaned(...))
+        else
+            -- The chat cap bounds only what chat consumes. The same
+            -- event is still delivered once to every other listener.
+            host.others_except("chat", name, cleaned(...))
+        end
     else
         host.others(name, cleaned(...))
     end
@@ -485,15 +517,67 @@ end
 function FindKvp(h) return if finds[h] then table.remove(finds[h], 1) else nil end
 function EndFindKvp(h) if finds[h] then finds[h] = nil end end
 
-function GetConvar(_, default) return default end
-function GetConvarInt(_, default) return default end
-function GetConvarFloat(_, default) return default end
-function GetConvarBool(_, default) return default end
+-- The server's [convars] (the game's copy leaves out the server-only ones).
+function GetConvar(name, default)
+    local v = host.convars[name]
+    return if v == nil then default else v
+end
+-- A value that is no finite number (`inf`, `nan`) is no number here.
+local function convar_number(name)
+    local n = tonumber(host.convars[name])
+    return if n and n - n == 0 then n else nil
+end
+function GetConvarFloat(name, default)
+    return convar_number(name) or default
+end
+function GetConvarInt(name, default)
+    local n = convar_number(name)
+    return if n then math.floor(n) else default
+end
+function GetConvarBool(name, default)
+    local v = host.convars[name]
+    v = if v then v:lower() else v
+    if v == "true" or v == "1" then return true end
+    if v == "false" or v == "0" then return false end
+    return default
+end
 function SetConvar() end
 function SetConvarReplicated() end
 function GetGameTimer() return math.floor(sixm_now() * 1000) end
 function IsDuplicityVersion() return SIDE_SERVER end
 function GetGameName() return "sixm" end
+
+-- Distances and random numbers: plain maths, nothing kept between calls.
+local function numbers(name, ...)
+    for i = 1, select("#", ...) do
+        if raw_type((select(i, ...))) ~= "number" then error(`{name}: argument {i} must be a number`, 3) end
+    end
+end
+function GetDistanceBetweenCoords(x1, y1, z1, x2, y2, z2, use_z)
+    numbers("GetDistanceBetweenCoords", x1, y1, z1, x2, y2, z2)
+    local dz = if use_z then z2 - z1 else 0
+    return math.sqrt((x2 - x1) ^ 2 + (y2 - y1) ^ 2 + dz ^ 2)
+end
+function Vdist(x1, y1, z1, x2, y2, z2)
+    numbers("Vdist", x1, y1, z1, x2, y2, z2)
+    return math.sqrt((x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2)
+end
+function Vdist2(x1, y1, z1, x2, y2, z2)
+    numbers("Vdist2", x1, y1, z1, x2, y2, z2)
+    return (x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2
+end
+-- An empty range (`b <= a`) gives `a`, not an error.
+function GetRandomIntInRange(a, b)
+    numbers("GetRandomIntInRange", a, b)
+    a, b = math.floor(a), math.floor(b)
+    return if b > a then a + math.floor(math.random() * (b - a)) else a
+end
+function GetRandomFloatInRange(a, b)
+    numbers("GetRandomFloatInRange", a, b)
+    if not (b > a) then return a end
+    local v = a + math.random() * (b - a)
+    return if v < b then v else a
+end
 
 function joaat(text)
     local h = 0
@@ -522,20 +606,39 @@ function PerformHttpRequest(_, cb)
     if cb then Citizen.SetTimeout(0, function() cb(0, nil, {}) end) end
 end
 
--- exports: this resource's own. Another resource's are not there yet.
+-- exports: this resource's own are also provided to the other resources of
+-- its side, which reach them with `exports[res]:name(...)`. A name sixm does
+-- not provide (too long, or past the most) stays this resource's own.
 local mine = {}
 local function own_export(name)
     return mine[name] or (table.find(host.exports, name) and host.env[name]) or nil
 end
+local function offer(name, f)
+    local ok, why = pcall(sixm_provide, name, f)
+    if not ok then host.report(`export {name} is for this resource only: {why}`) end
+end
+for _, name in host.exports do
+    offer(name, function(...)
+        local f = host.env[name]
+        if not f then error(`export {name} is not defined`, 2) end
+        return f(...)
+    end)
+end
 exports = setmetatable({}, {
-    __call = function(_, name, f) mine[name] = f end,
+    __call = function(_, name, f)
+        mine[name] = f
+        offer(name, f)
+    end,
     __index = function(_, res)
         return setmetatable({}, {
             __index = function(_, name)
                 return function(_, ...)
-                    local f = res == me_name and own_export(name)
-                    if not f then error(`no export {name} in resource {res} (sixm has no exports between resources yet)`, 2) end
-                    return f(...)
+                    if res == me_name then
+                        local f = own_export(name)
+                        if not f then error(`no export {name} in resource {res}`, 2) end
+                        return f(...)
+                    end
+                    return host.call(res, name, ...)
                 end
             end,
         })
@@ -543,6 +646,13 @@ exports = setmetatable({}, {
 })
 
 -- the server's players ----------------------------------------------------
+
+-- A player id as the host's `player` takes it: a whole number from 0. FiveM
+-- scripts pass -1, 0, nil or text for "nobody": those find nobody, never raise.
+local function player_id(id)
+    local n = tonumber(id)
+    return if n and n >= 0 and n <= 0xffffffff and n % 1 == 0 then n else nil
+end
 
 if SIDE_SERVER then
     local sixm_players, sixm_player, sixm_kick, sixm_admin = players, player, kick, is_admin
@@ -557,23 +667,40 @@ if SIDE_SERVER then
         local p = sixm_players()[i + 1]
         return if p then tostring(p.id) else nil
     end
-    local function who(id) return sixm_player(tonumber(id) or 0) end
+    local function who(id)
+        local n = player_id(id)
+        return if n then sixm_player(n) else nil
+    end
     function GetPlayerName(id)
         local p = who(id)
         return if p then p.name else nil
     end
     function GetPlayerIdentifiers(id)
         local p = who(id)
-        return if p then { "license:" .. p.key } else {}
+        if not p then return {} end
+        local out = { "license:" .. p.key }
+        -- A player signed in with Fluxer also has their account id, as `player(id).fluxer.id`
+        -- gives it: the form `ban` takes. Only digits, as there.
+        local account = p.fluxer
+        if account and raw_type(account.id) == "string" and account.id:match("^%d+$") then
+            table.insert(out, "fluxer:" .. account.id)
+        end
+        return out
     end
     function GetNumPlayerIdentifiers(id) return #GetPlayerIdentifiers(id) end
     function GetPlayerIdentifier(id, i) return GetPlayerIdentifiers(id)[(i or 0) + 1] end
     function GetPlayerIdentifierByType(id, kind)
-        local one = GetPlayerIdentifiers(id)[1]
-        return if one and one:sub(1, #kind + 1) == kind .. ":" then one else nil
+        local prefix = kind .. ":"
+        for _, one in GetPlayerIdentifiers(id) do
+            if one:sub(1, #prefix) == prefix then return one end
+        end
+        return nil
     end
     function GetPlayerEndpoint() return "" end
-    function GetPlayerPing() return 0 end
+    function GetPlayerPing(id)
+        local p = who(id)
+        return if p and p.ping then p.ping else 0
+    end
     function DropPlayer(id, why) return sixm_kick(tonumber(id) or 0, why) end
     function IsPlayerAceAllowed(id) return sixm_admin(tonumber(id) or -1) end
     function IsPrincipalAceAllowed() return false end
@@ -596,6 +723,7 @@ sixm_on("resource_started", function(name)
     if not SIDE_SERVER then run("playerSpawned", source, {}) end
 end)
 sixm_on("resource_stopping", function()
+    for name in next, suggested do host.others("chat:removeSuggestion", name) end
     run("onResourceStop", source, me_name)
     run(if SIDE_SERVER then "onServerResourceStop" else "onClientResourceStop", source, me_name)
 end)
@@ -660,7 +788,7 @@ else
     function IsNuiFocused() return false end
 end
 
--- Notices: GTA V builds them from parts; sixm shows the text.
+-- Notices: FiveM builds them from parts; sixm shows the text.
 local note, last_note, last_at = "", "", -10
 local function plain(text) return (text:gsub("~[%w_]-~", "")) end
 local function show_note(ms)
@@ -702,18 +830,22 @@ function PlayerId()
     return if m then m.id else 0
 end
 function GetPlayerServerId(i) return if i and i >= 0 then i else 0 end
+local function who(id)
+    local n = player_id(id)
+    return if n then sixm_player(n) else nil
+end
 function GetPlayerFromServerId(id)
-    id = tonumber(id) or -1
-    return if sixm_player(id) then id else -1
+    local n = player_id(id)
+    return if n and sixm_player(n) then n else -1
 end
 function GetActivePlayers()
     local out = {}
     for _, p in sixm_players() do table.insert(out, p.id) end
     return out
 end
-function NetworkIsPlayerActive(i) return sixm_player(i) ~= nil end
+function NetworkIsPlayerActive(i) return who(i) ~= nil end
 function GetPlayerName(i)
-    local p = sixm_player(i)
+    local p = who(i)
     return if p then p.name else "**Invalid**"
 end
 function NetworkIsSessionStarted() return sixm_me() ~= nil end
@@ -749,7 +881,8 @@ if not game then return end
 for name, f in game do
     if name:sub(1, 1) ~= "_" then host.env[name] = f end
 end
-for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector" } do
+for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector",
+        "GetGameplayCamCoord", "GetGameplayCamRot", "GetFinalRenderedCamCoord", "GetFinalRenderedCamRot" } do
     local f = game[name]
     if f then
         host.env[name] = function(...)

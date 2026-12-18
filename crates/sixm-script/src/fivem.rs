@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use mlua::{Table, Value};
+use mlua::{Table, Value, Variadic};
 use serde::{Deserialize, Serialize};
 
 use crate::{Json, Limits, Vm, err, to_lua};
@@ -33,6 +33,10 @@ pub struct Info {
     pub meta: BTreeMap<String, Vec<String>>,
     /// The globals this side exports.
     pub exports: Vec<String>,
+    /// The server's settings this side may read (`GetConvar`). A client's
+    /// copy holds only the host's `[convars_players]`, never `[convars]`.
+    #[serde(default)]
+    pub convars: BTreeMap<String, String>,
 }
 
 /// A FiveM resource's manifest.
@@ -75,8 +79,16 @@ impl Manifest {
     }
 
     pub fn info(&self, side: &str) -> Info {
-        let exports = if side == "server" { self.list("server_export") } else { self.list("export") };
-        Info { meta: self.meta.clone(), exports: exports.to_vec() }
+        let exports = if side == "server" {
+            self.list("server_export")
+        } else {
+            self.list("export")
+        };
+        Info {
+            meta: self.meta.clone(),
+            exports: exports.to_vec(),
+            convars: BTreeMap::new(),
+        }
     }
 }
 
@@ -104,7 +116,7 @@ pub fn matches(pattern: &str, path: &str) -> bool {
     pattern.len() <= 240 && pattern.matches('*').count() <= 8 && parts(&p, &s)
 }
 
-/// GTA's hash of a name (`GetHashKey`), as scripts see it.
+/// The game's hash of a name (`GetHashKey`), as scripts see it.
 pub fn joaat(name: &str) -> i32 {
     let mut h = 0u32;
     for b in name.bytes() {
@@ -267,6 +279,11 @@ impl Vm {
             }
             host.raw_set("meta", meta)?;
             host.raw_set("exports", lua.create_sequence_from(info.exports.iter().map(String::as_str))?)?;
+            let convars = lua.create_table()?;
+            for (k, v) in &info.convars {
+                convars.raw_set(k.as_str(), v.as_str())?;
+            }
+            host.raw_set("convars", convars)?;
             host.raw_set("report", lua.create_function(move |_, text: String| {
                 let mut e = errors.borrow_mut();
                 // A script failing on every frame is told of, not stored.
@@ -282,6 +299,16 @@ impl Vm {
                 Ok(())
             })?)
         })().map_err(err)?;
+        // `exports[res]:name(...)`: `call`, but a refusal is an error, as in FiveM.
+        let (calls, deadline) = (self.calls.clone(), self.deadline.clone());
+        let call = lua.create_function(
+            move |lua, (resource, name, args): (String, String, Variadic<Value>)| {
+                let hub = calls.borrow().clone();
+                hub.call(lua, deadline.get(), &resource, &name, args)
+                    .map_err(mlua::Error::runtime)
+            },
+        );
+        host.raw_set("call", call.map_err(err)?).map_err(err)?;
         self.load("sixm-fivem", PRELUDE)
     }
 

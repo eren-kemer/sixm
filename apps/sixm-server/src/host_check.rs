@@ -1,5 +1,5 @@
 //! Read-only host diagnostics. No startup helpers, name resolution or resource VM.
-use super::{Args, World, config, reach, set_time, weather_hash};
+use super::{Args, World, config, reach, set_time, split_public, weather_hash};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,7 +90,7 @@ const FILES: &[(&str, &str)] = bundled![
     "peds/resource.toml", "peds/server.luau", "peds/menu.luau", "peds/client.luau", "peds/peds.txt", "peds/vehicles.txt", "peds/ui/index.html", "peds/ui/menu.css", "peds/ui/menu.js",
     "playerblips/resource.toml", "playerblips/client.luau",
     "README.md",
-    "roster/resource.toml", "roster/client.luau", "roster/ui/index.html", "roster/ui/roster.css", "roster/ui/roster.js", "roster/ui/coast.svg",
+    "roster/resource.toml", "roster/client.luau", "roster/server.luau", "roster/ui/index.html", "roster/ui/roster.css", "roster/ui/roster.js",
     "save/resource.toml", "save/server.luau", "save/client.luau",
     "stats/resource.toml", "stats/server.luau",
     "traffic/resource.toml", "traffic/server.luau",
@@ -223,8 +223,8 @@ pub fn before(mut args: Args, given: &clap::ArgMatches) {
     if args.weather.as_deref().is_some_and(|w| weather_hash(w).is_err()) {
         println!("broken: check weather; try cycle");
     }
-    if args.public.as_deref().and_then(|p| p.rsplit_once(':')).is_some_and(|(h, p)| !h.contains(':') && p.parse::<u16>().is_err()) {
-        println!("broken: check the public port number");
+    if args.public.as_deref().is_some_and(|p| split_public(p).is_err()) {
+        println!("broken: check the public address and port");
     }
     println!("{}", port(&args.bind, |a| std::net::UdpSocket::bind(a).map(drop)));
     if args.who == Some(reach::Who::Home) || args.who.is_none() {

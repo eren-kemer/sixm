@@ -14,11 +14,68 @@
 //! id live, from the title's registered mip files (read only, through
 //! `pool::copy`), so no table ships.
 
+mod holders;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::pool;
+
+pub(crate) use holders::{Holder, Id, Paint, Picture};
+
+use std::sync::Arc;
+
+/// Every override this game holds, and who holds it.
+static BOOK: Mutex<Option<holders::Book>> = Mutex::new(None);
+
+/// The runner's exports, for the book.
+struct Exports;
+impl holders::Runner for Exports {
+    fn replace(&mut self, ids: &[Id], width: u32, height: u32, rgba: &[u8]) -> Result<i32, String> {
+        runner::replace_many(ids, width, height, rgba)
+    }
+    fn clear(&mut self, ids: &[Id]) -> Result<i32, String> {
+        runner::clear_many(ids)
+    }
+}
+
+fn with_book<R>(f: impl FnOnce(&mut holders::Book, &mut dyn holders::Runner) -> R) -> R {
+    let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    f(book.get_or_insert_with(Default::default), &mut Exports)
+}
+
+/// Paints for `who` (see [`holders::Book::paint`]): the textures painted now.
+pub(crate) fn paint(who: &Holder, paints: &[Paint]) -> Result<i32, String> {
+    if *who != Holder::Pick {
+        // Taken over by hand or by a script: no longer the pick's to answer.
+        for p in paints {
+            runner::pick_forget(&p.ids);
+        }
+    }
+    with_book(|b, r| b.paint(r, who, paints))
+}
+
+/// Gives back those of `ids` that `who` holds, or anyone's with no `who`.
+pub(crate) fn give_back(ids: &[Id], who: Option<&Holder>) -> Result<usize, String> {
+    with_book(|b, r| b.give_back(r, ids, who))
+}
+
+/// Every frame: tries a failed give-back again, at most once a second
+/// ([`holders::Book::retry`]).
+pub(crate) fn tick() {
+    with_book(|b, r| b.retry(r, std::time::Instant::now()));
+}
+
+/// What `who` holds now.
+pub(crate) fn held_by(who: &Holder) -> Vec<Id> {
+    with_book(|b, _| b.held_by(who))
+}
+
+/// Whether anyone holds `id`.
+fn held(id: Id) -> bool {
+    with_book(|b, _| b.holder(id).is_some())
+}
 
 /// `g_tex_mip_files` (`larp_game::mips`, checked in the tests): pointers to
 /// the registered mip files' 56-byte records (+0 the file's texinfos, +0x10
@@ -27,6 +84,9 @@ const FILES: usize = 0x929_CF20;
 /// A texinfo's file index is a byte.
 const MOST_FILES: usize = 256;
 const MOST_HASHES: usize = 4_000_000;
+
+/// The largest picture the runner takes, a side.
+pub(crate) const MOST_SIDE: u32 = 8192;
 
 pub(crate) const USAGE: &str = "tex replace <path:index|texture name|0x hash> <file.bmp> | tex clear <path:index|texture name|0x hash> | tex name <texture name|0x hash> (its game hash and id) | tex pick [min px, 128 | min-max] then tex pick magenta|green|cyan|yellow|none, tex pick stop (find a texture by its colour). Needs a runner with the texture override patch";
 
@@ -308,8 +368,10 @@ pub(crate) fn parse_id(text: &str) -> Option<(u32, u32)> {
     ))
 }
 
-/// An uncompressed 24- or 32-bit BMP as RGBA rows, top first.
-pub(crate) fn bmp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// An uncompressed 24- or 32-bit BMP of at most `most` a side as RGBA rows,
+/// top first. The size and the whole pixel span are checked before anything
+/// is allocated.
+pub(crate) fn bmp(bytes: &[u8], most: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let u16_ = |o: usize| {
         bytes
             .get(o..o + 2)
@@ -334,11 +396,16 @@ pub(crate) fn bmp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         ));
     }
     let (w, h) = (width.unsigned_abs(), height.unsigned_abs());
-    if w == 0 || h == 0 || w > 8192 || h > 8192 {
-        return Err(format!("{w}x{h}: 1 to 8192 a side"));
+    if w == 0 || h == 0 || w > most || h > most {
+        return Err(format!("{w}x{h}: 1 to {most} a side"));
     }
     let px = usize::from(bits / 8);
     let row = (w as usize * px).next_multiple_of(4);
+    // The last row ends here; every row before it is a whole `row` long.
+    let span = row * (h as usize - 1) + w as usize * px;
+    if start < 54 || start.checked_add(span).is_none_or(|end| end > bytes.len()) {
+        return Err("pixels cut short".into());
+    }
     let mut rgba = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h as usize {
         let src_y = if height > 0 { h as usize - 1 - y } else { y };
@@ -434,18 +501,6 @@ pub(crate) mod runner {
         })
     }
 
-    /// Paints one texture with an image; it leaves a pick that runs.
-    pub(crate) fn replace(
-        path: u32,
-        index: u32,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> Result<i32, String> {
-        pick_forget((path, index));
-        replace_many(&[(path, index)], width, height, rgba)
-    }
-
     /// Takes the overrides of `ids` away. The number that had one.
     pub(crate) fn clear_many(ids: &[(u32, u32)]) -> Result<i32, String> {
         if ids.is_empty() {
@@ -455,10 +510,6 @@ pub(crate) mod runner {
         let ids = flat(ids);
         // SAFETY: the export's contract.
         Ok(unsafe { f(ids.as_ptr(), (ids.len() / 2) as u32) })
-    }
-
-    pub(crate) fn clear(path: u32, index: u32) -> Result<i32, String> {
-        clear_many(&[(path, index)])
     }
 
     fn list(min: u32, max: u32) -> Result<Vec<Listed>, String> {
@@ -507,11 +558,26 @@ pub(crate) mod runner {
         g
     }
 
+    /// Paints the groups for the pick. A texture someone else holds keeps
+    /// its picture.
     fn paint(groups: &[Vec<(u32, u32)>]) -> Result<(), String> {
-        for (g, ids) in groups.iter().enumerate() {
-            replace_many(ids, 1, 1, &COLOURS[g])?;
-        }
-        Ok(())
+        let paints: Vec<super::Paint> = groups
+            .iter()
+            .zip(&COLOURS)
+            .map(|(ids, c)| super::Paint {
+                ids: ids.clone(),
+                picture: super::Arc::new(super::Picture {
+                    width: 1,
+                    height: 1,
+                    rgba: c.to_vec(),
+                }),
+            })
+            .collect();
+        super::paint(&super::Holder::Pick, &paints).map(|_| ())
+    }
+
+    fn give_back(ids: &[(u32, u32)]) -> Result<usize, String> {
+        super::give_back(ids, Some(&super::Holder::Pick))
     }
 
     /// Starts a pick (ending one that runs). The textures in it, or minus
@@ -520,7 +586,9 @@ pub(crate) mod runner {
         pick_stop()?;
         let mut left: Vec<(u32, u32)> = list(min, max)?
             .into_iter()
-            .filter(|t| t.overridden == 0 && colour_format(t.format))
+            .filter(|t| {
+                t.overridden == 0 && colour_format(t.format) && !super::held((t.path, t.index))
+            })
             .map(|t| (t.path, t.index))
             .collect();
         left.sort_unstable();
@@ -560,7 +628,7 @@ pub(crate) mod runner {
         let n = p.left.len() as i32;
         let groups = p.groups.clone();
         drop(g);
-        clear_many(&gone)?;
+        give_back(&gone)?;
         paint(&groups)?;
         Ok(n)
     }
@@ -586,16 +654,16 @@ pub(crate) mod runner {
     pub(super) fn pick_stop() -> Result<i32, String> {
         let taken = PICK.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(p) = taken else { return Ok(0) };
-        clear_many(&p.left)?;
+        give_back(&p.left)?;
         Ok(p.left.len() as i32)
     }
 
-    /// A texture the user overrides by hand leaves the pick.
-    fn pick_forget(id: (u32, u32)) {
+    /// Textures overridden by hand or by a script leave the pick.
+    pub(super) fn pick_forget(ids: &[(u32, u32)]) {
         if let Some(p) = PICK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            p.left.retain(|x| *x != id);
+            p.left.retain(|x| !ids.contains(x));
             for g in &mut p.groups {
-                g.retain(|x| *x != id);
+                g.retain(|x| !ids.contains(x));
             }
         }
     }
@@ -636,19 +704,23 @@ pub(crate) fn command<'a>(mut w: impl Iterator<Item = &'a str>) -> Result<String
                 return Err(USAGE.into());
             }
             let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-            let (wd, ht, rgba) = bmp(&bytes).map_err(|e| format!("{file}: {e}"))?;
-            let n = runner::replace(path, index, wd, ht, &rgba)?;
-            if n < 0 {
-                Err(format!("the runner refused {path:08x}:{index} ({n})"))
-            } else {
-                Ok(format!(
-                    "{path:08x}:{index} -> {file} ({wd}x{ht}): {n} texture(s) on screen repainted now, later loads painted too"
-                ))
-            }
+            let (wd, ht, rgba) = bmp(&bytes, MOST_SIDE).map_err(|e| format!("{file}: {e}"))?;
+            let picture = Paint {
+                ids: vec![(path, index)],
+                picture: Arc::new(Picture {
+                    width: wd,
+                    height: ht,
+                    rgba,
+                }),
+            };
+            let n = paint(&Holder::Console, &[picture])?;
+            Ok(format!(
+                "{path:08x}:{index} -> {file} ({wd}x{ht}): {n} texture(s) on screen repainted now, later loads painted too"
+            ))
         }
         Some("clear") => {
             let (path, index) = target_id(w.next().ok_or(USAGE)?)?;
-            let n = runner::clear(path, index)?;
+            let n = give_back(&[(path, index)], None)?;
             Ok(format!(
                 "{path:08x}:{index}: override {} (the original comes back on screen)",
                 if n > 0 { "removed" } else { "wasn't set" }
@@ -815,8 +887,21 @@ mod tests {
         b[28..30].copy_from_slice(&24u16.to_le_bytes());
         b.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0]);
         assert_eq!(
-            bmp(&b).unwrap(),
+            bmp(&b, MOST_SIDE).unwrap(),
             (2, 1, vec![0, 0, 255, 255, 255, 0, 0, 255])
         );
+        // Too large for the caller, or more pixels than the file holds: refused
+        // before anything is allocated for them.
+        assert!(bmp(&b, 1).unwrap_err().contains("1 to 1 a side"));
+        let mut huge = b.clone();
+        huge[18..22].copy_from_slice(&8192i32.to_le_bytes());
+        huge[22..26].copy_from_slice(&(-8192i32).to_le_bytes());
+        assert_eq!(bmp(&huge, MOST_SIDE).unwrap_err(), "pixels cut short");
+        let mut short = b.clone();
+        short.truncate(short.len() - 3); // into the last pixel, past the row padding
+        assert_eq!(bmp(&short, MOST_SIDE).unwrap_err(), "pixels cut short");
+        let mut inside = b.clone();
+        inside[10..14].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(bmp(&inside, MOST_SIDE).unwrap_err(), "pixels cut short");
     }
 }

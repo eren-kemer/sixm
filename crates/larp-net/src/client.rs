@@ -53,6 +53,7 @@ pub enum Event {
     /// Player `from` did this to an entity of ours (our ped, an object we
     /// own): apply it.
     Impact { from: u32, impact: Impact },
+    Gesture { from: u32, token: u64, notice: crate::proto::GestureNotice, received: Instant },
     /// Player `from` started a melee attack (at player `target`).
     Melee { from: u32, target: Option<u32> },
     /// Player `id` died (killed by `killer`).
@@ -83,6 +84,7 @@ impl std::fmt::Display for Event {
             Event::Near => write!(f, "this server is on your own network: joining it directly"),
             Event::World(w) => write!(f, "world {:02}:{:02}, weather {:08x}, ambient {}", w.hour, w.minute, w.weather, if w.ambient { "on" } else { "off" }),
             Event::Impact { from, impact } => write!(f, "#{from}: {:?} on {:?} for {}", impact.kind, impact.target, impact.damage),
+            Event::Gesture { .. } => f.write_str("player interaction"),
             Event::Melee { from, target: Some(t) } => write!(f, "#{from} swings at #{t}"),
             Event::Melee { from, target: None } => write!(f, "#{from} swings"),
             Event::Died { id, killer: Some(k), .. } => write!(f, "#{id} was killed by #{k}"),
@@ -128,10 +130,17 @@ pub struct View {
     pub vehicle_looks: bool,
     /// The build this server lets in and no other, if it said so in Welcome.
     pub same_build: Option<u32>,
+    /// The F9 console's tool families this player may use here
+    /// ([`crate::proto::console`] bits): all, from a server that didn't say.
+    pub console: Option<u32>,
+    /// The server's own Discord application, if it has one (`[discord]` in
+    /// its server.toml).
+    pub discord: Option<u64>,
     pub mod_bits:u32,
     /// Shared car, other occupant, stars, receipt time. Expires on the client.
     pub shared_wanted: Option<(u32, u32, u8, Instant)>,
     pub shove_poses: HashMap<u32,(u32,u32)>,
+    pub held: crate::grapple::Held,
     pub map_snapshot:crate::world::Mirror,
     pub id: Option<u32>,
     /// Everyone else, by id.
@@ -155,6 +164,8 @@ pub struct View {
     /// Voice frames heard and not yet taken ([`Client::take_voice`]), oldest
     /// first: who, their count, the codec's bytes, when it came.
     pub voice: std::collections::VecDeque<(u32, u32, std::sync::Arc<[u8]>, Instant)>,
+    /// Frames of the server's radio station not yet taken: count, Opus packet, when it came.
+    pub station_audio: std::collections::VecDeque<(u32, std::sync::Arc<[u8]>, Instant)>,
     /// Last twelve accepted packets (at most 13,200 payload bytes per
     /// active body). View snapshots share each queue until the next arrival.
     pub pose_windows: HashMap<(bool,u32), std::sync::Arc<std::collections::VecDeque<(u32,std::sync::Arc<[u8]>,Instant)>>>,
@@ -173,7 +184,11 @@ pub struct View {
     pub weather_clock_offset_ms: i64,
     pub weather_origin: Option<Instant>,
     /// The shared objects, by id.
-    pub objects: BTreeMap<u32, NetObject>,
+    pub objects: crate::sharded::ShardedMap<NetObject>,
+    /// Officer to parked car, only on the game asked to take both.
+    pub patrol_returns: BTreeMap<u32, u32>,
+    /// Original dispatch driver to parked vehicle. This does not grant control.
+    pub parked_patrols: BTreeMap<u32, u32>,
     /// Each object's latest state from its owner, and when it came.
     pub object_states: HashMap<u32, (PlayerState, Instant)>,
     /// Each shared ped's latest body pose: its count, its bytes, when it came.
@@ -198,6 +213,9 @@ pub struct View {
     pub population_leader: Option<u32>,
     /// While ours: how many players near us show clones of our people.
     pub population_followers: u32,
+    /// The local street population source, or no override of the wide group.
+    pub population_source: Option<u32>,
+    pub population_adjacent: Vec<u32>,
 }
 
 impl View {
@@ -239,6 +257,7 @@ impl View {
         self.history.remove(&id);
         self.poses.remove(&id);
         self.shove_poses.remove(&id);
+        self.held.forget(id);
         self.pose_windows.remove(&(false,id));
         self.player_radios.remove(&id);
         self.looks.remove(&id);
@@ -247,6 +266,13 @@ impl View {
         self.player_rtt.remove(&id);
         self.rtts.remove(&id);
         self.voice.retain(|frame| frame.0 != id);
+    }
+
+    /// A frame of the server's station: kept for the game to take, at most a
+    /// second and a half of them.
+    fn heard_station(&mut self, seq: u32, opus: &[u8]) {
+        self.station_audio.push_back((seq, opus.into(), Instant::now()));
+        while self.station_audio.len() > 75 { self.station_audio.pop_front(); }
     }
 
     fn heard_voice(&mut self, id: u32, seq: u32, frame: &[u8]) {
@@ -312,9 +338,59 @@ impl View {
         }
     }
 
+    fn patrol_models(&self, driver: u64, vehicle: u64) -> bool {
+        crate::world::dispatch_model(driver) || (self.mod_bits & crate::world::EMERGENCY_VEHICLES != 0
+            && crate::world::rescue_driver(driver, vehicle))
+    }
+
+    // The car grant arrives first. The next grant must give us the driver
+    // from that same source, and moving either object again ends the link.
+    fn patrol_return(&mut self, officer: u32, car: u32) {
+        let Some(driver) = self.objects.get(&officer) else { return };
+        let Some(vehicle) = self.objects.get(&car) else { return };
+        if self.mod_bits & crate::world::PATROL_RETURN != 0
+            && driver.kind == ObjectKind::Ped && driver.owner_epoch == 0
+            && self.patrol_models(driver.model, vehicle.model) && Some(driver.owner) != self.id
+            && vehicle.kind == ObjectKind::Vehicle && vehicle.owner_epoch == 1
+            && Some(vehicle.owner) == self.id && vehicle.tag & crate::PARKED_TAG != 0
+            && vehicle.parked_source.is_some_and(|(source, _)| source == driver.owner)
+            && !self.patrol_returns.values().any(|id| *id == car)
+        {
+            self.patrol_returns.entry(officer).or_insert(car);
+        }
+    }
+
+    fn patrol_parked(&mut self, officer: u32, car: u32) {
+        let Some(driver) = self.objects.get(&officer) else { return };
+        let Some(vehicle) = self.objects.get(&car) else { return };
+        if self.mod_bits & crate::world::EMERGENCY_VEHICLES != 0
+            && driver.kind == ObjectKind::Ped && driver.owner_epoch == 0
+            && self.patrol_models(driver.model, vehicle.model) && Some(driver.owner) != self.id
+            && vehicle.kind == ObjectKind::Vehicle && vehicle.owner_epoch == 0
+            && vehicle.owner == driver.owner && vehicle.tag & crate::PARKED_TAG != 0
+            && vehicle.parked_source.is_some_and(|(source, _)| source == driver.owner)
+            && vehicle.street.is_none() && !vehicle.auto_place && vehicle.model != 0
+            && !self.parked_patrols.values().any(|id| *id == car)
+        {
+            self.parked_patrols.insert(officer, car);
+        }
+    }
+
+    fn forget_parked_patrol(&mut self, id: u32) {
+        self.parked_patrols.retain(|&ped, car| ped != id && *car != id);
+    }
+
+    fn forget_patrol(&mut self, id: u32) {
+        self.forget_parked_patrol(id);
+        self.patrol_returns.retain(|&ped, car| ped != id && *car != id);
+    }
+
     /// An object update: a new owner has its own pose sequence, and a new
     /// ownership period its own radio sequence.
     fn heard_object_owner(&mut self, id: u32, owner: u32, epoch: u32) {
+        if Some(owner) != self.id || epoch != 1 {
+            self.patrol_returns.retain(|&ped, car| ped != id && *car != id);
+        }
         let Some(o) = self.objects.get(&id) else { return };
         if (o.owner,o.owner_epoch) != (owner,epoch) {
             self.object_poses.remove(&id);
@@ -322,6 +398,7 @@ impl View {
         }
         if (o.owner, o.owner_epoch) != (owner, epoch) {
             self.object_radios.remove(&id);
+            self.forget_parked_patrol(id);
         }
     }
 
@@ -397,10 +474,12 @@ enum Cmd {
     Ping(u32),
     State(PlayerState),
     Pose(u32, Vec<u8>),
+    Grapple(crate::grapple::Frame),
     ObjectPose(u32, u32, Vec<u8>),
     ThingAt(crate::proto::ThingMotion),
     Radio(EntityRef, u32, VehicleRadio),
-    Voice(u32, Vec<u8>),
+    /// A frame of voice, and the Radio key held for it, if any.
+    Voice(u32, Vec<u8>, Option<crate::proto::VoiceKey>),
     Msg(ClientMsg),
     Object(u32, PlayerState),
     Close,
@@ -442,6 +521,7 @@ impl Farewell {
 }
 
 pub struct Client {
+    pub downloads: Option<Arc<crate::streams::Downloads>>,
     farewell: Arc<Farewell>,
     runtime: Option<tokio::runtime::Runtime>,
     cmd: mpsc::UnboundedSender<Cmd>,
@@ -470,6 +550,16 @@ pub fn resolve(addr: &str) -> Result<SocketAddr, Error> {
 /// Whether the next connection asks for items in the hand (`mod sixm held`).
 pub static OFFER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the next connection takes the server's own radio station
+/// ([`crate::world::STATION_AUDIO`]). A player who turned server radio off
+/// clears it: the server then sends them neither the station's name nor its audio.
+pub static OFFER_STATION_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the next connection takes the sounds a server sends as files
+/// ([`crate::world::STREAM_SOUNDS`]). A player who turned server sounds off clears it: the server
+/// then offers them none to download.
+pub static OFFER_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Client {
     /// Starts connecting to `addr` as `name` with `identity`; returns at
     /// once (see [`Client::view`] and [`Client::events`]).
@@ -490,15 +580,33 @@ impl Client {
 
     /// Only the listed join button with a disclosure may opt into sharing.
     pub fn connect_listed(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool) -> Result<Client, Error> {
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, None)
+    }
+
+    /// As [`Client::connect_listed`], and takes the files a server offers (see [`crate::streams`]),
+    /// kept in `cache`.
+    pub fn connect_streaming(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)))
+    }
+
+    fn connect_listed_with(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, downloads: Option<Arc<crate::streams::Downloads>>) -> Result<Client, Error> {
         let share = share && fingerprint.is_some_and(|f| !f.trim().is_empty());
         let held = OFFER_HELD.load(std::sync::atomic::Ordering::Relaxed);
-        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, held, share), Ways::usual())
+        let withheld = if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STATION_AUDIO };
+        let withheld = withheld | if OFFER_SOUNDS.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STREAM_SOUNDS };
+        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, held, share, withheld), Ways::usual(), downloads)
+    }
+
+    /// As [`Client::connect_streaming`], for a game that takes textures alone.
+    #[cfg(test)]
+    pub(crate) fn connect_streaming_textures(addr: &str, name: &str, identity: Identity, cache: std::path::PathBuf) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::STREAM_SOUNDS), Ways::usual(), Some(crate::streams::Downloads::new(cache)))
     }
 
     /// As [`Client::connect_pinned`], asking `ways` for the way in.
     #[cfg(test)]
     pub(crate) fn connect_ways(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, ways: Ways) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, None, false, false), ways)
+        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, None, false, false, 0), ways, None)
     }
 
     #[cfg(test)]
@@ -508,12 +616,51 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn connect_caps(addr:&str,name:&str,identity:Identity,fingerprint:Option<&str>,outfits:Option<bool>,street:bool)->Result<Client,Error>{
-        Self::connect_by(addr, name, identity, fingerprint, (outfits, street, None, false, false), Ways::usual())
+        Self::connect_by(addr, name, identity, fingerprint, (outfits, street, None, false, false, 0), Ways::usual(), None)
     }
 
-    /// A bot always asks for held items; the server decides.
+    /// A game from before scripts could set a car's looks: it does not offer [`crate::world::CAR_LOOKS`].
+    #[cfg(test)]
+    pub(crate) fn connect_without_car_looks(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::CAR_LOOKS), Ways::usual(), None)
+    }
+
+    /// A game from before [`crate::world::PHONE_HELD`].
+    #[cfg(test)]
+    pub(crate) fn connect_without_phone(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::PHONE_HELD), Ways::usual(), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_without_grapple(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::GRAPPLE), Ways::usual(), None)
+    }
+
+    /// A game from before [`crate::world::RADIO2_VOICE`]: it has the first Radio key and not the second.
+    #[cfg(test)]
+    pub(crate) fn connect_without_radio2(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::RADIO2_VOICE), Ways::usual(), None)
+    }
+
+    /// A game from before [`crate::world::COMPACT_VOICE`]: a wideband one still gets each voice frame whole.
+    #[cfg(test)]
+    pub(crate) fn connect_without_compact_voice(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::COMPACT_VOICE), Ways::usual(), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_without_gesture_ready(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::GESTURE_READY), Ways::usual(), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_without_local_population(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::LOCAL_POPULATION), Ways::usual(), None)
+    }
+
+    /// A bot always asks for held items; the server decides. It plays no voice or radio and cannot accept invitations.
     pub fn connect_bot(addr:&str,name:&str,identity:Identity)->Result<Client,Error> {
-        Self::connect_by(addr,name,identity,None,(Some(true),true,Some(crate::BUILD),true,false),Ways::usual())
+        Self::connect_by(addr,name,identity,None,(Some(true),true,Some(crate::BUILD),true,false,crate::world::CAR_LOOKS|crate::world::COMPACT_VOICE|crate::world::STATION_AUDIO|crate::world::GESTURES),Ways::usual(), None)
     }
 
     pub fn thing(&self, action:crate::proto::ThingAction) {
@@ -522,7 +669,7 @@ impl Client {
         }
     }
 
-    fn connect_by(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, hello: (Option<bool>, bool, Option<u32>, bool, bool), ways: Ways) -> Result<Client, Error> {
+    fn connect_by(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, hello: (Option<bool>, bool, Option<u32>, bool, bool, u32), ways: Ways, downloads: Option<Arc<crate::streams::Downloads>>) -> Result<Client, Error> {
         // An invite code names the server, not where it is.
         let code = crate::meet::read_code(addr);
         let to = if code.is_some() { None } else { Some(resolve(addr)?) };
@@ -539,11 +686,13 @@ impl Client {
         let (v, name) = (view.clone(), name.to_owned());
         let farewell = Arc::new(Farewell::default());
         let bye = farewell.clone();
+        let files = downloads.clone();
         runtime.spawn(async move {
-            let why = match run((to, code, ways), name, identity, pin, hello, rx, etx.clone(), v.clone(), bye.clone()).await {
+            let why = match run((to, code, ways), name, identity, pin, hello, rx, etx.clone(), v.clone(), bye.clone(), files.clone()).await {
                 Ok(why) => why,
                 Err(e) => e.to_string(),
             };
+            if let Some(d)=files { d.cancel(); }
             bye.over.store(true, std::sync::atomic::Ordering::Release);
             let mut v = lock(&v);
             v.status = format!("not connected: {why}");
@@ -552,7 +701,7 @@ impl Client {
             v.players.clear();
             let _ = etx.send(Event::Disconnected(why));
         });
-        Ok(Client { farewell, runtime: Some(runtime), cmd, events: Mutex::new(erx), view, removed: Mutex::new(std::collections::HashMap::new()) })
+        Ok(Client { downloads, farewell, runtime: Some(runtime), cmd, events: Mutex::new(erx), view, removed: Mutex::new(std::collections::HashMap::new()) })
     }
 
     /// For saying goodbye when the game ends ([`Farewell::say`]).
@@ -583,6 +732,15 @@ impl Client {
         if self.enrollment_session()==Some(session) { let _=self.cmd.send(Cmd::Msg(ClientMsg::EnrollStreet{session,request,model,pos,heading})); }
     }
 
+    pub fn gesture(&self, other: u32, token: u64, action: crate::proto::GestureAction) {
+        let bits = lock(&self.view).mod_bits;
+        if bits & crate::world::GESTURES != 0
+            && (action != crate::proto::GestureAction::Ready || bits & crate::world::GESTURE_READY != 0)
+        {
+            let _ = self.cmd.send(Cmd::Msg(ClientMsg::Gesture { other, token, action }));
+        }
+    }
+
     pub fn ping(&self, player: u32) {
         let _ = self.cmd.send(Cmd::Ping(player));
     }
@@ -594,7 +752,39 @@ impl Client {
 
     /// A frame of our voice, counted by `seq`.
     pub fn send_voice(&self, seq: u32, frame: Vec<u8>) {
-        let _ = self.cmd.send(Cmd::Voice(seq, frame));
+        let _ = self.cmd.send(Cmd::Voice(seq, frame, None));
+    }
+
+    /// Whether this server and we both take voice frames sent with the Radio
+    /// key held ([`crate::world::RADIO_VOICE`]).
+    pub fn radio_voice(&self) -> bool {
+        lock(&self.view).mod_bits & crate::world::RADIO_VOICE != 0
+    }
+
+    /// A frame of our voice taken while the Radio key is held: it also
+    /// reaches the radio channels we are on. Only the key may ask for this,
+    /// and only once the server has said we are on one (`sixm:voice:radio`).
+    /// Dropped, not sent as a plain frame, where [`Self::radio_voice`] is false.
+    pub fn send_voice_radio(&self, seq: u32, frame: Vec<u8>) {
+        let _ = self
+            .cmd
+            .send(Cmd::Voice(seq, frame, Some(crate::proto::VoiceKey::Radio)));
+    }
+
+    /// Whether this server and we both take voice frames sent with the second
+    /// Radio key held ([`crate::world::RADIO2_VOICE`]).
+    pub fn radio2_voice(&self) -> bool {
+        lock(&self.view).mod_bits & crate::world::RADIO2_VOICE != 0
+    }
+
+    /// A frame of our voice taken while the second Radio key is held: it also
+    /// reaches the `"radio2"` channels we are on. Only that key may ask for this,
+    /// and only once the server has said we are on one (`sixm:voice:radio`).
+    /// Dropped, not sent as a plain frame, where [`Self::radio2_voice`] is false.
+    pub fn send_voice_radio2(&self, seq: u32, frame: Vec<u8>) {
+        let _ = self
+            .cmd
+            .send(Cmd::Voice(seq, frame, Some(crate::proto::VoiceKey::Radio2)));
     }
 
     /// The voice frames that came since the last call.
@@ -602,9 +792,19 @@ impl Client {
         lock(&self.view).voice.drain(..).collect()
     }
 
+    /// The server's radio station frames that came since the last call: count,
+    /// Opus packet (48 kHz mono, 20 ms), when it came.
+    pub fn take_station_audio(&self) -> Vec<(u32, std::sync::Arc<[u8]>, Instant)> {
+        lock(&self.view).station_audio.drain(..).collect()
+    }
+
     /// Our ped's body pose, counted by `seq`.
     pub fn send_pose(&self, seq: u32, pose: Vec<u8>) {
         let _ = self.cmd.send(Cmd::Pose(seq, pose));
+    }
+
+    pub fn send_grapple(&self, frame: crate::grapple::Frame) {
+        let _ = self.cmd.send(Cmd::Grapple(frame));
     }
 
     /// Where a thing we let go of is now, while it moves.
@@ -636,7 +836,12 @@ impl Client {
         }
     }
 
-    pub fn send_state(&self, state: PlayerState) {
+    /// The phone in hand goes only to a server that agreed to
+    /// [`crate::world::PHONE_HELD`].
+    pub fn send_state(&self, mut state: PlayerState) {
+        if state.phone.is_some() && lock(&self.view).mod_bits & crate::world::PHONE_HELD == 0 {
+            state.phone = None;
+        }
         let _ = self.cmd.send(Cmd::State(state));
     }
 
@@ -712,9 +917,12 @@ impl Client {
     /// Sends a versioned full [`crate::VehicleLooks`] baseline or revision for `object`.
     /// Silently ignored when connected to an older server that did not advertise support.
     pub fn vehicle_looks(&self, object: u32, looks: crate::VehicleLooks) {
-        if !lock(&self.view).vehicle_looks {
-            return;
-        }
+        let view = lock(&self.view);
+        if !view.vehicle_looks { return; }
+        let bits = view.mod_bits;
+        drop(view);
+        let mut looks = looks.canonicalized();
+        looks.for_peer(bits);
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::VehicleLooks { object, looks }));
     }
 
@@ -724,6 +932,16 @@ impl Client {
 
     /// Takes our object `object` away for everyone.
     pub fn remove_object(&self, object: u32) {
+        self.remove(object, None);
+    }
+
+    /// Our NPC `object` went from our game by itself (the game culled it):
+    /// the server hands it to another player who sees it, or removes it.
+    pub fn culled_object(&self, object: u32) {
+        self.remove(object, Some(true));
+    }
+
+    fn remove(&self, object: u32, culled: Option<bool>) {
         let mut asked = self.removed.lock().unwrap();
         let now = std::time::Instant::now();
         asked.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(5));
@@ -732,7 +950,7 @@ impl Client {
         }
         asked.insert(object, now);
         drop(asked);
-        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Remove { object }));
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Remove { object, culled }));
     }
 
     /// Our object `object`'s state, for everyone else's copy.
@@ -754,6 +972,7 @@ impl Client {
     }
 
     fn shut(&mut self) {
+        if let Some(d)=&self.downloads { d.cancel(); }
         let _ = self.cmd.send(Cmd::Close);
         if let Some(rt) = self.runtime.take() {
             std::thread::sleep(Duration::from_millis(100));
@@ -765,6 +984,26 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.shut();
+    }
+}
+
+/// The datagram for a frame of our voice. One taken with a Radio key held (`key`)
+/// goes only where `bits`, what both sides offered, has that key's bit
+/// ([`crate::world::RADIO_VOICE`], [`crate::world::RADIO2_VOICE`]): else it is
+/// dropped, not sent as a plain frame, which would reach those near.
+fn voice_datagram(
+    bits: u32,
+    seq: u32,
+    frame: &[u8],
+    key: Option<crate::proto::VoiceKey>,
+) -> Option<Vec<u8>> {
+    use crate::proto::VoiceKey::{Radio, Radio2};
+    match key {
+        None => Some(crate::proto::encode_voice(0, seq, frame)),
+        Some(Radio) => (bits & crate::world::RADIO_VOICE != 0)
+            .then(|| crate::proto::encode_voice_radio(0, seq, frame)),
+        Some(Radio2) => (bits & crate::world::RADIO2_VOICE != 0)
+            .then(|| crate::proto::encode_voice_radio2(0, seq, frame)),
     }
 }
 
@@ -831,7 +1070,7 @@ fn failed_direct_join_keeps_hard_introducer_error() {
     let to = Some("127.0.0.1:1".parse().unwrap());
     let failed = route_failure(to, Some(Error::Io("direct timeout".into())), Some(crate::socket::refused(std::io::Error::from_raw_os_error(10022))));
     assert!(matches!(failed, Error::SocketSetup(_)));
-    assert!(failed.to_string().starts_with("This system's network refused SixM's socket:"));
+    assert!(failed.to_string().starts_with("This system's network refused FasterMP's socket:"));
     assert!(matches!(route_failure(to, Some(Error::Io("direct timeout".into())), Some(Error::Io("invite timeout".into()))), Error::Io(e) if e == "direct timeout"));
 }
 
@@ -843,11 +1082,12 @@ async fn run(
     name: String,
     identity: Identity,
     pin: Option<String>,
-    (outfits, street, build, offer_things, share): (Option<bool>, bool, Option<u32>, bool, bool),
+    (outfits, street, build, offer_things, share, withheld): (Option<bool>, bool, Option<u32>, bool, bool, u32),
     mut cmd: mpsc::UnboundedReceiver<Cmd>,
     events: std::sync::mpsc::Sender<Event>,
     view: Arc<Mutex<View>>,
     farewell: Arc<Farewell>,
+    downloads: Option<Arc<crate::streams::Downloads>>,
 ) -> Result<String, Error> {
     let bind: SocketAddr = if to.is_some_and(|t| t.is_ipv6()) { "[::]:0".parse().expect("address") } else { "0.0.0.0:0".parse().expect("address") };
     let socket = std::net::UdpSocket::bind(bind).and_then(|s| Shared::new(s, ways.test)).map_err(crate::socket::refused)?;
@@ -892,9 +1132,16 @@ async fn run(
     let to = conn.remote_address();
     lock(&view).server = tls::peer_fingerprint(&conn);
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
-    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer(), fluxer: None }).await?;
-    let (nonce, required) = match read_msg::<ServerMsg>(&mut recv).await? {
-        Some(ServerMsg::Challenge { nonce, fluxer_required }) => (nonce, fluxer_required),
+    // The relay can serve peers with playback support. Until the game can
+    // render the held player, only the protocol tests opt in here.
+    #[cfg(not(test))]
+    let withheld = withheld | crate::world::GRAPPLE;
+    // What we left out of the offer stays off whatever the reply says.
+    let streams = crate::world::STREAM_FILES | crate::world::STREAM_SOUNDS;
+    let not_offered = if downloads.is_some() { withheld } else { withheld | streams };
+    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer_without(not_offered), fluxer: None }).await?;
+    let (nonce, required, catalogue) = match read_msg::<ServerMsg>(&mut recv).await? {
+        Some(ServerMsg::Challenge { nonce, fluxer_required, catalogue }) => (nonce, fluxer_required, catalogue),
         Some(ServerMsg::Refused { reason }) => {
             let _ = events.send(Event::Refused(reason.clone()));
             return Ok(format!("refused: {reason}"));
@@ -913,14 +1160,21 @@ async fn run(
         connection_signature: Some(identity.sign_hex(&message)),
         fluxer: pass.clone(),
     }).await?;
+    // Only a server that was offered the bit sends a catalogue, and only if it has files.
+    let _files = match (downloads, catalogue) {
+        (Some(d), Some(json)) => d.negotiate(&conn, &mut send, json).await?,
+        _ => None,
+    };
     let (id, players, shove) = match crate::proto::read_msg_within::<ServerMsg>(&mut recv, crate::proto::MAX_WELCOME).await? {
-        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, things, same_build }) => {
+        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, things, same_build, console, discord }) => {
             let mut v = lock(&view);
             v.record_world(world, Instant::now());
             v.same_build = same_build;
+            v.console = console;
+            v.discord = discord;
             v.things_enabled = offer_things && things == Some(true);
             v.street_session = street_session.filter(|_| street);
-            v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0);
+            v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0) & !not_offered;
             let shove = v.mod_bits & crate::world::SHOVE != 0;
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
@@ -954,6 +1208,7 @@ async fn run(
     let _ = events.send(Event::Connected { id, players: players.len() });
 
     let compact_poses = lock(&view).mod_bits & crate::world::COMPACT_POSE != 0;
+    let grapple = lock(&view).mod_bits & crate::world::GRAPPLE != 0;
     let compact_states = lock(&view).mod_bits & crate::world::COMPACT_STATE != 0;
     let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
@@ -992,11 +1247,21 @@ async fn run(
                 Some(Cmd::State(s)) => {
                     out.send(Kind::State(Thing::Player(0), said(&s)), Datagram::State { from: 0, state: s }.encode().into());
                 }
-                Some(Cmd::Voice(seq, frame)) => {
-                    let _ = conn.send_datagram(crate::proto::encode_voice(0, seq, &frame).into());
+                Some(Cmd::Voice(seq, frame, key)) => {
+                    // A frame taken with a Radio key held goes only where both sides have said they
+                    // take it so; sent plain it would reach those near, which the key is not for.
+                    let bits = if key.is_some() { lock(&view).mod_bits } else { 0 };
+                    if let Some(packet) = voice_datagram(bits, seq, &frame, key) {
+                        let _ = conn.send_datagram(packet.into());
+                    }
                 }
                 Some(Cmd::Pose(seq, pose)) => {
                     out.send(Kind::Pose(Thing::Player(0)), crate::proto::encode_pose(0, seq, &pose).into());
+                }
+                Some(Cmd::Grapple(frame)) => {
+                    if grapple && frame.actor == id && let Some(bytes) = frame.encode() {
+                        let _ = conn.send_datagram(bytes.into());
+                    }
                 }
                 Some(Cmd::ObjectPose(id, seq, pose)) => {
                     out.send(Kind::Pose(Thing::Object(id)), crate::proto::encode_object_pose(id, seq, &pose).into());
@@ -1048,6 +1313,11 @@ async fn run(
                 }
                 Some(ServerMsg::Left { id }) => {
                     let mut v = lock(&view);
+                    if v.population_source == Some(id) {
+                        v.population_source = None;
+                        v.population_adjacent.clear();
+                    }
+                    v.population_adjacent.retain(|other| *other != id);
                     v.remember_departure(id);
                     v.clear_peer_samples(id);
                     drop(v);
@@ -1108,10 +1378,20 @@ async fn run(
                     v.looks.insert(from, items);
                     v.look_received.insert(from, Instant::now());
                 }
+                Some(ServerMsg::Gesture { from, token, notice }) => {
+                    let v = lock(&view);
+                    if v.mod_bits & crate::world::GESTURES != 0 && v.players.contains_key(&from)
+                        && (!matches!(notice, crate::proto::GestureNotice::Prepare(_)) || v.mod_bits & crate::world::GESTURE_READY != 0)
+                    {
+                        let _ = events.send(Event::Gesture { from, token, notice, received: Instant::now() });
+                    }
+                }
                 Some(ServerMsg::Melee { from, target }) => { let _ = events.send(Event::Melee { from, target }); }
                 Some(ServerMsg::Died { id, killer, weapon }) => { let _ = events.send(Event::Died { id, killer, weapon }); }
                 Some(ServerMsg::Respawned { id }) => { let _ = events.send(Event::Respawned(id)); }
                 Some(ServerMsg::StreetDenied{request}) => {lock(&view).street_denied=Some(request);}
+                Some(ServerMsg::PatrolReturn { officer, car }) => lock(&view).patrol_return(officer, car),
+                Some(ServerMsg::PatrolParked { officer, car }) => lock(&view).patrol_parked(officer, car),
                 Some(ServerMsg::Object { mut object }) => {
                     let mut v=lock(&view);
                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
@@ -1127,6 +1407,7 @@ async fn run(
                 }
                 Some(ServerMsg::Removed { object }) => {
                     let mut v = lock(&view);
+                    v.forget_patrol(object);
                     v.objects.remove(&object);
                     v.object_states.remove(&object);
                     v.object_poses.remove(&object);
@@ -1138,9 +1419,16 @@ async fn run(
                     drop(v);
                     let _ = events.send(Event::Removed(object));
                 }
-                Some(ServerMsg::Population { leader, followers }) => {
+                Some(ServerMsg::Population { leader, followers, source, adjacent }) => {
                     let mut v = lock(&view);
                     (v.population_leader, v.population_followers) = (leader, followers);
+                    v.population_source = source.filter(|&owner| {
+                        v.mod_bits & crate::world::LOCAL_POPULATION != 0
+                            && (v.id == Some(owner) || v.players.contains_key(&owner))
+                    });
+                    v.population_adjacent = if v.population_source.is_some() {
+                        adjacent.into_iter().filter(|id| v.players.contains_key(id)).collect()
+                    } else { Vec::new() };
                 }
                 Some(other) => break format!("out of turn: {other:?}"),
                 None => break "the server closed the stream".to_owned(),
@@ -1153,6 +1441,14 @@ async fn run(
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
                         lock(&view).heard_voice(from, seq, frame);
+                    }
+                }
+                Ok(bytes) if grapple && bytes.first() == Some(&crate::grapple::TAG) => {
+                    if let Some(frame) = crate::grapple::Frame::decode(&bytes) && frame.target == id {
+                        let mut v = lock(&view);
+                        if v.players.contains_key(&frame.actor) {
+                            v.held.receive(frame, Instant::now());
+                        }
                     }
                 }
                 Ok(bytes) if compact_poses && bytes.first() == Some(&crate::compact_pose::TAG) => {
@@ -1179,6 +1475,11 @@ async fn run(
                 Ok(bytes) if crate::proto::decode_radio(&bytes).is_some() => {
                     if let Some((target, seq, radio)) = crate::proto::decode_radio(&bytes) {
                         lock(&view).heard_radio(target, seq, radio, crate::proto::radio_owner(&bytes));
+                    }
+                }
+                Ok(bytes) if crate::proto::decode_station_audio(&bytes).is_some() => {
+                    if let Some((seq, opus)) = crate::proto::decode_station_audio(&bytes) {
+                        lock(&view).heard_station(seq, opus);
                     }
                 }
                 Ok(bytes) if bytes.starts_with(b"TH1:") => {
@@ -1290,6 +1591,77 @@ mod order_tests {
         v.object_history.remove(&id);
         v.heard_motion(id, high, true);
         assert!(v.object_states.is_empty() && v.object_history.is_empty());
+    }
+
+    #[test]
+    fn parked_patrol_requires_both_original_grants_and_ends_on_either_change() {
+        let mut v = View::default();
+        v.id = Some(3);
+        let officer = NetObject { auto_place: false, id: 7, owner: 2, kind: ObjectKind::Ped, model: 0xe0d227a44387b3e9,
+            pos: [0.; 3], heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None, paint: None,
+            owner_epoch: 0, looks: None };
+        let car = NetObject { id: 8, kind: ObjectKind::Vehicle, model: 77, tag: crate::PARKED_TAG | 1,
+            parked_source: Some((2, 1)), ..officer.clone() };
+        v.objects.insert(7, officer);
+        v.objects.insert(8, car.clone());
+        v.patrol_parked(7, 8);
+        assert!(v.parked_patrols.is_empty(), "the link needs an agreed capability");
+        v.mod_bits = crate::world::EMERGENCY_VEHICLES;
+        v.objects.remove(&8);
+        v.patrol_parked(7, 8);
+        assert!(v.parked_patrols.is_empty());
+        for invalid in [
+            NetObject { owner: 1, ..car.clone() },
+            NetObject { owner_epoch: 1, ..car.clone() },
+            NetObject { tag: 1, ..car.clone() },
+            NetObject { parked_source: Some((1, 1)), ..car.clone() },
+        ] {
+            v.objects.insert(8, invalid);
+            v.patrol_parked(7, 8);
+            assert!(v.parked_patrols.is_empty());
+        }
+        v.objects.insert(8, car);
+        for id in [7, 8] {
+            v.patrol_parked(7, 8);
+            v.heard_object_owner(id, 2, 0);
+            assert_eq!(v.parked_patrols.get(&7), Some(&8), "looks updates keep the link");
+            v.heard_object_owner(id, 4, 1);
+            assert!(v.parked_patrols.is_empty());
+            v.patrol_parked(7, 8);
+            v.forget_patrol(id);
+            assert!(v.parked_patrols.is_empty());
+        }
+    }
+
+    #[test]
+    fn patrol_return_needs_the_new_car_grant_and_its_original_driver() {
+        let mut v = View::default();
+        v.id = Some(3);
+        let officer = NetObject { auto_place: false, id: 7, owner: 2, kind: ObjectKind::Ped, model: 0xe0d227a44387b3e9,
+            pos: [0.; 3], heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None, paint: None,
+            owner_epoch: 0, looks: None };
+        let car = NetObject { id: 8, owner: 3, owner_epoch: 1, kind: ObjectKind::Vehicle, model: 77,
+            tag: crate::PARKED_TAG | 1, parked_source: Some((2, 1)), ..officer.clone() };
+        v.objects.insert(7, officer);
+        v.objects.insert(8, car.clone());
+        v.patrol_return(7, 8);
+        assert!(v.patrol_returns.is_empty(), "the link needs an agreed capability");
+        v.mod_bits = crate::world::PATROL_RETURN;
+        for invalid in [
+            NetObject { owner: 2, ..car.clone() },
+            NetObject { owner_epoch: 2, ..car.clone() },
+            NetObject { parked_source: Some((1, 1)), ..car.clone() },
+        ] {
+            v.objects.insert(8, invalid);
+            v.patrol_return(7, 8);
+            assert!(v.patrol_returns.is_empty());
+        }
+        v.objects.insert(8, car);
+        v.patrol_return(7, 8);
+        v.heard_object_owner(7, 3, 1);
+        assert_eq!(v.patrol_returns.get(&7), Some(&8));
+        v.heard_object_owner(8, 4, 2);
+        assert!(v.patrol_returns.is_empty());
     }
 
     #[test]
@@ -1607,14 +1979,14 @@ mod old_server_tests {
                 looks: None,
             })
             .collect();
-        let welcome = ServerMsg::Welcome { id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None };
+        let welcome = ServerMsg::Welcome { console: None, id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None, discord: None };
         let body = serde_json::to_vec(&welcome).unwrap();
         assert!(body.len() > crate::proto::MAX_MESSAGE && body.len() < crate::proto::MAX_WELCOME);
         rt.spawn(async move {
             let conn = endpoint.accept().await.unwrap().await.unwrap();
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
             assert!(matches!(read_msg::<ClientMsg>(&mut recv).await, Ok(Some(ClientMsg::Hello { .. }))));
-            write_msg(&mut send, &ServerMsg::Challenge { nonce: tls::hex(&[7; 32]), fluxer_required: None }).await.unwrap();
+            write_msg(&mut send, &ServerMsg::Challenge { nonce: tls::hex(&[7; 32]), fluxer_required: None, catalogue: None }).await.unwrap();
             assert!(matches!(read_msg::<ClientMsg>(&mut recv).await, Ok(Some(ClientMsg::Proof { .. }))));
             // As they wrote it: no look at its length.
             send.write_all(&(body.len() as u32).to_le_bytes()).await.unwrap();
@@ -1644,4 +2016,72 @@ fn a_things_place_only_moves_forward() {
     assert_eq!(x(&v), 5.0);
     for late in [to(2, 1, 9.0), to(2, 2, 9.0), to(1, 3, 9.0), to(2, 3, f32::NAN)] { v.thing_moved(&late); }
     assert_eq!(x(&v), 5.0);
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+    use crate::proto::VoiceKey::{Radio, Radio2};
+    use crate::world::{COMPACT_POSE, COMPACT_STATE, RADIO_VOICE, RADIO2_VOICE};
+
+    /// A frame taken with the Radio key held is sent as one only where both sides
+    /// take it so, and never as a plain frame: that would reach those near.
+    #[test]
+    fn a_radio_frame_is_sent_only_where_the_server_takes_it() {
+        let frame = [0x61, 128];
+        let plain = crate::proto::encode_voice(0, 5, &frame);
+        let radio = crate::proto::encode_voice_radio(0, 5, &frame);
+        assert_ne!(plain, radio);
+        // A server from before the bit answers a Hello with the bits it knows, not this one.
+        let old_server = crate::world::accepted(Some(COMPACT_POSE | COMPACT_STATE)).unwrap();
+        assert_eq!(old_server & RADIO_VOICE, 0);
+        let new_server = crate::world::accepted(crate::world::offer()).unwrap();
+        for (bits, key, sent) in [
+            (old_server, None, Some(plain.clone())),
+            (old_server, Some(Radio), None),
+            (new_server, None, Some(plain.clone())),
+            (new_server, Some(Radio), Some(radio)),
+            (0, None, Some(plain)),
+            (0, Some(Radio), None),
+        ] {
+            assert_eq!(
+                voice_datagram(bits, 5, &frame, key),
+                sent,
+                "{bits:#b} {key:?}"
+            );
+        }
+    }
+
+    /// The second key's frame is sent only where both sides took its bit, whatever the first
+    /// key's bit says: a server with one Radio key (the bit before) never gets the new tag, and
+    /// the first key's frames are unchanged.
+    #[test]
+    fn a_second_key_frame_is_sent_only_where_the_server_takes_it() {
+        let frame = [0x61, 128];
+        let (radio, radio2) = (
+            crate::proto::encode_voice_radio(0, 5, &frame),
+            crate::proto::encode_voice_radio2(0, 5, &frame),
+        );
+        let new_server = crate::world::accepted(crate::world::offer()).unwrap();
+        assert_eq!(
+            new_server & (RADIO_VOICE | RADIO2_VOICE),
+            RADIO_VOICE | RADIO2_VOICE
+        );
+        // The answer of a server that has the first key only (what a build before this one gives).
+        let one_key = (COMPACT_POSE | COMPACT_STATE | RADIO_VOICE) & new_server;
+        for (bits, key, sent) in [
+            (new_server, Some(Radio2), Some(radio2)),
+            (new_server, Some(Radio), Some(radio.clone())),
+            (one_key, Some(Radio2), None),
+            (one_key, Some(Radio), Some(radio)),
+            (RADIO2_VOICE, Some(Radio), None),
+            (0, Some(Radio2), None),
+        ] {
+            assert_eq!(
+                voice_datagram(bits, 5, &frame, key),
+                sent,
+                "{bits:#b} {key:?}"
+            );
+        }
+    }
 }

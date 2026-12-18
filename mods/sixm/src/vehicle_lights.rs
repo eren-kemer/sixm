@@ -79,7 +79,7 @@ pub const LIGHT_HASH_BRAKE_LIGHTS: u32 = 0x6D5B_C0DC;
 pub const VEH_SIREN_BITS: u8 = 0x38;
 /// Bit 6 (`0x40`) of `CVehicleLightsComponent + 0x60`: light-dirty flush flag (NOT a player toggle).
 pub const VEH_LIGHT_DIRTY_BIT: u8 = 0x40;
-/// Bitmask for the 6 standard vehicle doors (`0..=5`: FL, FR, RL, RR, Hood, Trunk).
+/// Bitmask for the 6 standard vehicle doors (`0..=5`: front left, rear left, front right, rear right, hood, boot, as this game numbers them).
 pub const STANDARD_DOORS_MASK: u8 = (1 << crate::world::DOORS) - 1;
 
 // ---------------------------------------------------------------------------
@@ -116,7 +116,7 @@ pub const POST_EXIT_LIGHTS_MASK: u8 = light_flags::HEADLIGHTS
 // Exact-build guarded read of `CVehicleLightsComponent` (`0x04E9_DBE0`)
 // ---------------------------------------------------------------------------
 //
-// Confidence notes (GTA VI Xbox Series 1.0.2.1, PE stamp `0x6af7_83d4`,
+// Confidence notes (the game, Xbox Series 1.0.2.1, PE stamp `0x6af7_83d4`,
 // `SizeOfImage 0x0b06_d000`):
 // - `RESOLVE` (`0x00D3_5050`): high — verified in `paint_factory.rs` and by
 //   every vehicle native (`*const Guid -> CVehicle*`).
@@ -974,6 +974,7 @@ pub struct VehicleLightsApplied {
     siren: Edge,
     siren_state: SirenApply,
     horn: HornRelay,
+    patrol_until: Option<Instant>,
     touched_headlights: bool,
     touched_high_beams: bool,
     touched_indicators: bool,
@@ -997,61 +998,17 @@ impl VehicleLightsApplied {
             self.reset();
             return;
         }
-        let has_set_lights_state = m.native_exists(SET_LIGHTS_STATE);
-
-        if self.horn.is_on() && m.native_exists(STOP_VEHICLE_HORN) {
+        if (self.horn.is_on() || self.patrol_active()) && m.native_exists(STOP_VEHICLE_HORN) {
             m.call(STOP_VEHICLE_HORN, &Args::new().guid(veh));
         }
         if self.touched_headlights {
-            if m.native_exists(SET_HEADLIGHT_STATE_OF_VEHICLE) {
-                m.call(
-                    SET_HEADLIGHT_STATE_OF_VEHICLE,
-                    &Args::new().guid(veh).int(0).int(0).int(0),
-                );
-            }
-            if m.native_exists(n::SET_VEHICLE_LIGHTS) {
-                m.call(n::SET_VEHICLE_LIGHTS, &Args::new().guid(veh).int(0));
-            }
+            release_headlights(m, veh);
         }
         if self.touched_high_beams {
-            if has_set_lights_state {
-                m.call(
-                    SET_LIGHTS_STATE,
-                    &Args::new()
-                        .guid(veh)
-                        .uint(LIGHT_HASH_HIGH_BEAMS)
-                        .bool(false)
-                        .int(0)
-                        .int(0),
-                );
-            }
-            if m.native_exists(SET_VEHICLE_FULLBEAM) {
-                m.call(SET_VEHICLE_FULLBEAM, &Args::new().guid(veh).bool(false));
-            }
+            release_high_beams(m, veh);
         }
         if self.touched_indicators {
-            if has_set_lights_state {
-                for hash in [
-                    LIGHT_HASH_HAZARD,
-                    LIGHT_HASH_INDICATOR_LEFT,
-                    LIGHT_HASH_INDICATOR_RIGHT,
-                ] {
-                    m.call(
-                        SET_LIGHTS_STATE,
-                        &Args::new().guid(veh).uint(hash).bool(false).int(0).int(0),
-                    );
-                }
-            }
-            if m.native_exists(SET_VEHICLE_INDICATOR_LIGHTS) {
-                m.call(
-                    SET_VEHICLE_INDICATOR_LIGHTS,
-                    &Args::new().guid(veh).int(1).bool(false),
-                );
-                m.call(
-                    SET_VEHICLE_INDICATOR_LIGHTS,
-                    &Args::new().guid(veh).int(0).bool(false),
-                );
-            }
+            release_indicators(m, veh);
         }
         if self.brake_lights.applied == Some(true) && m.native_exists(SET_VEHICLE_BRAKE_LIGHTS) {
             m.call(
@@ -1082,13 +1039,43 @@ impl VehicleLightsApplied {
     /// Whether the remote vehicle already received and tracked this exact target on `veh`
     /// and has no active horn slice needing refresh or stale-owner stop.
     pub fn matches_target(&self, veh: Guid, target: Option<VehicleLights>) -> bool {
-        if self.horn.is_on() {
+        if self.horn.is_on() || self.patrol_active() {
             return false;
         }
         match target.map(VehicleLights::sanitized) {
             None => true,
             Some(t) => self.vehicle == Some(veh) && self.last_target == Some(t),
         }
+    }
+
+    pub(crate) fn patrol_active(&self) -> bool {
+        self.patrol_until.is_some()
+    }
+
+    /// Keep a responding copy's native control down across steering changes.
+    /// Each request expires on its own if the copy stops getting stepped.
+    pub(crate) fn patrol_siren(&mut self, m: &Mod, car: Guid, held: bool, now: Instant) -> bool {
+        if self.vehicle != Some(car) || self.horn.is_on() {
+            return false;
+        }
+        if !held {
+            if self.patrol_until.take().is_some() && m.native_exists(STOP_VEHICLE_HORN) {
+                m.call(STOP_VEHICLE_HORN, &Args::new().guid(car));
+            }
+            return false;
+        }
+        if self.patrol_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        const HOLD_MS: i32 = 3000;
+        let played = m.native_exists(PLAY_VEHICLE_HORN_FOR_DURATION)
+            && m.call(
+                PLAY_VEHICLE_HORN_FOR_DURATION,
+                &Args::new().guid(car).int(HOLD_MS),
+            )
+            .is_some();
+        self.patrol_until = played.then(|| now + Duration::from_millis(HOLD_MS as u64 - 300));
+        played
     }
 
     fn now_ms(&mut self, now: Instant) -> f64 {
@@ -1404,7 +1391,7 @@ fn read_siren_level(m: &Mod, veh: Guid, comp_state_byte: Option<u8>) -> Option<S
     None
 }
 
-fn read_ped_pressing_horn(m: &Mod, ped: Guid) -> bool {
+pub(crate) fn read_ped_pressing_horn(m: &Mod, ped: Guid) -> bool {
     m.native_exists(IS_PED_PRESSING_HORN)
         && m.call(IS_PED_PRESSING_HORN, &Args::new().guid(ped))
             .is_some_and(|r| r.bool())
@@ -1569,6 +1556,224 @@ impl LightsHold {
 
 static LOCAL_HOLD: Mutex<LightsHold> = Mutex::new(LightsHold::new());
 
+/// Sets the headlight mode (on or off) and the high-beam channel, by whichever natives
+/// exist. Returns whether the mode and whether the high beams were written, so the
+/// caller knows what to put back later.
+pub(crate) fn write_headlights(m: &Mod, veh: Guid, on: bool, high_beams: bool) -> (bool, bool) {
+    (write_low_beams(m, veh, on), write_high_beams(m, veh, high_beams))
+}
+
+/// A local script's low-beam hold does not write the high-beam channel.
+pub(crate) fn write_low_beams(m: &Mod, veh: Guid, on: bool) -> bool {
+    let mode = if on { 2 } else { 1 };
+    let mut head = false;
+    if m.native_exists(SET_HEADLIGHT_STATE_OF_VEHICLE) {
+        m.call(
+            SET_HEADLIGHT_STATE_OF_VEHICLE,
+            &Args::new().guid(veh).int(mode).int(0).int(0),
+        );
+        head = true;
+    }
+    if m.native_exists(n::SET_VEHICLE_LIGHTS) {
+        m.call(n::SET_VEHICLE_LIGHTS, &Args::new().guid(veh).int(mode));
+        head = true;
+    }
+    head
+}
+
+/// Write only the high-beam channel.
+pub(crate) fn write_high_beams(m: &Mod, veh: Guid, high_beams: bool) -> bool {
+    let mut high = false;
+    if m.native_exists(SET_LIGHTS_STATE) {
+        m.call(
+            SET_LIGHTS_STATE,
+            &Args::new()
+                .guid(veh)
+                .uint(LIGHT_HASH_HIGH_BEAMS)
+                .bool(high_beams)
+                .int(0)
+                .int(0),
+        );
+        high = true;
+    } else if m.native_exists(SET_VEHICLE_FULLBEAM) {
+        m.call(
+            SET_VEHICLE_FULLBEAM,
+            &Args::new().guid(veh).bool(high_beams),
+        );
+        high = true;
+    }
+    high
+}
+
+/// Hands the headlight mode back to the game's own (automatic).
+pub(crate) fn release_headlights(m: &Mod, veh: Guid) {
+    if m.native_exists(SET_HEADLIGHT_STATE_OF_VEHICLE) {
+        m.call(
+            SET_HEADLIGHT_STATE_OF_VEHICLE,
+            &Args::new().guid(veh).int(0).int(0).int(0),
+        );
+    }
+    if m.native_exists(n::SET_VEHICLE_LIGHTS) {
+        m.call(n::SET_VEHICLE_LIGHTS, &Args::new().guid(veh).int(0));
+    }
+}
+
+/// Puts the high-beam channel off.
+pub(crate) fn release_high_beams(m: &Mod, veh: Guid) {
+    if m.native_exists(SET_LIGHTS_STATE) {
+        m.call(
+            SET_LIGHTS_STATE,
+            &Args::new()
+                .guid(veh)
+                .uint(LIGHT_HASH_HIGH_BEAMS)
+                .bool(false)
+                .int(0)
+                .int(0),
+        );
+    }
+    if m.native_exists(SET_VEHICLE_FULLBEAM) {
+        m.call(SET_VEHICLE_FULLBEAM, &Args::new().guid(veh).bool(false));
+    }
+}
+
+/// Sets the indicators or hazards: the left, right and hazard channels are exclusive,
+/// each written (priority-4 locked against steering auto-cancel). Returns whether any
+/// native existed to write them.
+pub(crate) fn write_indicators(m: &Mod, veh: Guid, mode: IndicatorMode) -> bool {
+    if m.native_exists(SET_LIGHTS_STATE) {
+        let set_ch = |hash: u32, on: bool| {
+            m.call(
+                SET_LIGHTS_STATE,
+                &Args::new().guid(veh).uint(hash).bool(on).int(0).int(0),
+            );
+        };
+        match mode {
+            IndicatorMode::Off => {
+                set_ch(LIGHT_HASH_HAZARD, false);
+                set_ch(LIGHT_HASH_INDICATOR_LEFT, false);
+                set_ch(LIGHT_HASH_INDICATOR_RIGHT, false);
+            }
+            IndicatorMode::Left => {
+                set_ch(LIGHT_HASH_HAZARD, false);
+                set_ch(LIGHT_HASH_INDICATOR_RIGHT, false);
+                set_ch(LIGHT_HASH_INDICATOR_LEFT, true);
+            }
+            IndicatorMode::Right => {
+                set_ch(LIGHT_HASH_HAZARD, false);
+                set_ch(LIGHT_HASH_INDICATOR_LEFT, false);
+                set_ch(LIGHT_HASH_INDICATOR_RIGHT, true);
+            }
+            IndicatorMode::Hazard => {
+                set_ch(LIGHT_HASH_INDICATOR_LEFT, false);
+                set_ch(LIGHT_HASH_INDICATOR_RIGHT, false);
+                set_ch(LIGHT_HASH_HAZARD, true);
+            }
+        }
+        true
+    } else if m.native_exists(SET_VEHICLE_INDICATOR_LIGHTS) {
+        let set_ind = |is_left: i32, on: bool| {
+            m.call(
+                SET_VEHICLE_INDICATOR_LIGHTS,
+                &Args::new().guid(veh).int(is_left).bool(on),
+            );
+        };
+        match mode {
+            IndicatorMode::Off => {
+                set_ind(1, false);
+                set_ind(0, false);
+            }
+            IndicatorMode::Left => {
+                set_ind(0, false);
+                set_ind(1, true);
+            }
+            IndicatorMode::Right => {
+                set_ind(1, false);
+                set_ind(0, true);
+            }
+            IndicatorMode::Hazard => {
+                set_ind(1, true);
+                set_ind(0, true);
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Puts every indicator and hazard channel off.
+pub(crate) fn release_indicators(m: &Mod, veh: Guid) {
+    if m.native_exists(SET_LIGHTS_STATE) {
+        for hash in [
+            LIGHT_HASH_HAZARD,
+            LIGHT_HASH_INDICATOR_LEFT,
+            LIGHT_HASH_INDICATOR_RIGHT,
+        ] {
+            m.call(
+                SET_LIGHTS_STATE,
+                &Args::new().guid(veh).uint(hash).bool(false).int(0).int(0),
+            );
+        }
+    }
+    if m.native_exists(SET_VEHICLE_INDICATOR_LIGHTS) {
+        m.call(
+            SET_VEHICLE_INDICATOR_LIGHTS,
+            &Args::new().guid(veh).int(1).bool(false),
+        );
+        m.call(
+            SET_VEHICLE_INDICATOR_LIGHTS,
+            &Args::new().guid(veh).int(0).bool(false),
+        );
+    }
+}
+
+/// Sets the emergency light pattern (`0..=5`; 0 is off). The game makes the siren
+/// sound with its own button and this does not touch that.
+pub(crate) fn write_siren(m: &Mod, veh: Guid, level: u8) {
+    if m.native_exists(SET_EMERGENCY_VEHICLE_SIREN_STATE) {
+        m.call(
+            SET_EMERGENCY_VEHICLE_SIREN_STATE,
+            &Args::new()
+                .guid(veh)
+                .uint(u32::from(level.min(MAX_SIREN_LEVEL)))
+                .int(0)
+                .int(0),
+        );
+    }
+}
+
+/// The emergency light pattern the game shows now.
+pub(crate) fn read_siren(m: &Mod, veh: Guid) -> Option<SirenReadback> {
+    read_siren_level(m, veh, None)
+}
+
+/// Low beam and indicators as the game shows them, once its light entries have
+/// streamed in (before that a read of "off" proves nothing).
+pub(crate) fn read_settled(m: &Mod, veh: Guid) -> (Option<bool>, Option<IndicatorMode>) {
+    let raw = read_vehicle_lights_raw(m, veh);
+    if raw.entries_ready() {
+        (raw.low_beam, raw.decode_indicators())
+    } else {
+        (None, None)
+    }
+}
+
+pub(crate) fn read_high_settled(m: &Mod, veh: Guid) -> Option<bool> {
+    let raw = read_vehicle_lights_raw(m, veh);
+    if raw.entries_ready() { raw.high_beam } else { None }
+}
+
+/// What `car.lights()` tells a script about the car it drives.
+pub(crate) fn read_own(m: &Mod, veh: Guid) -> crate::car_lights::Reading {
+    let (raw, comp_byte) = read_vehicle_lights_raw_with_comp(m, veh);
+    crate::car_lights::Reading {
+        headlights: raw.decode().0,
+        high_beams: raw.decode().1,
+        indicators: raw.decode_indicators(),
+        siren: read_siren_level(m, veh, comp_byte).map(|rb| rb.level().min(MAX_SIREN_LEVEL)),
+    }
+}
+
 /// Applies remote vehicle lights, high beams, brake lights, indicators/hazards, siren
 /// levels (`0..=5`) with lightbar-streaming retries and `SET_SIREN_WITH_NO_DRIVER`, and
 /// 300 ms horn slices with clean release.
@@ -1679,100 +1884,15 @@ pub(crate) fn apply(
     );
     let apply_ind = applied.indicators.step(want_ind, live_ind, now_ms);
 
-    let has_set_lights_state = m.native_exists(SET_LIGHTS_STATE);
-
     if apply_lights.is_some() || apply_high.is_some() {
-        let mode = if want_lights { 2 } else { 1 };
-        if m.native_exists(SET_HEADLIGHT_STATE_OF_VEHICLE) {
-            m.call(
-                SET_HEADLIGHT_STATE_OF_VEHICLE,
-                &Args::new().guid(veh).int(mode).int(0).int(0),
-            );
-            applied.touched_headlights = true;
-        }
-        if m.native_exists(n::SET_VEHICLE_LIGHTS) {
-            m.call(n::SET_VEHICLE_LIGHTS, &Args::new().guid(veh).int(mode));
-            applied.touched_headlights = true;
-        }
-        if has_set_lights_state {
-            m.call(
-                SET_LIGHTS_STATE,
-                &Args::new()
-                    .guid(veh)
-                    .uint(LIGHT_HASH_HIGH_BEAMS)
-                    .bool(want_high_beams)
-                    .int(0)
-                    .int(0),
-            );
-            applied.touched_high_beams = true;
-        } else if m.native_exists(SET_VEHICLE_FULLBEAM) {
-            m.call(
-                SET_VEHICLE_FULLBEAM,
-                &Args::new().guid(veh).bool(want_high_beams),
-            );
-            applied.touched_high_beams = true;
-        }
+        let (head, high) = write_headlights(m, veh, want_lights, want_high_beams);
+        applied.touched_headlights |= head;
+        applied.touched_high_beams |= high;
     }
 
     // 3. Left/right indicators & mutually-exclusive hazards (priority-4 locked against steering auto-cancel).
     if let Some(ind_mode) = apply_ind {
-        if has_set_lights_state {
-            let set_ch = |hash: u32, on: bool| {
-                m.call(
-                    SET_LIGHTS_STATE,
-                    &Args::new().guid(veh).uint(hash).bool(on).int(0).int(0),
-                );
-            };
-            match ind_mode {
-                IndicatorMode::Off => {
-                    set_ch(LIGHT_HASH_HAZARD, false);
-                    set_ch(LIGHT_HASH_INDICATOR_LEFT, false);
-                    set_ch(LIGHT_HASH_INDICATOR_RIGHT, false);
-                }
-                IndicatorMode::Left => {
-                    set_ch(LIGHT_HASH_HAZARD, false);
-                    set_ch(LIGHT_HASH_INDICATOR_RIGHT, false);
-                    set_ch(LIGHT_HASH_INDICATOR_LEFT, true);
-                }
-                IndicatorMode::Right => {
-                    set_ch(LIGHT_HASH_HAZARD, false);
-                    set_ch(LIGHT_HASH_INDICATOR_LEFT, false);
-                    set_ch(LIGHT_HASH_INDICATOR_RIGHT, true);
-                }
-                IndicatorMode::Hazard => {
-                    set_ch(LIGHT_HASH_INDICATOR_LEFT, false);
-                    set_ch(LIGHT_HASH_INDICATOR_RIGHT, false);
-                    set_ch(LIGHT_HASH_HAZARD, true);
-                }
-            }
-            applied.touched_indicators = true;
-        } else if m.native_exists(SET_VEHICLE_INDICATOR_LIGHTS) {
-            let set_ind = |is_left: i32, on: bool| {
-                m.call(
-                    SET_VEHICLE_INDICATOR_LIGHTS,
-                    &Args::new().guid(veh).int(is_left).bool(on),
-                );
-            };
-            match ind_mode {
-                IndicatorMode::Off => {
-                    set_ind(1, false);
-                    set_ind(0, false);
-                }
-                IndicatorMode::Left => {
-                    set_ind(0, false);
-                    set_ind(1, true);
-                }
-                IndicatorMode::Right => {
-                    set_ind(1, false);
-                    set_ind(0, true);
-                }
-                IndicatorMode::Hazard => {
-                    set_ind(1, true);
-                    set_ind(0, true);
-                }
-            }
-            applied.touched_indicators = true;
-        }
+        applied.touched_indicators |= write_indicators(m, veh, ind_mode);
     }
 
     // 4. Brake lights (edge-triggered, locks/unlocks `LIGHT_HASH_BRAKE_LIGHTS`).
@@ -1796,6 +1916,8 @@ pub(crate) fn apply(
         .step((target.flags & light_flags::HORN) != 0, now_ms)
     {
         HornAction::Play(dur) => {
+            // The sender's own horn now controls the same channel.
+            applied.patrol_until = None;
             if m.native_exists(PLAY_VEHICLE_HORN_FOR_DURATION) {
                 m.call(
                     PLAY_VEHICLE_HORN_FOR_DURATION,
@@ -2653,6 +2775,78 @@ mod tests {
         }));
         assert!(reset_calls.iter().any(|(h, a)| *h == n::SET_SIREN_WITH_NO_DRIVER && a[2] == 0));
         assert!(reset_calls.iter().any(|(h, a)| *h == SET_VEHICLE_SIREN && a[2] == 0));
+    }
+
+    #[test]
+    fn patrol_sirens_continue_independently_and_release_on_exit() {
+        let m = fake_host::test_mod();
+        let now = Instant::now();
+        let lights = VehicleLights {
+            flags: light_flags::SIREN,
+            siren: 5,
+        };
+        let mut cars = [VehicleLightsApplied::default(); 5];
+        for (i, app) in cars.iter_mut().enumerate() {
+            let car = Guid {
+                low: i as u64 + 1,
+                high: 1,
+            };
+            apply(&m, car, Some(lights), true, app, now);
+            fake_host::take_calls();
+            assert!(app.patrol_siren(&m, car, true, now));
+            let first = fake_host::take_calls();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].0, PLAY_VEHICLE_HORN_FOR_DURATION);
+            assert_eq!(first[0].1[2], 3000);
+            assert!(app.patrol_siren(&m, car, true, now + Duration::from_secs(2)));
+            assert!(fake_host::take_calls().is_empty());
+        }
+        let car = Guid { low: 1, high: 1 };
+        let later = now + Duration::from_millis(2750);
+        assert!(cars[0].patrol_siren(&m, car, true, later));
+        assert_eq!(fake_host::take_calls()[0].0, PLAY_VEHICLE_HORN_FOR_DURATION);
+        cars[0].stop_horn_and_reset(&m, car);
+        assert!(
+            fake_host::take_calls()
+                .iter()
+                .any(|(h, _)| *h == STOP_VEHICLE_HORN)
+        );
+        assert!(!cars[0].patrol_active());
+        assert!(cars[1..].iter().all(VehicleLightsApplied::patrol_active));
+        let other = Guid { low: 2, high: 1 };
+        assert!(!cars[1].patrol_siren(&m, other, false, later));
+        assert!(!cars[1].patrol_siren(&m, other, false, later));
+        let calls = fake_host::take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, STOP_VEHICLE_HORN);
+    }
+
+    #[test]
+    fn patrol_siren_yields_to_an_actual_driver_horn_and_checks_the_handle() {
+        let m = fake_host::test_mod();
+        let car = Guid { low: 1, high: 1 };
+        let other = Guid { low: 2, high: 1 };
+        let now = Instant::now();
+        let mut app = VehicleLightsApplied::default();
+        let lights = VehicleLights {
+            flags: light_flags::SIREN,
+            siren: 5,
+        };
+        apply(&m, car, Some(lights), true, &mut app, now);
+        fake_host::take_calls();
+        assert!(!app.patrol_siren(&m, other, true, now));
+        assert!(fake_host::take_calls().is_empty());
+        assert!(app.patrol_siren(&m, car, true, now));
+        let honk = VehicleLights {
+            flags: lights.flags | light_flags::HORN,
+            ..lights
+        };
+        apply(&m, car, Some(honk), true, &mut app, now);
+        fake_host::take_calls();
+        assert!(!app.patrol_active());
+        assert!(!app.patrol_siren(&m, car, true, now));
+        assert!(!app.patrol_siren(&m, car, false, now));
+        assert!(fake_host::take_calls().is_empty());
     }
 
     #[test]

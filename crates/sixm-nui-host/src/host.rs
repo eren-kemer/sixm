@@ -157,7 +157,7 @@ fn game(pid: u32) -> Result<HWND, String> {
     let mut p: (u32, HWND) = (pid, null_mut());
     unsafe { EnumWindows(Some(find_game), &mut p as *mut _ as isize) };
     if p.1.is_null() {
-        Err("No supported SixM game window in the parent process".into())
+        Err("No supported FasterMP game window in the parent process".into())
     } else {
         Ok(p.1)
     }
@@ -195,9 +195,11 @@ fn mime(path: &str) -> &'static str {
 }
 /// What every page is served with. A resource page in the shared stage may be
 /// framed by the stage document only; a page with a view of its own by nobody.
+/// `allow-forms` lets a page's form fire its `submit` event (FiveM pages send
+/// on it); `form-action 'none'` still blocks any form from leaving the page.
 fn page_csp(ancestors: &str) -> String {
     format!(
-        "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}; sandbox allow-scripts allow-same-origin"
+        "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}; sandbox allow-scripts allow-same-origin allow-forms"
     )
 }
 /// The stage document: its own script, the resource frames, nothing else.
@@ -243,7 +245,7 @@ const DIRECTORY_PANE: &str = "sixm-system-browser";
 fn reserved(name: &str) -> bool {
     name == CONSOLE_PANE || name == DIRECTORY_PANE
 }
-// Same stock resource names as the SixM controller keymap. Other pages
+// Same stock resource names as the FasterMP controller keymap. Other pages
 // keep their own layout and WebView2's normal monitor-relative scaling.
 // These follow the game's size with a zoom of their own: the zoom of their
 // iframe in the shared stage, or of their view without the stage.
@@ -576,7 +578,7 @@ enum Fault {
     All(String),
 }
 /// One transparent view over the game for every resource page. Its document
-/// is trusted SixM code; each page is an iframe from its own origin.
+/// is trusted FasterMP code; each page is an iframe from its own origin.
 struct Stage {
     view: WebView,
     container: Owned,
@@ -1049,7 +1051,7 @@ fn resize(p: &mut Page, game: HWND, visible: bool) {
     }
 }
 /// Who holds the input now: the focused page, while it is shown, with the
-/// devices it asked for, at its current load, while no SixM menu covers the
+/// devices it asked for, at its current load, while no FasterMP menu covers the
 /// pages and the game's window is in front.
 fn current_hold(
     focus: &str,
@@ -1245,7 +1247,7 @@ pub fn run() -> Result<(), String> {
             break;
         }
         let mut update = false;
-        // Renderer failures: the pages concerned go (SixM loads them again when
+        // Renderer failures: the pages concerned go (FasterMP loads them again when
         // they are next wanted); a lost stage is made again.
         let fault = stage
             .as_ref()
@@ -1786,6 +1788,7 @@ mod game_window_tests {
         let framed = page_csp("https://sixmnui.top1-7.localhost");
         assert!(framed.contains("frame-ancestors https://sixmnui.top1-7.localhost;"));
         assert!(page_csp("'none'").contains("frame-ancestors 'none';"));
+        assert!(framed.contains("allow-forms") && framed.contains("form-action 'none';"));
         assert!(STAGE_CSP.contains("script-src 'self';") && !STAGE_CSP.contains("unsafe-eval"));
         assert!(reserved(CONSOLE_PANE) && reserved(DIRECTORY_PANE) && !reserved("chat"));
     }
