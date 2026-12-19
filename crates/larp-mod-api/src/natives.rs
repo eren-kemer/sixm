@@ -1615,6 +1615,17 @@ pub mod map {
     pub const _SET_PAUSEMAP_COORDS_WITH_RADIUS: u64 = 0xb8d738a41f77b3e7;
     /// `void _TRIGGER_SONAR_BLIP_ON_ENTITY(Any p0, Entity p1, Any p2)`
     pub const _TRIGGER_SONAR_BLIP_ON_ENTITY: u64 = 0x5a3b2836f385dd76;
+    /// `void _SET_NEW_WAYPOINT_AT_COORD(float x, float y, float z, int flags)`
+    ///
+    /// Static only, title+0x44C3730 -> 0x44EDDA0. Sets the player's map waypoint as a click on the pause
+    /// map does: its blip, and a GPS route to it (the CGpsManager's slot 0, the player's route). x, y and z
+    /// are three float slots, not a packed Vector3. What flags does is not known; 0 is what others pass.
+    /// SET_WAYPOINT_OFF takes it away. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage); layout and the GPS request from moooohung/pqpnavi (gtaVI/docs/gta6-natives.md), whose
+    /// driving runs set it and follow the route it makes.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_NEW_WAYPOINT_AT_COORD: u64 = 0x43d5f41aed047ff0;
 }
 
 /// The `MISC` namespace.
@@ -1760,6 +1771,23 @@ pub mod misc {
     pub const _SHOULD_USE_METRIC_TEMPERATURE: u64 = 0x8a4554b000b550cd;
     /// `bool _SHOULD_USE_METRIC_WEIGHT()`
     pub const _SHOULD_USE_METRIC_WEIGHT: u64 = 0x1247a15d70dbea80;
+    /// `void _SET_WORLD_SYSTEM_ENABLED(Hash name, bool on)`
+    ///
+    /// Static only, title+0x3CD75A0. Switches a named world system (joaat of names in the story script,
+    /// e.g. 'ATMs' 0x1C7A8485, 'Rentals' 0x2C71251F) on or off for the calling script: true adds a (script
+    /// id, name) pair and the name to the set of systems on; false drops the caller's pair and the name
+    /// unless another script holds it. A script that ends drops its pairs. FasterMP's empty world switches
+    /// ATMs and Rentals off (#640).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_WORLD_SYSTEM_ENABLED: u64 = 0x6da2fd9e44c7b556;
+    /// `bool _IS_WORLD_SYSTEM_ENABLED(Hash name)`
+    ///
+    /// Static only, title+0x3CD20F0. Whether the named world system is in the set _SET_WORLD_SYSTEM_ENABLED
+    /// keeps.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _IS_WORLD_SYSTEM_ENABLED: u64 = 0x47b44f3d493ac37e;
     /// `void _REQUEST_STORY_RESUME(uint32_t mode)`
     ///
     /// title+0x3C0F4D0 -> 0x2AFE990. Live 2026-12-12: with joaat('STORY000_RESUME') = 0x1DE05EB0 the title
@@ -4556,7 +4584,10 @@ pub mod weapon {
     /// given the pistol had it (HAS_PED_GOT_WEAPON) and held it after SET_CURRENT_PED_WEAPON. The 48-byte
     /// descriptor as 32-bit fields: [4] weapon hash, [5] a collection hash instead, [6] ammo mode (1: [7]
     /// is the count), [7] ammo, [10] equip mode. Asynchronous. All fields but the weapon zero gives 119 of
-    /// the 168 table weapons; asking for ammo fails for weapons that take none.
+    /// the 168 table weapons; asking for ammo fails for weapons that take none. p8 is the type of the
+    /// result object it makes (hidden type arg): pass 0x80000004 (ID_BOX), never 0. With 0 the title's
+    /// script garbage collector steps into the object and faults where the word there is not zero (PS5,
+    /// game+0x2c070e4, 2026-12-18); 0x80000004 held through 256 checked gives.
     pub const _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR: u64 = 0xf6b90b9a3b4f8493;
 }
 
@@ -6339,6 +6370,7 @@ pub use weapon::_IS_WEAPON_SILENT;
 pub use weapon::_IS_WEAPON_SNIPER;
 pub use weapon::_IS_WEAPON_THROWABLE;
 pub use weapon::_IS_WEAPON_TWO_HANDED;
+pub use misc::_IS_WORLD_SYSTEM_ENABLED;
 pub use itemdatabase::_ITEMDATABASE_CAN_EQUIP_ITEM_ON_CATEGORY;
 pub use itemdatabase::_ITEMDATABASE_CREATE_ITEM_COLLECTION;
 pub use itemdatabase::_ITEMDATABASE_DOES_ITEM_HAVE_TAG;
@@ -6487,6 +6519,7 @@ pub use map::_SET_MINIMAP_FOW_SHOULD_UPDATE;
 pub use map::_SET_MINIMAP_ZONE;
 pub use mobile::_SET_MOBILE_PHONE_STATE_FOR_PED;
 pub use mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED;
+pub use map::_SET_NEW_WAYPOINT_AT_COORD;
 pub use object::_SET_OBJECT_BREAK_SCALE;
 pub use object::_SET_OBJECT_BURN_LEVEL;
 pub use object::_SET_OBJECT_INTERACTION_PRESET;
@@ -6555,6 +6588,7 @@ pub use vehicle::_SET_VEHICLE_ROAD_LINK_FORCED;
 pub use vehicle::_SET_VEHICLE_WET_LEVEL;
 pub use misc::_SET_WEATHER_TYPE_FROZEN;
 pub use audio::_SET_WHISTLE_CONFIG_FOR_PED;
+pub use misc::_SET_WORLD_SYSTEM_ENABLED;
 pub use ped::_SHOOT_TRIGGER_AT_COORDS;
 pub use misc::_SHOULD_USE_24_HOUR_CLOCK;
 pub use misc::_SHOULD_USE_METRIC_MEASUREMENTS_2;
@@ -7291,6 +7325,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("MAP", "_SET_MINIMAP_ZONE", 0x439336ff59a81362),
     ("MAP", "_SET_PAUSEMAP_COORDS_WITH_RADIUS", 0xb8d738a41f77b3e7),
     ("MAP", "_TRIGGER_SONAR_BLIP_ON_ENTITY", 0x5a3b2836f385dd76),
+    ("MAP", "_SET_NEW_WAYPOINT_AT_COORD", 0x43d5f41aed047ff0),
     ("MISC", "CLEAR_AREA", 0x15882a4ec477d569),
     ("MISC", "CLEAR_OVERRIDE_WEATHER", 0x9001c33c7f5c670e),
     ("MISC", "CLEAR_WEATHER_TYPE_PERSIST", 0xece1b51627a201a3),
@@ -7357,6 +7392,8 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("MISC", "_SHOULD_USE_METRIC_MEASUREMENTS_2", 0x45adeef5a743238a),
     ("MISC", "_SHOULD_USE_METRIC_TEMPERATURE", 0x8a4554b000b550cd),
     ("MISC", "_SHOULD_USE_METRIC_WEIGHT", 0x1247a15d70dbea80),
+    ("MISC", "_SET_WORLD_SYSTEM_ENABLED", 0x6da2fd9e44c7b556),
+    ("MISC", "_IS_WORLD_SYSTEM_ENABLED", 0x47b44f3d493ac37e),
     ("MISC", "_REQUEST_STORY_RESUME", 0xec53db2d723600cc),
     ("NETWORK", "GET_NETWORK_TIME_ACCURATE", 0x06dff16076fdc044),
     ("NETWORK", "GET_NETWORK_TIME", 0x605594b785ab7801),

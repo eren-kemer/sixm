@@ -4,7 +4,8 @@
 //!
 //! The corner block keeps the stock header (its transform, so the same box) with three planes:
 //! packed positions, octahedral normals and the surface word, which each corner takes from the
-//! stock corner nearest to it. The triangle block is the stock form: a header of counts, one
+//! stock corner nearest to it; a stock part with two texture planes keeps them too, each corner
+//! taking its nearest stock corner's. The triangle block is the stock form: a header of counts, one
 //! 16-byte head per cluster (at most 126 corners and 76 triangles), a word per triangle with the
 //! cluster in its top bits, then an identity remap.
 #![forbid(unsafe_code)]
@@ -33,6 +34,12 @@ pub(super) struct Plan {
     /// Corners and triangles of each cluster, in order.
     clusters: Vec<(usize, usize)>,
     faces: Vec<[u8; 3]>,
+    /// The part's collision boxes (lod 0 only, else none), made here with the plan, off the
+    /// game's thread ([`super::collision::pieces`]).
+    pub(super) pieces: std::sync::Arc<Vec<super::collision::Piece>>,
+    /// The part it was made from, as a number ([`digest`]): a keyed model's grown shape is
+    /// known again by it after its resource restarts ([`super::kept_shapes`]).
+    pub(super) digest: u64,
 }
 
 impl Plan {
@@ -207,15 +214,45 @@ pub(super) fn plan(p: &Part) -> R<Plan> {
         plan.close(first, faces);
     }
     plan.check()?;
+    if p.target.lod == 0 {
+        plan.pieces = std::sync::Arc::new(super::collision::pieces(&super::swaps::triangles_of(p)));
+    }
+    plan.digest = digest(p);
     Ok(plan)
+}
+
+/// A part as a number: the same for the same part (its target, corners and faces), whichever
+/// read of the resource made it. Its grown block is then the same too: made from the part and the
+/// title's own stock block alone.
+pub(super) fn digest(p: &Part) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (p.target.lod, p.target.part, p.target.vertices, p.target.indices).hash(&mut h);
+    p.corners.len().hash(&mut h);
+    for c in &p.corners {
+        for v in c.position.iter().chain(&c.normal) {
+            v.to_bits().hash(&mut h);
+        }
+        c.rgba.hash(&mut h);
+        c.uv.map(|[u, v]| (u.to_bits(), v.to_bits())).hash(&mut h);
+    }
+    p.triangles.hash(&mut h);
+    h.finish()
 }
 
 /// The corner block for `plan` (padded already), made over the stock corner block: its header and
 /// box, three planes, at least as long as the stock block.
 pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Stock) -> R<Vec<u8>> {
     let (n0, formats) = layout(stock)?;
-    if formats != [0x42, 0x26, 0x21, 0, 0] {
-        return Err("the stock part has more planes than corners, normals and surface");
+    // Corners, normals and surface; or those and two texture planes (4 bytes a corner each),
+    // which each corner of ours takes from the stock corner nearest it, as it does its surface.
+    let textured = match formats {
+        [0x42, 0x26, 0x21, 0, 0] => false,
+        [0x42, 0x26, 0x21, 0x28, 0x28] => true,
+        _ => return Err("the stock part has planes a grown part can't take"),
+    };
+    if !textured && p.corners.iter().any(|c| c.uv.is_some()) {
+        return Err("textured corners require both stock UV planes");
     }
     let n = plan.slots.len();
     if n < n0 {
@@ -225,7 +262,8 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
     let stock_word = |plane: usize, i: usize| word(stock, plane + 4 * i);
     let mut out = stock[..128].to_vec();
     let d = |at: usize, format: u32| ((at as u32) << 7) | format;
-    for (k, w) in [d(128, 0x42), d(128 + 12 * n, 0x26), d(128 + 8 * n, 0x21), 0, 0, 0, 0, 0].into_iter().enumerate() {
+    let (t3, t4) = if textured { (d(128 + 16 * n, 0x28), d(128 + 20 * n, 0x28)) } else { (0, 0) };
+    for (k, w) in [d(128, 0x42), d(128 + 12 * n, 0x26), d(128 + 8 * n, 0x21), t3, t4, 0, 0, 0].into_iter().enumerate() {
         out[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
     }
     // The stock box and transform when every corner fits them, else a transform of our own over
@@ -272,11 +310,13 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
             })
             .collect(),
     );
-    out.resize(128 + 16 * n, 0);
-    // Each part corner once: its code, normal word and surface word.
-    let mut done: HashMap<u32, (u64, u32, u32)> = HashMap::new();
+    let (stock_t3, stock_t4) = if textured { ((word(stock, 12)? >> 7) as usize, (word(stock, 16)? >> 7) as usize) } else { (0, 0) };
+    out.resize(128 + if textured { 24 } else { 16 } * n, 0);
+    // Each part corner once: its code, normal word and surface word, and its stock corner's
+    // texture words.
+    let mut done: HashMap<u32, (u64, u32, u32, usize)> = HashMap::new();
     for (slot, &i) in plan.slots.iter().enumerate() {
-        let (packed, normal, surface) = match done.get(&i) {
+        let (packed, normal, surface, closest) = match done.get(&i) {
             Some(&v) => v,
             None => {
                 let c = &p.corners[i as usize];
@@ -286,7 +326,7 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
                 // facing most nearly the same way.
                 let facing = by_facing.nearest([(o & 1023) as f32, (o >> 10 & 1023) as f32], Metric::Steps);
                 let closest = by_place.nearest(c.position, Metric::Squared);
-                let v = (packed, stock_word(stock_normals, facing)? & !0xfffff | o, stock_word(stock_surface, closest)?);
+                let v = (packed, stock_word(stock_normals, facing)? & !0xfffff | o, stock_word(stock_surface, closest)?, closest);
                 done.insert(i, v);
                 v
             }
@@ -295,6 +335,16 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
         let (nw, sw) = (128 + 8 * n + 4 * slot, 128 + 12 * n + 4 * slot);
         out[nw..nw + 4].copy_from_slice(&normal.to_le_bytes());
         out[sw..sw + 4].copy_from_slice(&surface.to_le_bytes());
+        if textured {
+            for (k, plane) in [stock_t3, stock_t4].into_iter().enumerate() {
+                let at = 128 + (16 + 4 * k) * n + 4 * slot;
+                let word = match p.corners[i as usize].uv {
+                    Some(uv) => sixm_script::model_picture::uv_word(uv),
+                    None => stock_word(plane, closest)?,
+                };
+                out[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
     }
     if out.len() < stock.len() {
         out.resize(stock.len(), 0);
@@ -502,6 +552,72 @@ mod tests {
         }
         b
     }
+    /// As [`stock_corners`] with two texture planes, corner `i` at x = i/(n-1) and texture
+    /// words of its own.
+    fn textured_stock(n: usize) -> Vec<u8> {
+        let mut b = vec![0u8; 128 + 24 * n];
+        let d = |at: usize, f: u32| ((at as u32) << 7) | f;
+        for (k, w) in [d(128, 0x42), d(128 + 12 * n, 0x26), d(128 + 8 * n, 0x21), d(128 + 16 * n, 0x28), d(128 + 20 * n, 0x28)]
+            .into_iter()
+            .enumerate()
+        {
+            b[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for j in 0..3 {
+            b[96 + 4 * j..100 + 4 * j].copy_from_slice(&0f32.to_bits().to_le_bytes());
+            b[112 + 4 * j..116 + 4 * j].copy_from_slice(&0.001f32.to_bits().to_le_bytes());
+        }
+        let put = |b: &mut Vec<u8>, at: usize, w: u32| b[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        for i in 0..n {
+            let steps = (i * 1000 / (n - 1)) as u64;
+            b[128 + 8 * i..136 + 8 * i].copy_from_slice(&(steps << 48).to_le_bytes());
+            put(&mut b, 128 + 8 * n + 4 * i, 0x9000_0000);
+            put(&mut b, 128 + 12 * n + 4 * i, 0xff00_ffff);
+            put(&mut b, 128 + 16 * n + 4 * i, 0x3000_0000 | i as u32);
+            put(&mut b, 128 + 20 * n + 4 * i, 0x4000_0000 | i as u32);
+        }
+        b
+    }
+
+    #[test]
+    fn a_part_with_texture_planes_grows_and_keeps_its_nearest_texture() {
+        let n = 8;
+        let stock = textured_stock(n);
+        let p = grid(10);
+        let plan = plan(&p).unwrap();
+        let out = corners(&plan, &p, &stock, box_stock()).unwrap();
+        let m = plan.slots.len();
+        assert!(m > n);
+        assert_eq!(layout(&out).unwrap(), (m, [0x42, 0x26, 0x21, 0x28, 0x28]));
+        let xs: Vec<f32> = (0..n).map(|i| 0.001 * (i * 1000 / (n - 1)) as f32).collect();
+        for (slot, &c) in plan.slots.iter().enumerate() {
+            let x = p.corners[c as usize].position[0];
+            let near = (0..n).fold(0, |b, j| if (xs[j] - x).abs() < (xs[b] - x).abs() { j } else { b }) as u32;
+            assert_eq!(word(&out, 128 + 16 * m + 4 * slot).unwrap(), 0x3000_0000 | near, "slot {slot}");
+            assert_eq!(word(&out, 128 + 20 * m + 4 * slot).unwrap(), 0x4000_0000 | near, "slot {slot}");
+        }
+        // Texture planes of another kind: refused, the part stays stock.
+        let mut other = stock.clone();
+        other[12..16].copy_from_slice(&(((128 + 16 * n as u32) << 7) | 0x42).to_le_bytes());
+        assert!(corners(&plan, &p, &other, box_stock()).is_err());
+    }
+
+    #[test]
+    fn proved_uv_planes_use_our_corners_not_the_stock_words() {
+        let mut part = grid(10);
+        for c in &mut part.corners {
+            c.uv = Some([0.5, 1.]);
+        }
+        let plan = plan(&part).unwrap();
+        let n = plan.slots.len();
+        let out = corners(&plan, &part, &textured_stock(8), box_stock()).unwrap();
+        for i in 0..n {
+            assert_eq!(word(&out, 128 + 16 * n + 4 * i), Ok(0x2000_1000));
+            assert_eq!(word(&out, 128 + 20 * n + 4 * i), Ok(0x2000_1000));
+        }
+        assert!(corners(&plan, &part, &stock_corners(8), box_stock()).is_err());
+    }
+
     fn stock_triangles(n: u32) -> Vec<u8> {
         let mut b = Vec::new();
         for w in [0x8000_0001u32, 1, n, 0x1234_0000 | 3, 0, 0xAAAA, 0xBBBB, 0x0002_0100] {
@@ -523,7 +639,7 @@ mod tests {
         let mut corners = Vec::new();
         for i in 0..=w {
             for j in 0..=w {
-                corners.push(Corner { position: [i as f32 / w as f32, j as f32 / w as f32, 0.5], normal: [0., 0., 1.], rgba: [255; 4] });
+                corners.push(Corner { position: [i as f32 / w as f32, j as f32 / w as f32, 0.5], normal: [0., 0., 1.], rgba: [255; 4], uv: None });
             }
         }
         let mut triangles = Vec::new();
@@ -567,10 +683,10 @@ mod tests {
         // One corner in every triangle: its list is looked at past its taken triangles once, and
         // at most MOST_LOOKED of the rest per cluster, never all 60,000 again.
         let n = 60_000u32;
-        let mut corners = vec![Corner { position: [0., 0., 0.5], normal: [0., 0., 1.], rgba: [255; 4] }];
+        let mut corners = vec![Corner { position: [0., 0., 0.5], normal: [0., 0., 1.], rgba: [255; 4], uv: None }];
         for i in 0..=n {
             let a = i as f32 / n as f32 * std::f32::consts::TAU;
-            corners.push(Corner { position: [a.cos(), a.sin(), 0.5], normal: [0., 0., 1.], rgba: [255; 4] });
+            corners.push(Corner { position: [a.cos(), a.sin(), 0.5], normal: [0., 0., 1.], rgba: [255; 4], uv: None });
         }
         let triangles: Vec<[u32; 3]> = (1..=n).map(|i| [0, i, i + 1]).collect();
         let p = Part { target: box_stock().target, corners, triangles };
@@ -588,7 +704,7 @@ mod tests {
         back.sort_unstable();
         own.sort_unstable();
         assert_eq!(back, own, "every triangle once");
-        assert!(took.as_secs() < 20, "planning took {took:?}");
+        assert!(took.as_secs() < 60, "planning took {took:?} (the old quadratic walk took minutes; slow CI runners take ~25 s)");
     }
 
     #[test]
@@ -799,6 +915,182 @@ mod tests {
         let mut fresh = Lazy::default();
         fresh.add(&p, s).unwrap();
         assert!(matches!(fresh.find(&sc, true, &fake(None)), Found::Write(_)));
+    }
+
+    /// A keyed model's part behind a finder of its own, as a start of its resource makes it.
+    struct Restart {
+        sc: Vec<u8>,
+        s: super::super::format::Stock,
+        table: Fake,
+    }
+    const KEY: u64 = 0x5a5a_0000_0000_0001;
+    const SLOT: (u8, u32) = (super::super::slots::DRAWABLE, 0x77);
+    impl Restart {
+        fn new() -> (Self, Part) {
+            let (sc, st) = (stock_corners(142), stock_triangles(142));
+            let key = |b: &[u8]| Fingerprint { sha256: super::super::watch::digest(b), len: b.len() as u32 };
+            let mut s = box_stock();
+            s.target.vertices = key(&sc);
+            s.target.indices = key(&st);
+            let mut p = grid(60);
+            p.target = s.target;
+            (Self { sc, s, table: fake(Some(Table::of([1, 1, 142]))) }, p)
+        }
+        /// A start: a new finder over the part, routed to the key's slot made before.
+        fn start(&self, p: &Part) -> Lazy {
+            let mut lazy = Lazy::default();
+            let route = super::super::swaps::SlotRoute::default();
+            route.set(SLOT).unwrap();
+            lazy.add_planned(p, self.s, plan(p), Some((KEY, route))).unwrap();
+            lazy
+        }
+        /// The game loads the model's slot through `lazy`: whether its corners went in grown.
+        fn load(&self, lazy: &Lazy) -> bool {
+            super::super::slots::set_loading(Some(SLOT));
+            let grown = matches!(lazy.find(&self.sc, true, &self.table), Found::Grow(_));
+            super::super::slots::set_loading(None);
+            grown
+        }
+    }
+    impl Restart {
+        /// A start whose route isn't bound yet (its key not made in this run yet).
+        fn start_unrouted(&self, p: &Part) -> Lazy {
+            let mut lazy = Lazy::default();
+            lazy.add_planned(p, self.s, plan(p), Some((KEY, super::super::swaps::SlotRoute::default()))).unwrap();
+            lazy
+        }
+    }
+
+    /// What placement makes of the key under `lazy` ([`super::super::fit_model`]): its wanted shapes
+    /// fitted against the model as it is loaded (`loaded`: the shapes its slot holds), and whether
+    /// its collision went in.
+    fn place(kept: &mut super::super::Kept, lazy: &Lazy, loaded: &[super::super::bounds::Shape]) -> (super::super::ModelFit, bool) {
+        use super::super::{bounds, settle_fit, wanted_in};
+        let w = wanted_in(kept, lazy, KEY);
+        let installed = std::cell::Cell::new(false);
+        // No shapes: no fit at all (fit_cached), which placement takes as stock.
+        let f = (!w.shapes.is_empty()).then(|| bounds::walk_loaded(loaded, true, &w));
+        (settle_fit(f.as_ref(), |_| true, |_| installed.set(true)), installed.get())
+    }
+
+    /// The live restart (the server stops and starts the pack): the stop keeps what the finder
+    /// grew; meanwhile the sweep asks about the model under whatever finder is on (another pack's,
+    /// the new one before its route is bound); the new finder never sees the model load. Placement
+    /// must still find the loaded parts by the kept shapes, make the object and its collision.
+    #[test]
+    fn a_restart_places_with_kept_shapes_whatever_the_sweep_asked_meanwhile() {
+        use super::super::{ModelFit, wanted_in};
+        let (r, p) = Restart::new();
+        let mut kept = Default::default();
+        let first = r.start(&p);
+        assert!(r.load(&first));
+        let seen = wanted_in(&mut kept, &first, KEY).shapes;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(place(&mut kept, &first, &seen), (ModelFit::Grown, true));
+        stop(&mut kept, first);
+        for _ in 0..3 {
+            // Another pack's finder: no shapes for the key, nothing waits for it.
+            let other = wanted_in(&mut kept, &Lazy::default(), KEY);
+            assert!(other.shapes.is_empty() && other.pending == 0);
+            // The new start before its key is made again: its part is still to come.
+            let unrouted = wanted_in(&mut kept, &r.start_unrouted(&p), KEY);
+            assert!(unrouted.shapes.is_empty() && unrouted.pending == 1);
+        }
+        let again = r.start(&p);
+        assert!(again.keyed_grown(None).is_empty(), "the slot stayed loaded: never seen loading");
+        assert_eq!(place(&mut kept, &again, &seen), (ModelFit::Grown, true));
+        // A quick stop, start, stop, then the restart, with sweeps in between.
+        stop(&mut kept, again);
+        let brief = r.start(&p);
+        wanted_in(&mut kept, &Lazy::default(), KEY);
+        stop(&mut kept, brief);
+        wanted_in(&mut kept, &r.start_unrouted(&p), KEY);
+        let last = r.start(&p);
+        assert_eq!(place(&mut kept, &last, &seen), (ModelFit::Grown, true));
+        // Changed files: the old shape never stands for the new part; once a finder with every part
+        // routed asks, it goes.
+        let mut changed = p.clone();
+        changed.corners[0].position[0] += 0.25;
+        let next = r.start(&changed);
+        assert_ne!(place(&mut kept, &next, &seen).0, ModelFit::Grown, "the loaded model is the old file's");
+        assert!(!kept.contains_key(&KEY), "the old file's shape is gone");
+    }
+
+    /// What `fit_model` hands the box fit for the key under `lazy`.
+    fn shapes(kept: &mut super::super::Kept, lazy: &Lazy) -> Vec<super::super::bounds::Shape> {
+        let fresh = lazy.keyed_grown(Some(KEY)).into_iter().map(|(_, d, s)| (d, s)).collect();
+        super::super::kept_shapes(kept, KEY, &lazy.keyed_digests(KEY), fresh)
+    }
+    /// A stop: `off` keeps what the finder grew, then it goes.
+    fn stop(kept: &mut super::super::Kept, lazy: Lazy) {
+        super::super::keep(kept, lazy.keyed_grown(None));
+    }
+
+    #[test]
+    fn a_restarted_pack_finds_its_loaded_shapes_again() {
+        let (r, p) = Restart::new();
+        let mut kept = Default::default();
+        let first = r.start(&p);
+        assert!(shapes(&mut kept, &first).is_empty(), "no shape before the model loads");
+        assert!(r.load(&first));
+        let seen = shapes(&mut kept, &first);
+        assert_eq!(seen.len(), 1);
+        stop(&mut kept, first);
+        // The same files again; the slot stayed loaded, so this finder never sees it load.
+        let again = r.start(&p);
+        assert!(again.keyed_grown(None).is_empty());
+        assert_eq!(shapes(&mut kept, &again), seen, "the shape it was loaded with");
+        // A load through the new finder gives the same shape.
+        assert!(r.load(&again));
+        assert_eq!(shapes(&mut kept, &again), seen);
+    }
+
+    #[test]
+    fn a_quick_start_stop_start_keeps_the_shapes() {
+        let (r, p) = Restart::new();
+        let mut kept = Default::default();
+        let first = r.start(&p);
+        assert!(r.load(&first));
+        let seen = shapes(&mut kept, &first);
+        stop(&mut kept, first);
+        // Started and stopped again before anything loaded or was placed.
+        let brief = r.start(&p);
+        stop(&mut kept, brief);
+        let last = r.start(&p);
+        assert_eq!(shapes(&mut kept, &last), seen);
+        // A brief start that asked for its shapes once, and a mode switch in between.
+        stop(&mut kept, last);
+        let brief = r.start(&p);
+        assert_eq!(shapes(&mut kept, &brief), seen);
+        stop(&mut kept, brief);
+        assert_eq!(shapes(&mut kept, &r.start(&p)), seen);
+    }
+
+    #[test]
+    fn a_restart_with_changed_files_never_takes_the_old_shape() {
+        let (r, p) = Restart::new();
+        let mut kept = Default::default();
+        let first = r.start(&p);
+        assert!(r.load(&first));
+        let old = shapes(&mut kept, &first);
+        stop(&mut kept, first);
+        let mut changed = p.clone();
+        changed.corners[0].position[0] += 0.25;
+        let next = r.start(&changed);
+        assert_ne!(next.keyed_digests(KEY), r.start(&p).keyed_digests(KEY));
+        assert!(shapes(&mut kept, &next).is_empty(), "the loaded model is the old file's: wait for its load");
+        assert!(r.load(&next));
+        let new = shapes(&mut kept, &next);
+        assert_eq!(new.len(), 1);
+        stop(&mut kept, next);
+        // Restarted again with the changed files: only the new shape is known.
+        assert_eq!(shapes(&mut kept, &r.start(&changed)), new);
+        assert_eq!(kept[&KEY].len(), 1, "the old file's shape is gone");
+        // Back to the first files: their shape went with them, so it waits for a load again.
+        let back = r.start(&p);
+        assert!(shapes(&mut kept, &back).is_empty());
+        assert!(r.load(&back));
+        assert_eq!(shapes(&mut kept, &back), old);
     }
 
     #[test]

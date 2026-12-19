@@ -73,6 +73,7 @@ mod restart;
 mod store;
 mod station;
 mod database;
+mod network;
 mod weather;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -139,6 +140,9 @@ struct Args {
     /// `[empty_world_parts]` in server.toml: the parts of an empty world kept on.
     #[arg(skip = larp_net::proto::EmptyParts::ALL)]
     empty_world_parts: larp_net::proto::EmptyParts,
+    /// Hide the game's own cash and bank (BuckMe) on the HUD and the map, empty world or not.
+    #[arg(long)]
+    hide_cash: bool,
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
@@ -164,6 +168,13 @@ struct Args {
         value_parser = clap::value_parser!(u8).range(0..=6),
     )]
     max_wanted: u8,
+    /// How many of the 500 map marks (`map.marks`) one resource may have, from 1 to 500.
+    #[arg(
+        long,
+        default_value_t = larp_net::proto::MAP_MARKS_EACH,
+        value_parser = clap::value_parser!(u16).range(1..=i64::from(larp_net::proto::MAP_MARKS_TOTAL)),
+    )]
+    map_marks_per_resource: u16,
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
@@ -397,6 +408,7 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
             if let Err(e) = c.admin_tag() { problems.push(e); }
             if let Err(e) = c.discord() { problems.push(e); }
             if let Err(e) = c.convars() { problems.push(e); }
+            if let Err(e) = c.network() { problems.push(e); }
             config::apply(args, given, c);
         }
         Ok(None) => problems.push("missing server settings".into()),
@@ -546,6 +558,9 @@ fn main() {
                     Ok(v) => v,
                     Err(e) => return stop(e),
                 };
+                if let Err(e) = c.network() {
+                    return stop(e);
+                }
                 console = c.console();
                 discord = match c.discord() {
                     Ok(d) => d,
@@ -616,6 +631,10 @@ fn main() {
                 wanted: Some(!args.no_wanted),
                 max_wanted: Some(args.max_wanted),
                 cops: args.no_cops.then_some(false),
+                // The default sends nothing: games take 100 without being told.
+                map_marks_each: (args.map_marks_per_resource != larp_net::proto::MAP_MARKS_EACH)
+                    .then_some(args.map_marks_per_resource),
+                hide_cash: args.hide_cash.then_some(true),
                 ..World::default()
             };
             if let Err(e) = set_time(&mut world, &args.time) {
@@ -721,9 +740,10 @@ fn main() {
     }
 }
 
-/// Says why the server can't run. Opened by a double-click, its window would
-/// close with the reason in it: Enter is waited for.
-fn stop(why: String) {
+/// Says why the server can't run, and ends with code 1 so a supervisor or a
+/// script sees the failure. Opened by a double-click, its window would close
+/// with the reason in it: Enter is waited for first.
+fn stop(why: String) -> ! {
     eprintln!("{why}");
     // A build `restart` just put in that can't start gives way to the one before.
     restart::failed_start();
@@ -731,6 +751,7 @@ fn stop(why: String) {
         eprintln!("\nPress Enter to close.");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
+    std::process::exit(1);
 }
 
 /// What a bot says in chat.
@@ -850,7 +871,8 @@ fn empty_parts_off(p: larp_net::proto::EmptyParts) -> String {
         (P::HIDE_STORY_FEEDS, "hide_story_feeds"), (P::BLOCK_WEAPON_WHEEL, "block_weapon_wheel"),
         (P::BLOCK_PHONE, "block_phone"), (P::BLOCK_SHOPS, "block_shops"),
         (P::UNLIMITED_STAMINA, "unlimited_stamina"), (P::DISABLE_FOCUS, "disable_focus"),
-        (P::UNLOCK_DOORS, "unlock_doors"),
+        (P::UNLOCK_DOORS, "unlock_doors"), (P::BLOCK_ATMS, "block_atms"),
+        (P::BLOCK_RENTALS, "block_rentals"), (P::BLOCK_CAR_STORAGE, "block_car_storage"),
     ];
     let off: Vec<&str> = names.iter().filter(|(bit, _)| !p.has(*bit)).map(|(_, name)| *name).collect();
     format!("off: {}", off.join(", "))
@@ -872,7 +894,7 @@ fn show(w: &World) -> String {
         "wanted off".to_owned()
     };
     format!(
-        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}, {wanted}{mode}",
+        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}, {wanted}{mode}{}",
         w.hour,
         w.minute,
         if w.ambient { "on" } else { "off" },
@@ -880,6 +902,7 @@ fn show(w: &World) -> String {
         w.people.map_or(1.0, |v| v.value()),
         if w.nameplates == Some(false) { "off" } else { "on" },
         if w.cops == Some(false) { "off" } else { "on" },
+        if w.hide_cash == Some(true) { ", game cash hidden" } else { "" },
     )
 }
 
@@ -1371,8 +1394,7 @@ fn serve(
         let bind = match larp_net::client::resolve(&bind) {
             Ok(b) => b,
             Err(e) => {
-                stop(format!("--bind: {e}"));
-                return None;
+                stop(format!("--bind: {e}"))
             }
         };
         // Another server on this PC may have the port: the next free one then
@@ -1388,8 +1410,7 @@ fn serve(
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
                 Err(e) => {
-                    stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port()));
-                    return None;
+                    stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port()))
                 }
             }
         };
@@ -1409,8 +1430,10 @@ fn serve(
         println!("{} anticheat: {}", stamp(), server.anticheat().as_str());
         let check_dir = resource_dir.clone();
         let mut checking: Option<tokio::task::JoinHandle<()>> = None;
-        let settings = config::read(&config_path, config_explicit)
-            .map(|config| config.unwrap_or_default().database)
+        let file_settings = config::read(&config_path, config_explicit);
+        let settings = file_settings
+            .as_ref()
+            .map(|config| config.as_ref().map(|c| c.database.clone()).unwrap_or_default())
             .unwrap_or_else(|_| {
                 eprintln!("database disabled: cannot read server.toml");
                 let mut settings = database::Settings::default();
@@ -1418,10 +1441,26 @@ fn serve(
                 settings
             });
         let engine = database::Engine::new(config_path.with_file_name("data"), settings);
+        // Read and checked at the start already: an error here leaves the network off.
+        let net = file_settings
+            .ok()
+            .flatten()
+            .and_then(|c| c.network().ok().flatten())
+            .map(|n| network::Engine::new(Some(n)))
+            .transpose()
+            .unwrap_or_else(|e| {
+                eprintln!("network off: {e}");
+                None
+            })
+            .unwrap_or_default();
+        if net.on() {
+            println!("{} network: on for server scripts, to the hosts [network] in server.toml allows", stamp());
+        }
         let db_owner = engine.owner_console();
         let outstanding = engine.pending_writes.clone();
         let resources = resources::Resources::configured(
             engine,
+            net,
             &server,
             resource_dir.clone(),
             admins.keys.clone(),
@@ -2522,7 +2561,7 @@ fn bot(
                     let off = hat_tick.is_some_and(|(_, off): (Instant, bool)| !off);
                     hat_tick = Some((now, off));
                     let extra = off.then(|| larp_net::proto::LookVariants {
-                        model, pairs: vec![], preset: None, knocked_off: vec![item],
+                        model, pairs: vec![], preset: None, knocked_off: vec![item], whole: false,
                     });
                     client.look_with_variants(if off { vec![] } else { vec![item] }, extra);
                 }

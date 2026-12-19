@@ -67,11 +67,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use larp_net::server::{Handle, Scripts, Target, VOICE_RESOURCE, VoiceHow, VoicePolicy};
+use larp_net::server::{Handle, Joining, Scripts, Target, VOICE_RESOURCE, VoiceHow, VoicePolicy};
 use larp_net::{Bundle, Impact, PlayerInfo};
 use mlua::{Lua, LuaSerdeExt, Value, Variadic};
 use serde::Deserialize;
@@ -80,14 +81,18 @@ use sixm_script::{Json, Limits, Vm, to_json};
 mod fivem;
 mod maps;
 mod models;
+mod names;
 
 mod registry;
 mod places;
+mod seats;
+mod spawns;
 mod areas;
 mod projection;
 mod doors;
 mod player_data;
 mod event_limits;
+mod connecting;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +119,8 @@ struct Manifest {
     ui_page: Option<String>,
     #[serde(default = "yes")]
     autostart: bool,
+    #[serde(default)]
+    dependencies: Vec<String>,
     #[serde(default)]
     voice: Option<VoiceManifest>,
 }
@@ -305,7 +312,12 @@ fn log_event_name(name: &str) -> String {
 
 /// What reaches the scripts' thread.
 enum In {
-    Joined(PlayerInfo),
+    /// Something is ready for a script: an answer or a message.
+    Wake,
+    /// A player is in; the join attempt the resources were asked about, if any.
+    Joined(PlayerInfo, Option<u32>),
+    /// A join attempt the resources were asked about ended without the player.
+    ConnectEnded(u32),
     Left(PlayerInfo, &'static str),
     Died { player: PlayerInfo, killer: Option<u32>, weapon: u64 },
     Respawned(PlayerInfo),
@@ -365,6 +377,8 @@ enum In {
         verdict: tokio::sync::oneshot::Sender<bool>,
         _queued: PlayerQueuePermit,
     },
+    /// A player is joining: the resources say whether they come in.
+    Connecting { who: Joining, verdict: connecting::Verdict, _queued: connecting::Queued },
 }
 
 struct CoalescedWanted {
@@ -382,12 +396,39 @@ struct ToThread {
     /// hits the player queue budget, keeping memory O(1) per player while
     /// reconciling final committed wanted state in FIFO channel order.
     pending_wanted: Mutex<BTreeMap<u32, Arc<Mutex<Option<CoalescedWanted>>>>>,
+    /// Joining players queued for the scripts' thread, until it takes them.
+    connecting: connecting::Queue,
+    /// The join attempts sent to the scripts' thread, until they end: only
+    /// their end is told there.
+    admitted: Mutex<std::collections::BTreeSet<u32>>,
 }
 
 impl Scripts for ToThread {
-    fn joined(&self, player: &PlayerInfo) {
+    fn connecting(&self, who: Joining, verdict: connecting::Verdict) {
+        // Held until the thread takes it, whether or not the game still
+        // waits: a thread that falls behind can't pile up joins.
+        let Some(queued) = self.connecting.enter() else {
+            let _ = verdict.send(Err(connecting::BUSY.into()));
+            return;
+        };
+        self.admitted.lock().unwrap_or_else(|e| e.into_inner()).insert(who.attempt);
+        // A closed thread drops the verdict, which lets the player in:
+        // nothing runs to object.
+        let _ = self.tx.send(In::Connecting { who, verdict, _queued: queued });
+    }
+    fn joined_after(&self, player: &PlayerInfo, attempt: Option<u32>) {
         if player.is_guest() { self.player_queue.charges().guests.insert(player.id); }
-        let _ = self.tx.send(In::Joined(player.clone()));
+        let attempt = attempt.filter(|n| self.admitted.lock().unwrap_or_else(|e| e.into_inner()).remove(n));
+        let _ = self.tx.send(In::Joined(player.clone(), attempt));
+    }
+    fn connect_ended(&self, attempt: u32) {
+        // One the thread never had (turned away at its queue): nothing to tell.
+        if self.admitted.lock().unwrap_or_else(|e| e.into_inner()).remove(&attempt) {
+            let _ = self.tx.send(In::ConnectEnded(attempt));
+        }
+    }
+    fn joined(&self, player: &PlayerInfo) {
+        self.joined_after(player, None);
     }
     fn left(&self, player: &PlayerInfo, reason: &'static str) {
         self.player_queue.charges().guests.remove(&player.id);
@@ -545,6 +586,7 @@ impl Resources {
     pub fn start(server: &larp_net::server::Server, dir: PathBuf, admins: Admins, log: impl Fn(String) + Send + 'static) -> Resources {
         Self::configured(
             crate::database::Engine::new(dir.join("../data"), Default::default()),
+            Default::default(),
             server,
             dir,
             admins,
@@ -555,6 +597,7 @@ impl Resources {
     }
     pub fn configured(
         db: crate::database::Engine,
+        net: crate::network::Engine,
         server: &larp_net::server::Server,
         dir: PathBuf,
         admins: Admins,
@@ -563,11 +606,17 @@ impl Resources {
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
         let (tx, rx) = mpsc::channel();
+        // An answer or a message that is ready wakes the thread.
+        let woken = (Woken::default(), Woken::default());
+        db.wake().set(woken.0.waker(&tx));
+        net.wake().set(woken.1.waker(&tx));
         let (player_queue, warnings) = PlayerQueueBudget::new();
         server.set_scripts(Arc::new(ToThread {
             tx: tx.clone(),
             player_queue,
             pending_wanted: Mutex::default(),
+            connecting: Default::default(),
+            admitted: Default::default(),
         }));
         let handle = server.handle();
         std::thread::Builder::new()
@@ -575,6 +624,7 @@ impl Resources {
             .spawn(move || {
                 Host::new(
                     db,
+                    net,
                     handle,
                     dir,
                     admins,
@@ -582,7 +632,7 @@ impl Resources {
                     online,
                     Box::new(log),
                 )
-                .run(rx, warnings)
+                .run(rx, warnings, woken)
             })
             .expect("the resources' thread");
         Resources { tx }
@@ -626,19 +676,26 @@ impl Drop for Cars {
 
 struct Running {
     db: crate::database::Session,
+    /// Its web requests: called off when it stops.
+    net: crate::network::Session,
     lease: registry::Lease,
     _cars: Cars,
     vm: std::rc::Rc<Vm>,
     manifest: Manifest,
     has_client: bool,
+    /// Its named models' donors (name -> key), from its bundle.
+    picks: BTreeMap<String, u64>,
     /// This running copy's number, for what it holds in [`Host::limits`].
     owner: u64,
+    /// Its scripts' time per second, for `resources`.
+    load: std::cell::Cell<sixm_script::Load>,
 }
 
 struct Host {
     doors: std::rc::Rc<std::cell::RefCell<doors::Doors>>,
     online: bool,
     db: crate::database::Engine,
+    net: crate::network::Engine,
     session: std::rc::Rc<std::cell::Cell<Option<(Option<u64>, Instant)>>>,
     handle: Handle,
     dir: PathBuf,
@@ -652,6 +709,8 @@ struct Host {
     world: registry::World,
     projection: projection::Projection,
     places: places::Sampler,
+    seats: seats::Seats,
+    spawns: spawns::Spawns,
     running: BTreeMap<String, Running>,
     unknown_events: BTreeMap<u32, UnknownEventLog>,
     /// The running resources, for `call` between them.
@@ -665,6 +724,8 @@ struct Host {
     player_data: std::rc::Rc<std::cell::RefCell<player_data::PlayerData>>,
     /// The scripts' limits on players' events (`net.limit`).
     limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
+    /// Players joining, until the resources let them in or refuse them.
+    joins: std::rc::Rc<std::cell::RefCell<connecting::Joins>>,
     /// The last number given to a running copy of a resource.
     last_owner: u64,
 }
@@ -715,19 +776,28 @@ fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> R
 /// ([`larp_net::proto::LEGACY_BUNDLE`], model files 2 MiB), or `None` when it is within them
 /// already. Model files go first, then map files: scripts and pages always stay, as they always
 /// fit ([`client_bundle`] keeps them within the old limit).
-fn legacy_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
+/// `named`: the resource's maps place named models; without their model files (taken out
+/// first) those would be stock props, so the maps go with them.
+fn legacy_bundle(bundle: &Bundle, manifest: &Manifest, named: bool) -> Option<Bundle> {
     const OLD_MODEL_BYTES: usize = 2 * 1024 * 1024;
     let models: usize = manifest.models.iter().filter_map(|p| bundle.files.get(p)).map(String::len).sum();
-    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+    let prefix = sixm_script::model_picture::SIDECAR_PREFIX;
+    let has_pictures = bundle.files.keys().any(|p| p.starts_with(prefix));
+    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 && !has_pictures {
         return None;
     }
     let mut files = bundle.files.clone();
+    files.retain(|p, _| !p.starts_with(prefix));
+    if has_pictures && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+        let fallback = Bundle::new(&bundle.name, bundle.scripts.clone(), files.clone());
+        if fallback.size() <= larp_net::proto::LEGACY_BUNDLE { return Some(fallback); }
+    }
     let mut kept = sixm_script::content::Declared { maps: manifest.maps.clone(), models: Vec::new() };
     for p in &manifest.models {
         files.remove(p);
     }
     let size = |f: &BTreeMap<String, String>| f.iter().map(|(p, t)| p.len() + t.len()).sum::<usize>();
-    if size(&files) > larp_net::proto::LEGACY_BUNDLE {
+    if named || size(&files) > larp_net::proto::LEGACY_BUNDLE {
         for p in &manifest.maps {
             files.remove(p);
         }
@@ -741,6 +811,53 @@ fn legacy_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
     (legacy.size() <= larp_net::proto::LEGACY_BUNDLE).then_some(legacy)
 }
 
+/// Strip keyed model files and their map rows; keep stock content and scripts.
+fn keyless_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
+    use serde_json::Value;
+    let keyed: std::collections::HashSet<_> = manifest.models.iter().filter_map(|p| {
+        let v: Value = serde_json::from_str(bundle.files.get(p)?).ok()?;
+        let key = v.get("key")?.as_str()?.to_ascii_lowercase();
+        Some((p.clone(), key))
+    }).collect();
+    if keyed.is_empty() { return None; }
+    let keys: std::collections::HashSet<_> = keyed.iter().map(|(_, key)| key.as_str()).collect();
+    let mut files = bundle.files.clone();
+    let mut kept = sixm_script::content::Declared { maps: Vec::new(), models: manifest.models.clone() };
+    for (p, _) in &keyed {
+        files.remove(p);
+        files.remove(&sixm_script::model_picture::sidecar_for(p));
+    }
+    kept.models.retain(|p| files.contains_key(p));
+    for p in &manifest.maps {
+        let Some(text) = files.get(p) else { continue };
+        // The full bundle is validated before publication. Omit any map that
+        // cannot be read here rather than sending unfiltered data.
+        let Ok(mut map) = serde_json::from_str::<Value>(text) else {
+            files.remove(p);
+            continue;
+        };
+        let mut count = 0;
+        let mut changed = false;
+        for group in ["objects", "hide"] {
+            if let Some(rows) = map.get_mut(group).and_then(Value::as_array_mut) {
+                let before = rows.len();
+                rows.retain(|row| !row.get("model").and_then(Value::as_str)
+                    .is_some_and(|key| keys.contains(key.to_ascii_lowercase().as_str())));
+                count += rows.len();
+                changed |= rows.len() != before;
+            }
+        }
+        if count == 0 { files.remove(p); continue; }
+        if changed { files.insert(p.clone(), map.to_string()); }
+        kept.maps.push(p.clone());
+    }
+    files.remove(sixm_script::content::INDEX);
+    if let Some(index) = kept.index() {
+        files.insert(sixm_script::content::INDEX.into(), index);
+    }
+    Some(Bundle::new(&bundle.name, bundle.scripts.clone(), files))
+}
+
 fn client_bundle(
     name: &str,
     dir: &Path,
@@ -748,9 +865,23 @@ fn client_bundle(
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
+    client_bundle_picked(name, dir, manifest, fx, convars, &mut Vec::new()).map(|(bundle, _, _)| bundle)
+}
+
+/// [`client_bundle`], with the donors it picked for named models (name -> key): nothing is
+/// taken until a start with them succeeds ([`names::commit`]).
+fn client_bundle_picked(
+    name: &str,
+    dir: &Path,
+    manifest: &Manifest,
+    fx: Option<&fivem::Fx>,
+    convars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Result<(Bundle, BTreeMap<String, u64>, bool), String> {
     use sixm_script::nui;
-    let mut files = maps::load(dir, manifest)?;
-    files.extend(models::load(dir, manifest)?);
+    let (models, names, large_models) = models::load(name, dir, manifest, warnings)?;
+    let mut files = maps::load(dir, manifest, &names)?;
+    files.extend(models);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
         .any(|p| larp_net::streams::reserved(p)) {
         return Err("stream/ is reserved for binary data".into());
@@ -766,12 +897,13 @@ fn client_bundle(
             s.eq_ignore_ascii_case(nui::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::content::INDEX)
+                || s.to_ascii_lowercase().starts_with(sixm_script::model_picture::SIDECAR_PREFIX)
         })
     {
         return Err("reserved NUI metadata filename".into());
     }
     for p in &manifest.client_scripts {
-        files.insert(p.clone(), read(dir, p)?);
+        files.insert(p.clone(), read_script(dir, p, true)?);
     }
     if let Some(page) = &manifest.ui_page {
         let mut assets = BTreeMap::new();
@@ -789,7 +921,13 @@ fn client_bundle(
         nui::package(page, assets, &mut files)?;
     } else {
         for p in &manifest.files {
-            files.insert(p.clone(), read(dir, p)?);
+            if p.to_ascii_lowercase().ends_with(".png") {
+                use base64::Engine as _;
+                let bytes = bounded_file(dir, p, 300 * 1024, "PNG exceeds 300 KiB")?;
+                files.insert(p.clone(), base64::engine::general_purpose::STANDARD.encode(bytes));
+            } else {
+                files.insert(p.clone(), read(dir, p)?);
+            }
         }
     }
     if let Some(fx) = fx {
@@ -824,7 +962,7 @@ fn client_bundle(
             larp_net::proto::MAX_BUNDLE / 1024
         ));
     }
-    Ok(bundle)
+    Ok((bundle, names, large_models))
 }
 
 // One reserved name, even on case-insensitive filesystems. A stale folder
@@ -895,7 +1033,12 @@ pub(crate) fn check_declarations(root: &Path, online: bool) -> Vec<String> {
             .collect::<std::collections::BTreeSet<_>>();
         let mut raw_bytes = 0u64;
         for path in &bundle_paths {
-            match checked_asset(&dir, path).and_then(|p| p.metadata().map_err(|e| e.to_string())) {
+            let check = if manifest.client_scripts.contains(path) {
+                checked_script_asset(&dir, path, true)
+            } else {
+                checked_asset(&dir, path)
+            };
+            match check.and_then(|p| p.metadata().map_err(|e| e.to_string())) {
                 Ok(meta) => raw_bytes = raw_bytes.saturating_add(meta.len()),
                 Err(e) => out.push(format!("{name}: {path}: {e}")),
             }
@@ -914,7 +1057,7 @@ pub(crate) fn check_declarations(root: &Path, online: bool) -> Vec<String> {
         for path in manifest.server_scripts.iter().collect::<std::collections::BTreeSet<_>>() {
             // NUI files may be binary even when also declared as scripts.
             // Every server script needs its own bounded text validation.
-            if let Err(e) = checked_asset(&dir, path).and_then(|p| {
+            if let Err(e) = checked_script_asset(&dir, path, false).and_then(|p| {
                 let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
                 use std::io::Read as _;
                 let mut bytes = Vec::new();
@@ -986,14 +1129,136 @@ fn checked_asset(dir: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(real)
 }
 
+/// Checks whether `rel` is declared by `supplier_dir`'s manifest (`public_only`:
+/// client-readable/public entries only; otherwise any declared script/file).
+pub(super) fn supplier_declared_file(
+    supplier_dir: &Path,
+    rel: &str,
+    public_only: bool,
+) -> Result<PathBuf, String> {
+    let norm = rel.replace('\\', "/");
+    let norm = norm.trim_start_matches("./").trim_start_matches('/');
+    if norm.is_empty() || norm.starts_with('@') {
+        return Err("invalid cross-resource file path".into());
+    }
+    let allowed = if let Some(fx_file) = fivem::file(supplier_dir) {
+        fivem::local_declared_contains(supplier_dir, fx_file, norm, public_only)?
+    } else if supplier_dir.join("resource.toml").is_file() {
+        let text = std::fs::read_to_string(checked_asset(supplier_dir, "resource.toml")?)
+            .map_err(|e| e.to_string())?;
+        let m: Manifest = toml::from_str(&text).map_err(|e| e.to_string())?;
+        m.client_scripts.iter().any(|p| p == norm)
+            || m.files.iter().any(|p| p == norm)
+            || (!public_only && m.server_scripts.iter().any(|p| p == norm))
+    } else {
+        false
+    };
+    if !allowed {
+        return Err("file is not declared by the supplying resource".into());
+    }
+    checked_asset(supplier_dir, norm)
+}
+
+pub(super) fn checked_script_asset(dir: &Path, path: &str, client_only: bool) -> Result<PathBuf, String> {
+    let Some(rest) = path.strip_prefix('@') else {
+        return checked_asset(dir, path);
+    };
+    if !rest.to_ascii_lowercase().ends_with(".lua") {
+        return Err("only .lua scripts may be imported from another resource".into());
+    }
+    let Some((other, rel)) = rest.split_once('/') else {
+        return Err("invalid cross-resource script path".into());
+    };
+    if !good_name(other)
+        || rel.is_empty()
+        || rel.split('/').any(|seg| seg.starts_with('.') && seg != ".")
+    {
+        return Err("invalid cross-resource script path".into());
+    }
+    let resources_root = dir
+        .parent()
+        .ok_or_else(|| "no resources parent directory".to_owned())?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let other_dir = resources_root.join(other).canonicalize().map_err(|e| e.to_string())?;
+    if !other_dir.starts_with(&resources_root) || !other_dir.is_dir() {
+        return Err("imported resource directory is outside the resources folder".into());
+    }
+    supplier_declared_file(&other_dir, rel, client_only)
+}
+
+fn read_script(dir: &Path, path: &str, client_only: bool) -> Result<String, String> {
+    let real = checked_script_asset(dir, path, client_only)?;
+    std::fs::read_to_string(real).map_err(|e| format!("{path}: {e}"))
+}
+
 /// A resource's name: what its folder is called, plain.
 fn good_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 48 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Topological autostart order for discovered `(name, autostart, dependencies)`
+/// tuples, breaking ties alphabetically and reporting any dependency cycles.
+fn start_order(resources: &[(String, bool, Vec<String>)]) -> (Vec<String>, Vec<String>) {
+    let enabled: std::collections::BTreeSet<&str> = resources
+        .iter()
+        .filter(|(_, auto, _)| *auto)
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    let mut indegree: BTreeMap<&str, usize> = enabled.iter().map(|&n| (n, 0)).collect();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, auto, deps) in resources {
+        if !*auto {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for dep in deps {
+            let d = dep.as_str();
+            if d != name && enabled.contains(d) && seen.insert(d) {
+                *indegree.get_mut(name.as_str()).unwrap() += 1;
+                dependents.entry(d).or_default().push(name.as_str());
+            }
+        }
+    }
+    let mut ready: std::collections::BTreeSet<&str> = indegree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(&n, _)| n)
+        .collect();
+    let mut order = Vec::with_capacity(enabled.len());
+    while let Some(next) = ready.pop_first() {
+        order.push(next.to_owned());
+        if let Some(children) = dependents.get(next) {
+            for &child in children {
+                let deg = indegree.get_mut(child).unwrap();
+                *deg -= 1;
+                if *deg == 0 {
+                    ready.insert(child);
+                }
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    if order.len() < enabled.len() {
+        let cycle: Vec<&str> = enabled
+            .into_iter()
+            .filter(|n| indegree.get(n).copied().unwrap_or(0) > 0)
+            .collect();
+        warnings.push(format!(
+            "resources: dependency cycle among {}; starting them in name order",
+            cycle.join(", ")
+        ));
+        for name in cycle {
+            order.push(name.to_owned());
+        }
+    }
+    (order, warnings)
+}
+
 impl Host {
     fn new(
         db: crate::database::Engine,
+        net: crate::network::Engine,
         handle: Handle,
         dir: PathBuf,
         admins: Admins,
@@ -1005,6 +1270,7 @@ impl Host {
             doors: Default::default(),
             online,
             db,
+            net,
             session: Default::default(),
             handle,
             dir,
@@ -1015,6 +1281,8 @@ impl Host {
             world: registry::World::default(),
             projection: Default::default(),
             places: Default::default(),
+            seats: Default::default(),
+            spawns: Default::default(),
             running: BTreeMap::new(),
             calls: Default::default(), unknown_events: BTreeMap::new(),
             later: Default::default(),
@@ -1022,6 +1290,7 @@ impl Host {
             refusal_log: Default::default(),
             player_data: Default::default(),
             limits: Default::default(),
+            joins: Default::default(),
             last_owner: 0,
         }
     }
@@ -1031,7 +1300,7 @@ impl Host {
     }
 
     /// The resources in the folder, by name, with whether they start on
-    /// their own.
+    /// their own. Kept cheap for `resources` and `refresh`.
     fn found(&self) -> Vec<(String, bool)> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.dir) else { return out };
@@ -1050,23 +1319,72 @@ impl Host {
         out
     }
 
-    fn run(mut self, rx: mpsc::Receiver<In>, warnings: mpsc::Receiver<u32>) {
-        let found = self.found();
+    fn found_with_deps(&self) -> Vec<(String, bool, Vec<String>)> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return out };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !enabled(&name, self.online) { continue; }
+            let manifest = e.path().join("resource.toml");
+            if good_name(&name) && manifest.is_file() {
+                let (auto, deps) = std::fs::read_to_string(&manifest)
+                    .ok()
+                    .and_then(|t| toml::from_str::<Manifest>(&t).ok())
+                    .map_or((true, Vec::new()), |m| (m.autostart, m.dependencies));
+                out.push((name, auto, deps));
+            } else if good_name(&name)
+                && let Some(fx_file) = fivem::file(&e.path())
+            {
+                let deps = std::fs::read_to_string(e.path().join(fx_file))
+                    .ok()
+                    .and_then(|t| sixm_script::fivem::Manifest::read(&t).ok())
+                    .map(|m| {
+                        m.list("dependency")
+                            .iter()
+                            .filter(|d| !d.starts_with('/'))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push((name, true, deps));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// `woken`: the database's and the network's.
+    fn run(mut self, rx: mpsc::Receiver<In>, warnings: mpsc::Receiver<u32>, woken: (Woken, Woken)) {
+        let found = self.found_with_deps();
         if found.is_empty() {
             self.say(format!("resources: none in {} (a folder per resource, with a resource.toml or a FiveM fxmanifest.lua)", self.dir.display()));
         }
-        for (name, auto) in found {
-            if auto {
-                let said = self.start(&name);
-                self.say(said);
-            }
+        let (order, cycle_warnings) = start_order(&found);
+        for warning in cycle_warnings {
+            self.say(warning);
         }
-        let mut next_database = 0usize;
+        for name in order {
+            let said = self.start(&name);
+            self.say(said);
+        }
+        // The resource served last by each pump: a busy one can't keep the
+        // later ones' callbacks waiting forever.
+        let (mut last_database, mut last_network) = (None::<String>, None::<String>);
+        let (mut database, mut network) = (Turn::new(woken.0), Turn::new(woken.1));
+        // When the callbacks' turns ended and the rest of the pass began.
+        let mut rest = None::<Instant>;
         loop {
             for id in warnings.try_iter().take(8) {
                 (self.log)(format!("#{id} exceeded a resource queue budget: dropping work"));
             }
-            match rx.recv_timeout(Duration::from_millis(20)) {
+            if let Some(since) = rest.take() {
+                database.passed(since.elapsed());
+                network.passed(since.elapsed());
+            }
+            // Callbacks that wait for their time get it as soon as there is
+            // some, not a whole tick later.
+            let wait = TICK.min(database.wait()).min(network.wait());
+            match rx.recv_timeout(wait) {
                 Ok(i @ In::Settle(_)) => {
                     self.take(i);
                     break;
@@ -1075,27 +1393,51 @@ impl Host {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            let until = Instant::now() + Duration::from_millis(2);
-            // A busy first resource must not keep later callbacks waiting forever.
-            let count = self.running.len();
-            let first = next_database % count.max(1);
-            for (name, resource) in self.running.iter().cycle().skip(first).take(count) {
-                next_database = (next_database % count) + 1;
-                if let Err(error) = resource.db.pump_until(&resource.vm, until) {
-                    (self.log)(format!("[{name}] database callback: {error}"));
+            if let Some(time) = database.time() {
+                let start = Instant::now();
+                let until = start + time;
+                let mut more = false;
+                for (name, resource) in round(&self.running, last_database.as_deref()) {
+                    last_database = Some(name.clone());
+                    match resource.db.pump_until(&resource.vm, until) {
+                        Ok(left) => more |= left,
+                        Err(error) => (self.log)(format!("[{name}] database callback: {error}")),
+                    }
+                    if Instant::now() >= until {
+                        more = true;
+                        break;
+                    }
                 }
-                if Instant::now() >= until {
-                    break;
+                database.took(start.elapsed(), more);
+            }
+            if let Some(time) = network.time() {
+                let start = Instant::now();
+                // All share the time.
+                let order = round(&self.running, last_network.as_deref());
+                let all = order.map(|(name, r)| (name.as_str(), &r.net, &*r.vm));
+                let shared = crate::network::share(all, time);
+                network.took(start.elapsed(), shared.more);
+                // The next turn starts behind whoever ran last.
+                last_network = shared.last.or(last_network);
+                for (name, line) in shared.lines {
+                    (self.log)(format!("[{name}] {line}"));
                 }
             }
+            rest = Some(Instant::now());
             for (name, r) in &self.running {
                 for e in r.vm.tick() {
                     (self.log)(format!("[{name}] error: {e}"));
                 }
+                let mut load = r.load.get();
+                load.sample(&r.vm);
+                r.load.set(load);
             }
             self.do_later();
+            self.joins.borrow_mut().sweep();
             self.send_player_data();
             self.sample_places();
+            self.sample_seats();
+            self.sample_objects();
             self.projection.tick(&self.handle,&self.world);
             self.doors.borrow_mut().send(&self.handle, None);
         }
@@ -1103,15 +1445,27 @@ impl Host {
 
     fn take(&mut self, i: In) {
         match i {
-            In::Joined(p) => {
+            In::Joined(p, attempt) => {
                 self.doors.borrow_mut().send(&self.handle, Some(p.id));
                 // What is waiting goes first: the snapshot is the latest, and the
                 // joiner hears nothing older after it.
                 self.send_player_data();
                 let snapshot = self.player_data.borrow_mut().joined(p.id, &p.key);
                 self.send(snapshot);
-                let player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
+                let mut player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
+                // The join `player_connecting` was asked about, as `p.join` there.
+                let attempt = attempt.filter(|&n| self.joins.borrow_mut().ended(n));
+                if let (Some(n), Json::Object(o)) = (attempt, &mut player) {
+                    o.insert("join".into(), Json::from(n));
+                }
                 self.fire_all("player_joined", &[player]);
+            }
+            In::Wake => {}
+            In::ConnectEnded(n) => {
+                // Only for a join the scripts were asked about.
+                if self.joins.borrow_mut().ended(n) {
+                    self.fire_all("player_connecting_failed", &[Json::from(n)]);
+                }
             }
             In::Settle(done) => {
                 // Stop callbacks can still submit their final saves. Only then
@@ -1119,6 +1473,7 @@ impl Host {
                 for resource in self.running.values() {
                     resource.vm.fire("resource_stopping", &[]);
                     resource.db.stop();
+                    resource.net.stop();
                 }
                 self.db.settle(done);
             }
@@ -1130,6 +1485,7 @@ impl Host {
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
                 self.limits.borrow_mut().left(p.id);
+                self.seats.left(p.id);
             }
             In::Died { player, killer, weapon } => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
@@ -1298,6 +1654,7 @@ impl Host {
             In::Impact { from, impact, verdict, .. } => {
                 let _ = verdict.send(self.impact(from, &impact));
             }
+            In::Connecting { who, verdict, .. } => self.connecting(who, verdict),
         }
         self.do_later();
     }
@@ -1395,6 +1752,37 @@ impl Host {
         })
     }
 
+    /// Asks the resources about a joining player (`player_connecting`): the
+    /// first `return false, why` refuses them; `connecting.hold` makes them
+    /// wait for that resource's `connecting.done`.
+    fn connecting(&self, who: Joining, verdict: connecting::Verdict) {
+        // The game stopped waiting while this was queued: nobody to ask for.
+        if verdict.is_closed() {
+            return;
+        }
+        let n = who.attempt;
+        if !self.joins.borrow_mut().open(n, verdict) {
+            return;
+        }
+        let p = serde_json::json!({ "join": n, "name": who.name, "key": who.key, "fluxer": who.fluxer });
+        let mut refused = None;
+        for (rname, r) in &self.running {
+            if !r.vm.handles("player_connecting") {
+                continue;
+            }
+            let (why, errors) = r.vm.refusal("player_connecting", std::slice::from_ref(&p));
+            for e in errors {
+                (self.log)(format!("[{rname}] error: {e}"));
+            }
+            if let Some(why) = why {
+                (self.log)(format!("[{rname}] refused {:?} joining", refusal_text(&who.name, 32)));
+                refused = Some(why);
+                break;
+            }
+        }
+        self.joins.borrow_mut().asked(n, refused);
+    }
+
     fn fire_all(&self, event: &str, args: &[Json]) {
         for (name, r) in &self.running {
             for e in r.vm.fire(event, args) {
@@ -1449,6 +1837,8 @@ impl Host {
                         "running": r.is_some(),
                         "version": r.map_or("", |r| r.manifest.version.as_str()),
                         "kib": r.map(|r| r.vm.memory() / 1024),
+                        // Script time per second, in microseconds: null until measured.
+                        "script_us_per_s": r.and_then(|r| r.load.get().per_second()).map(|d| d.as_micros() as u64),
                     })
                 }).collect();
                 serde_json::json!({"sixm_status": 1, "resources": resources}).to_string()
@@ -1459,10 +1849,11 @@ impl Host {
                     .iter()
                     .map(|(name, auto)| match self.running.get(name) {
                         Some(r) => format!(
-                            "  {name} {}: running{}, {} KiB{}, {}",
+                            "  {name} {}: running{}, {} KiB{}{}, {}",
                             r.manifest.version,
                             if r.has_client { ", sent to players" } else { "" },
                             r.vm.memory() / 1024,
+                            r.load.get().per_second().map_or(String::new(), |d| format!(", scripts {:.1} ms/s", d.as_secs_f64() * 1e3)),
                             if r.manifest.description.is_empty() { String::new() } else { format!(" ({})", r.manifest.description) },
                             r.lease.report()
                         ),
@@ -1494,6 +1885,7 @@ impl Host {
     fn stop(&mut self, name: &str) -> String {
         match self.running.remove(name) {
             Some(r) => {
+                names::release(name);
                 self.handle.streams().remove(name);
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
                 // Not called from here on, not even by its own stopping.
@@ -1502,7 +1894,10 @@ impl Host {
                 r.vm.fire("resource_stopping", &[]);
                 // After its last callback, which may still set a limit.
                 self.limits.borrow_mut().stopped(r.owner);
+                // Nobody waits on a resource that is gone.
+                self.joins.borrow_mut().stopped(name);
                 r.db.stop();
+                r.net.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
                 }
@@ -1544,7 +1939,11 @@ impl Host {
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
-            let bundle = client_bundle(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
+            let mut model_warnings = Vec::new();
+            let (bundle, picks, large_models) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public(), &mut model_warnings)?;
+            for warning in model_warnings {
+                self.say(format!("[{name}] warning: {warning}"));
+            }
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             vm.join(&self.calls);
@@ -1554,6 +1953,7 @@ impl Host {
             maps::bind(&vm, &manifest, &bundle.files)?;
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
+            let net = self.net.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
             if name == "weapons" {
                 vm.set("weapon_list", read(&dir, "weapons.txt")?)?;
@@ -1564,7 +1964,7 @@ impl Host {
                     later.borrow_mut().push(Later::Others(me.clone(), event, to_json(lua, args)?));
                     Ok(())
                 })?;
-                fivem::files_api(&vm, &dir)?;
+                fivem::files_api(&vm, &dir, name, &self.calls)?;
                 vm.fivem_kvp(dir.join("kvp.json"))?;
                 let mut info = fx.said.info("server");
                 info.convars = self.convars.all();
@@ -1572,7 +1972,7 @@ impl Host {
                 vm.load("mysql", include_str!("mysql.luau"))?;
                 let mut sources = Vec::new();
                 for path in &manifest.server_scripts {
-                    let source = read(&dir, path)?;
+                    let source = read_script(&dir, path, false)?;
                     vm.load_fivem(path, &source).map_err(|e| format!("{path}: {e}"))?;
                     sources.push(source);
                 }
@@ -1593,15 +1993,19 @@ impl Host {
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
-                let legacy = legacy_bundle(&bundle, &manifest);
-                self.handle.start_resource_with_legacy(bundle, legacy);
+                let legacy = legacy_bundle(&bundle, &manifest, !picks.is_empty());
+                let keyless = keyless_bundle(&bundle, &manifest);
+                self.handle.start_resource_for_packs(bundle, legacy, keyless, large_models);
             }
             Ok(Running {
                 db,
+                net,
                 lease,
+                load: std::cell::Cell::new(sixm_script::Load::new(&vm)),
                 vm: std::rc::Rc::new(vm),
                 manifest,
                 has_client,
+                picks,
                 _cars: cars,
                 owner,
             })
@@ -1617,6 +2021,7 @@ impl Host {
                     // After its last callback, which may still set a limit.
                     self.limits.borrow_mut().stopped(old.owner);
                     old.db.stop();
+                    old.net.stop();
                 }
                 if had_client && !r.has_client {
                     self.handle.stop_resource(name);
@@ -1629,6 +2034,10 @@ impl Host {
                     r.manifest.client_scripts.len()
                 );
                 r.db.activate();
+                names::commit(name, &r.picks);
+                for (model, key) in names::given(name) {
+                    self.say(format!("[{name}] model {model:?} is on donor {key:#018x}"));
+                }
                 self.running.insert(name.to_owned(), r);
                 // Only now: a resource that failed to start was never callable.
                 self.calls.publish(&self.running[name].vm);
@@ -1661,6 +2070,27 @@ impl Host {
     /// The server's functions for a resource's scripts.
     fn api(&self, vm: &Vm, instance: Arc<()>, owner: u64) -> Result<(), String> {
         doors::bind(vm, self.doors.clone(), self.handle.world().empty_world)?;
+        {
+            // The join number: `p.join` of `player_connecting`, or that table.
+            fn join_of(v: &Value) -> mlua::Result<u32> {
+                let n = match v {
+                    Value::Table(t) => t.raw_get::<Value>("join")?,
+                    other => other.clone(),
+                };
+                match n {
+                    Value::Integer(n) => u32::try_from(n).ok(),
+                    Value::Number(n) if n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&n) => Some(n as u32),
+                    _ => None,
+                }
+                .ok_or_else(|| mlua::Error::runtime("a joining player (from player_connecting) is needed"))
+            }
+            let (joins, me) = (self.joins.clone(), vm.name().to_owned());
+            vm.function("connecting", "hold", move |_, p: Value| Ok(joins.borrow_mut().hold(join_of(&p)?, &me)))?;
+            let (joins, me) = (self.joins.clone(), vm.name().to_owned());
+            vm.function("connecting", "done", move |_, (p, why): (Value, Option<String>)| {
+                Ok(joins.borrow_mut().done(join_of(&p)?, &me, why))
+            })?;
+        }
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
             vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {
@@ -1741,7 +2171,9 @@ impl Host {
             let list: Vec<Json> = h.players().iter().map(|p| {
                 let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
                 with_weapon(&mut j, h.weapon(p.id));
+                with_motion(&mut j, h.motion(p.id));
                 with_ping(&mut j, h.ping(p.id));
+                with_online(&mut j, h.online(p.id));
                 j
             }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
@@ -1778,7 +2210,9 @@ impl Host {
             Some((p, pos)) => {
                 let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
                 with_weapon(&mut j, h.weapon(id));
+                with_motion(&mut j, h.motion(id));
                 with_ping(&mut j, h.ping(id));
+                with_online(&mut j, h.online(id));
                 sixm_script::to_lua(lua, &j)
             }
             None => Ok(Value::Nil),
@@ -1874,6 +2308,11 @@ impl Host {
         vm.function("", "objects", move |lua, ()| {
             let list: Vec<Json> = h.objects().iter().map(object_json).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
+        })?;
+        let h = self.handle.clone();
+        vm.function("", "object", move |lua, id: u32| match h.object(id) {
+            Some(o) => sixm_script::to_lua(lua, &object_json(&o)),
+            None => Ok(Value::Nil),
         })?;
         let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
@@ -2141,10 +2580,18 @@ fn parse_wanted_level(value: &Value) -> Option<u8> {
         .then_some(n as u8)
 }
 
+fn store_bytes(all: &serde_json::Map<String, Json>) -> mlua::Result<Vec<u8>> {
+    const MOST: usize = 4 * 1024 * 1024;
+    let text = serde_json::to_vec(all).map_err(|e| mlua::Error::runtime(e.to_string()))?;
+    if text.len() > MOST {
+        return Err(mlua::Error::runtime("the store is full"));
+    }
+    Ok(text)
+}
+
 /// What a resource keeps between runs: `store.get(key)` and
 /// `store.set(key, value)` (nil removes), in `store.json` in its folder.
 fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
-    const MOST: usize = 4 * 1024 * 1024;
     let all: serde_json::Map<String, Json> = match crate::store::read(&file) {
         // A file that can't be read is not written over.
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("store.json: {e}"))?,
@@ -2157,21 +2604,29 @@ fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
         Some(v) => sixm_script::to_lua(lua, v),
         None => Ok(Value::Nil),
     })?;
-    vm.function("store", "set", move |lua, (key, value): (String, Variadic<Value>)| {
-        let value = to_json(lua, value)?.into_iter().next().unwrap_or(Json::Null);
+    let set = move |lua: &Lua, (key, value): (String, Variadic<Value>)| {
+        let value = to_json(lua, value)?
+            .into_iter()
+            .next()
+            .unwrap_or(Json::Null);
         let mut all = all.borrow_mut();
-        if value.is_null() {
-            all.remove(&key);
+        let before = if value.is_null() {
+            all.remove(&key)
         } else {
-            all.insert(key, value);
-        }
-        let text = serde_json::to_vec(&*all).map_err(|e| mlua::Error::runtime(e.to_string()))?;
-        if text.len() > MOST {
-            return Err(mlua::Error::runtime("the store is full"));
-        }
+            all.insert(key.clone(), value)
+        };
+        // A rejected edit must not appear in reads or in the next save.
+        let text = store_bytes(&all).inspect_err(|_| {
+            if let Some(old) = before {
+                all.insert(key, old);
+            } else {
+                all.remove(&key);
+            }
+        })?;
+        // An error here is from an earlier write. This one is already queued.
         crate::store::write(&file, text).map_err(|e| mlua::Error::runtime(format!("store.json: {e}")))
-    })?;
-    Ok(())
+    };
+    vm.function("store", "set", set)
 }
 
 /// A shared object for `objects()`. The model is text: a Lua number can't
@@ -2218,6 +2673,28 @@ fn with_ping(player: &mut Json, ping: Option<u32>) {
     }
 }
 
+/// `online`: whole seconds since the player was let in. Only `player` and
+/// `players` carry it.
+fn with_online(player: &mut Json, online: Option<std::time::Duration>) {
+    if let Some(d) = online {
+        player["online"] = Json::from(d.as_secs());
+    }
+}
+
+/// `heading` (degrees, 0 to 360) and `velocity` `{x, y, z}` (m/s): which way
+/// the player faces and how fast they move, their vehicle's in one, as their
+/// last state said. Absent before any. Only `player` and `players` carry them.
+fn with_motion(player: &mut Json, motion: Option<(f32, [f32; 3])>) {
+    if let Some((heading, [x, y, z])) = motion {
+        if heading.is_finite() {
+            player["heading"] = Json::from(f64::from(heading.rem_euclid(360.0)));
+        }
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            player["velocity"] = serde_json::json!({"x": x, "y": y, "z": z});
+        }
+    }
+}
+
 /// `weapon`: the hash of what the player's last state said they hold, as hex
 /// like the weapons resource's names. Their game's claim; absent when none is
 /// known. Only `player` and `players` carry it, as with `car`.
@@ -2227,8 +2704,121 @@ fn with_weapon(player: &mut Json, weapon: Option<u64>) {
     }
 }
 
+/// Every entry once, from the one after `after` (which need not be there
+/// any more) round to it.
+/// The resources' thread looks around this often when nothing wakes it.
+const TICK: Duration = Duration::from_millis(20);
+
+/// Set while the resources' thread knows that something is ready for a
+/// script and has not looked yet. However many answers come meanwhile,
+/// one message wakes it.
+#[derive(Clone, Default)]
+struct Woken(Arc<AtomicBool>);
+
+impl Woken {
+    fn waker(&self, tx: &mpsc::Sender<In>) -> impl Fn() + Send + Sync + use<> {
+        let (woken, tx) = (self.0.clone(), tx.clone());
+        move || {
+            if !woken.swap(true, Ordering::AcqRel) {
+                let _ = tx.send(In::Wake);
+            }
+        }
+    }
+}
+
+/// The time one kind of callback (the database's answers, or the
+/// network's) may take of the resources' thread. Only time limits them: as
+/// many run as fit. They may take [`Turn::MOST`] at once, and it comes back
+/// at one part in [`Turn::ONE_IN`] of the time that passes: 2 ms in every
+/// 20 ms. A pass of the thread that was made for them counts as theirs
+/// too, all of it, so answers that come one by one and wake the thread
+/// each time cannot make it spin: past a tenth of its time they are taken
+/// together. Players' events, timers and what goes to the games keep the
+/// rest.
+struct Turn {
+    left: Duration,
+    /// When `left` was last counted up.
+    at: Instant,
+    /// Callbacks wait for more time.
+    more: bool,
+    /// This pass is theirs: something was ready, or was waiting.
+    theirs: bool,
+    woken: Woken,
+}
+
+impl Turn {
+    const MOST: Duration = Duration::from_millis(2);
+    /// Less than this is not worth a turn.
+    const LEAST: Duration = Duration::from_micros(250);
+    const ONE_IN: u32 = 10;
+
+    fn new(woken: Woken) -> Turn {
+        Turn { left: Turn::MOST, at: Instant::now(), more: false, theirs: false, woken }
+    }
+
+    /// The time the callbacks may take now, if it is worth a turn.
+    fn time(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        self.left = (self.left + (now - self.at) / Turn::ONE_IN).min(Turn::MOST);
+        self.at = now;
+        if self.left < Turn::LEAST {
+            // `woken` stays as it is: once set, nothing wakes the thread
+            // for this kind until it has time again.
+            self.more |= self.woken.0.load(Ordering::Acquire);
+            return None;
+        }
+        // From here on, what gets ready wakes the thread again.
+        self.theirs = self.woken.0.swap(false, Ordering::AcqRel) || self.more;
+        Some(self.left)
+    }
+
+    /// They took `time`; `more` if that ended it and some may still wait.
+    fn took(&mut self, time: Duration, more: bool) {
+        self.left = self.left.saturating_sub(time);
+        self.more = more;
+    }
+
+    /// The rest of the pass took `time`.
+    fn passed(&mut self, time: Duration) {
+        if std::mem::take(&mut self.theirs) {
+            self.left = self.left.saturating_sub(time);
+        }
+    }
+
+    /// How long until callbacks that wait have time again; a tick if none
+    /// waits.
+    fn wait(&self) -> Duration {
+        if self.more {
+            Turn::LEAST.saturating_sub(self.left) * Turn::ONE_IN
+        } else {
+            TICK
+        }
+    }
+}
+
+fn round<'a, V>(
+    running: &'a BTreeMap<String, V>,
+    after: Option<&str>,
+) -> impl Iterator<Item = (&'a String, &'a V)> + use<'a, V> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let (later, earlier) = match after {
+        Some(a) => (
+            running.range::<str, _>((Excluded(a), Unbounded)),
+            running.range::<str, _>((Unbounded, Included(a))),
+        ),
+        None => (
+            running.range::<str, _>((Unbounded, Unbounded)),
+            running.range::<str, _>((Unbounded, Excluded(""))),
+        ),
+    };
+    later.chain(earlier)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod store_tests;
 
 #[cfg(test)]
 pub(crate) fn database_fixture(dir: &Path) -> Result<Vec<String>, String> {
@@ -2262,6 +2852,136 @@ mod wanted_tests {
         .unwrap();
         std::fs::write(dir.join("server.luau"), script).unwrap();
         TempDir(root)
+    }
+
+    /// A resource that asks twenty times, each time from the callback of
+    /// the answer before, and says how long all of it took.
+    fn chain(tag: &str, ask: &str) -> f64 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let script = format!(
+            "local PORT, n, t0 = {port}, 0, now()
+            local function step()
+                n = n + 1
+                if n > 20 then print('CHAIN:' .. (now() - t0)) return end
+                {ask}
+            end
+            step()"
+        );
+        let root = temp_resource(tag, &script);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut asked = [0; 1024];
+                let _ = stream.read(&mut asked);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_sink = logs.clone();
+        let dir = root.0.join("resources");
+        let net = crate::network::Settings {
+            allow: vec![format!("127.0.0.1:{port}")],
+            local_per_second: 1000,
+            ..Default::default()
+        };
+        let resources = Resources::configured(
+            crate::database::Engine::new(dir.join("../data"), Default::default()),
+            crate::network::Engine::new(Some(net)).unwrap(),
+            &server,
+            dir,
+            Admins::default(),
+            Default::default(),
+            false,
+            move |line| log_sink.lock().unwrap().push(line),
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        let took = loop {
+            let said = logs.lock().unwrap().iter().find_map(|l| {
+                l.split_once("CHAIN:").map(|(_, t)| t.trim().parse::<f64>().unwrap())
+            });
+            if let Some(took) = said {
+                break took;
+            }
+            assert!(Instant::now() < until, "{:?}", logs.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(resources.settle(Duration::from_secs(2)));
+        drop((resources, server));
+        took
+    }
+
+    #[test]
+    fn callbacks_get_a_tenth_of_the_time_and_a_flood_wakes_the_thread_once() {
+        let (tx, rx) = mpsc::channel();
+        let woken = Woken::default();
+        let wake = woken.waker(&tx);
+        let flood = || (0..1000).for_each(|_| wake());
+        let mut turn = Turn::new(woken);
+        // However many are ready, one message wakes the thread.
+        flood();
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(turn.wait(), TICK);
+        // It looks, with all its time. The callbacks take little, but the
+        // pass was made for them: the rest of it is theirs too.
+        let time = turn.time().unwrap();
+        assert!(time > Turn::MOST - Turn::LEAST && time <= Turn::MOST, "{time:?}");
+        turn.took(Duration::from_micros(100), false);
+        turn.passed(Duration::from_micros(400));
+        let left = turn.left;
+        assert!(left <= Turn::MOST - Duration::from_micros(500), "{left:?}");
+        // A pass for something else is not: a player's event, a tick.
+        assert!(turn.time().is_some());
+        turn.took(Duration::ZERO, false);
+        turn.passed(Duration::from_micros(400));
+        assert!(turn.left >= left, "{:?}", turn.left);
+        // They use their time up.
+        let time = turn.time().unwrap();
+        turn.took(time, true);
+        // What gets ready now wakes the thread again, once. It has no time
+        // for it:
+        flood();
+        assert_eq!(rx.try_iter().count(), 1);
+        assert!(turn.time().is_none());
+        // so nothing wakes it for more until it had some: it sleeps, and for
+        // no longer than it takes to earn the least worth a turn.
+        flood();
+        assert_eq!(rx.try_iter().count(), 0);
+        let wait = turn.wait();
+        assert!(!wait.is_zero() && wait <= Turn::LEAST * Turn::ONE_IN, "{wait:?}");
+        std::thread::sleep(wait);
+        let time = turn.time().unwrap();
+        assert!(time >= Turn::LEAST && time < Turn::MOST, "{time:?}");
+        flood();
+        assert_eq!(rx.try_iter().count(), 1);
+        // Nothing left to run: back to the tick.
+        turn.took(Duration::ZERO, false);
+        assert_eq!(turn.wait(), TICK);
+    }
+
+    // Without being woken, each answer waits for the next tick: twenty of
+    // them take 0.4 s.
+    #[test]
+    fn a_reply_wakes_the_thread_for_its_callback() {
+        let took = chain(
+            "wake-http",
+            "http.request('http://127.0.0.1:' .. PORT .. '/', step)",
+        );
+        assert!(took < 0.3, "twenty requests, one after another: {took} s");
+    }
+
+    #[test]
+    fn a_database_answer_wakes_the_thread_for_its_callback() {
+        let took = chain("wake-db", "db.scalar('SELECT 1', step)");
+        assert!(took < 0.3, "twenty queries, one after another: {took} s");
     }
 
     #[test]
@@ -2585,6 +3305,8 @@ end)
             tx,
             player_queue,
             pending_wanted: Mutex::default(),
+            connecting: Default::default(),
+            admitted: Default::default(),
         };
         let p1 = PlayerInfo {
             id: 1,
@@ -2709,6 +3431,8 @@ end)
             tx: tx.clone(),
             player_queue: player_queue.clone(),
             pending_wanted: Mutex::default(),
+            connecting: Default::default(),
+            admitted: Default::default(),
         }));
         let handle = server.handle();
         let dir = root.0.join("resources");
@@ -2717,6 +3441,7 @@ end)
             .spawn(move || {
                 Host::new(
                     crate::database::Engine::new(dir.join("../data"), Default::default()),
+                    Default::default(),
                     handle,
                     dir,
                     Admins::default(),
@@ -2724,7 +3449,7 @@ end)
                     false,
                     Box::new(move |line| log_sink.lock().unwrap().push(line)),
                 )
-                .run(rx, warnings)
+                .run(rx, warnings, Default::default())
             })
             .expect("test resources thread");
         let resources = Resources { tx };

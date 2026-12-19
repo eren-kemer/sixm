@@ -61,7 +61,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Commands | `register_command`, admins only with `restricted = true` | `register_command` |
 | Cars | `spawn_car`, `remove_object` | |
 | Places | `set_zone` (a separate copy of the world) | `teleport.to`, `ped.face`, `ped.set` (hold still, hurt-proof, walking pace) |
-| Looks | | `skin.set`, `skin.reset`, `skin.preset` |
+| Looks | | `skin.set`, `skin.make`, `skin.reset`, `skin.preset` |
 | Ammo | | `ammo.count`, `ammo.fill`: weapons arrive as the game gives them; the server decides when ammo comes |
 | Map parts | | `map.load`, `map.unload`, `map.loaded` |
 | Screen and keys | | `ui.show`, `ui.notify`, `input`, `screen.fade`, `screen.effect`, `screen.filter` |
@@ -70,6 +70,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | The game's phone | | apps of your own in it: [phone](game-phone.md) |
 | World textures | | `texture.replace`, `texture.clear`: your picture on a sign, for one player; [known textures](textures.md) |
 | Saved data | `store.get`, `store.set` | |
+| Web services | `http.request`, `ws.connect`, only to hosts the owner allows: [network](network.md) | |
 | Fights | the `impact` event; return `false` to cancel a hit | |
 
 Not there yet: setting health, changing clothes, markers on
@@ -88,6 +89,15 @@ the map, and making people or props.
 - Scripts, pages and pictures a player downloads can be 6 MiB a resource, with maps and models on top up to 24 MiB in all.
 - `spawn_car` needs the model's hash, 64 bits in hex. The built-in
   [`car`](../../apps/sixm-server/resources/car/server.luau) resource has a list to start from.
+- **A table with no entries is sent as `{}`, not `[]`.** Luau has one empty
+  table, so a list that happens to be empty arrives in JSON as an object
+  (`{ slots = 3, chars = {} }` becomes `{"chars":{},"slots":3}`). A page that
+  then calls `.findIndex`, `.map`, `.forEach` or `.length` on it stops with a
+  JavaScript error and nothing shows. Guard what you read:
+  `const chars = Array.isArray(data.chars) ? data.chars : [];` — the bundled
+  pages do this (`chat/ui/chat.js`, `peds/ui/menu.js`, `roster/ui/roster.js`).
+  A table whose keys are 1, 2, 3 in order is still an array, even with one
+  entry; `json.encode({})` prints `{}` if you want to check.
 
 ## When it doesn't work
 

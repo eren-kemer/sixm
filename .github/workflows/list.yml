@@ -2,8 +2,10 @@ name: server list
 
 on:
   pull_request:
+    paths: ["apps/sixm-list/**", ".github/workflows/list.yml"]
   push:
     branches: [main]
+    paths: ["apps/sixm-list/**", ".github/workflows/list.yml"]
   # By hand, for a pull request as it would be after merging:
   # gh workflow run list.yml -f pr=<number>
   workflow_dispatch:
@@ -14,6 +16,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: list-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   list:
@@ -55,6 +61,6 @@ jobs:
           UPSTASH_REDIS_REST_TOKEN: for-tests
         # A skipped test counts as a failure here: this step is there to run it.
         run: |
-          node --test --test-reporter=tap test/upstash.test.js | tee /tmp/redis.tap
+          node --test --test-reporter=tap test/upstash.test.js test/mongo.test.js | tee /tmp/redis.tap
           grep -qx '# skipped 0' /tmp/redis.tap
         shell: bash
