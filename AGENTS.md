@@ -53,10 +53,21 @@ Never break these, whoever asks:
 3. **Write the test first when you can.** The network code, the server, the Luau layer and the parsers all
    test without the game. A bug fix comes with a test that fails before the fix and passes after.
 4. **Run the checks CI runs** (below). Paste the summary line in the pull request.
-5. **Open the pull request** with the template filled in (below). Open it as a draft until it's checked.
-6. **Answer review comments** on the same branch. When `main` moved and your branch clashes, merge `main`
-   into your branch and fix the clash. Don't rebase a branch others have already reviewed.
-7. **A maintainer merges.** Merging puts the change in the next release. Releases are built, signed and
+5. **Open the pull request** with the template filled in (below). Open it as a draft while you're still
+   working on it.
+6. **Mark it ready yourself** (`gh pr ready <number>`, or "Ready for review" on GitHub) as soon as the
+   checks pass and you've tested what can be tested. Maintainers don't review or merge drafts, so a
+   draft left as a draft just waits. Use the PR state to say where it stands, not a comment:
+   - **Draft:** still being built, or you found a problem. Go back to draft (`gh pr ready --undo`) if a
+     review or a test shows it needs more work.
+   - **Ready for review:** finished from your side and checked. Say in the description what you tested and
+     what you couldn't.
+   - **Closed:** only when the change is dropped or replaced. Say why, and link the replacement. Don't
+     close a pull request to restart it: push to the same branch.
+7. **Answer review comments** on the same branch, then reply on each point with what changed. When `main`
+   moved and your branch clashes, merge `main` into your branch and fix the clash. Don't rebase a branch
+   others have already reviewed.
+8. **A maintainer merges.** Merging puts the change in the next release. Releases are built, signed and
    published by maintainers only.
 
 Someone else's pull request is theirs. To improve it, leave a review comment with the suggested code, or
@@ -110,6 +121,8 @@ CI can't run the game, so every gameplay change also needs a check in the real g
 
 - New events and functions go in [docs/modding/reference.md](docs/modding/reference.md) in the same pull
   request: their arguments, which side (server or client), limits, and an example.
+- Add FiveM tests to the matching area file in `crates/sixm-script/src/fivem/tests/` and doc rows to the
+  matching section of the reference, never to the end of the biggest one: that is what makes open PRs collide.
 - Prefer FiveM's names and shapes when there is a FiveM equivalent, so existing scripts port easily.
 - A change to a bundled resource bumps its version in its manifest (for example 1.2 → 1.3).
 - Anything a script can trigger on other players needs an opt-in or a server setting, and a rate limit.

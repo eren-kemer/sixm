@@ -21,9 +21,6 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("voice/resource.toml", include_str!("../resources/voice/resource.toml")),
     ("voice/server.luau", include_str!("../resources/voice/server.luau")),
     ("voice/client.luau", include_str!("../resources/voice/client.luau")),
-    ("voice/ui/index.html", include_str!("../resources/voice/ui/index.html")),
-    ("voice/ui/voicemap.css", include_str!("../resources/voice/ui/voicemap.css")),
-    ("voice/ui/voicemap.js", include_str!("../resources/voice/ui/voicemap.js")),
     ("weapons/resource.toml", include_str!("../resources/weapons/resource.toml")),
     ("weapons/server.luau", include_str!("../resources/weapons/server.luau")),
     ("weapons/client.luau", include_str!("../resources/weapons/client.luau")),
@@ -146,6 +143,26 @@ pub enum OldBuilds {
     Refuse,
 }
 
+fn deserialize_max_wanted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let value = i64::deserialize(d)?;
+    if (0..=i64::from(larp_net::MAX_WANTED_LEVEL)).contains(&value) {
+        Ok(Some(value as u8))
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "max_wanted: expected an integer from 0 to {}",
+            larp_net::MAX_WANTED_LEVEL,
+        )))
+    }
+}
+
+fn deserialize_map_marks_per_resource<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    let most = larp_net::proto::MAP_MARKS_TOTAL;
+    match u16::try_from(i64::deserialize(d)?) {
+        Ok(n) if (1..=most).contains(&n) => Ok(Some(n)),
+        _ => Err(serde::de::Error::custom(format!("map_marks_per_resource: expected an integer from 1 to {most}"))),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Anticheat {
     #[default]
@@ -192,6 +209,9 @@ impl<'de> serde::Deserialize<'de> for Anticheat {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)] pub database: crate::database::Settings,
+    /// `[network]`: the hosts server scripts may reach. Without it, none.
+    #[serde(default)]
+    network: Option<crate::network::Settings>,
     who: Option<Who>,
     open_port: Option<bool>,
     introduce: Option<bool>,
@@ -210,11 +230,16 @@ pub struct Config {
     nameplates: Option<bool>,
     cops: Option<bool>,
     empty_world_parts: Option<EmptyWorldParts>,
+    hide_cash: Option<bool>,
     wanted: Option<bool>,
     idle_heartbeat: Option<bool>,
     compact_voice: Option<bool>,
     traffic: Option<larp_net::proto::Density>,
     people: Option<larp_net::proto::Density>,
+    #[serde(default, deserialize_with = "deserialize_max_wanted")]
+    max_wanted: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_map_marks_per_resource")]
+    map_marks_per_resource: Option<u16>,
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
@@ -396,6 +421,9 @@ struct EmptyWorldParts {
     unlimited_stamina: Option<bool>,
     disable_focus: Option<bool>,
     unlock_doors: Option<bool>,
+    block_atms: Option<bool>,
+    block_rentals: Option<bool>,
+    block_car_storage: Option<bool>,
 }
 
 impl EmptyWorldParts {
@@ -413,6 +441,9 @@ impl EmptyWorldParts {
             (self.unlimited_stamina, P::UNLIMITED_STAMINA),
             (self.disable_focus, P::DISABLE_FOCUS),
             (self.unlock_doors, P::UNLOCK_DOORS),
+            (self.block_atms, P::BLOCK_ATMS),
+            (self.block_rentals, P::BLOCK_RENTALS),
+            (self.block_car_storage, P::BLOCK_CAR_STORAGE),
         ] {
             if on == Some(false) {
                 bits &= !part;
@@ -445,6 +476,14 @@ impl Config {
     }
 
     /// `[discord] app` checked: a Discord application ID (digits) or none.
+    /// `[network]`, its entries and limits checked: an error stops the start.
+    pub fn network(&self) -> Result<Option<crate::network::Settings>, String> {
+        if let Some(n) = &self.network {
+            n.policy()?;
+        }
+        Ok(self.network.clone())
+    }
+
     pub fn discord(&self) -> Result<Option<u64>, String> {
         let Some(app) = self.discord.app.as_deref().map(str::trim) else {
             return Ok(None);
@@ -622,6 +661,8 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     }
     take!(introduce);
     take!(key);
+    take!(max_wanted);
+    take!(map_marks_per_resource);
     if let Some(w) = c.weather
         && !flag("weather")
     {
@@ -638,6 +679,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("no_nameplates")
     {
         args.no_nameplates = !v;
+    }
+    if let Some(v) = c.hide_cash
+        && !flag("hide_cash")
+    {
+        args.hide_cash = v;
     }
     if let Some(v) = c.cops
         && !flag("no_cops")
@@ -928,6 +974,27 @@ mod tests {
         assert!(!bits.has(P::BLOCK_WEAPON_WHEEL) && !bits.has(P::HIDE_MAP_ICONS));
         assert!(bits.has(P::HIDE_CASH) && bits.has(P::HIDE_MAP_TABS) && bits.has(P::UNLIMITED_STAMINA));
         assert!(toml::from_str::<Config>("[empty_world_parts]\nhide_money = false\n").is_err(), "a misspelt part is refused");
+        // The stock ATMs, rentals and trunk storage are parts too, on unless set off.
+        assert!(bits.has(P::BLOCK_ATMS) && bits.has(P::BLOCK_RENTALS) && bits.has(P::BLOCK_CAR_STORAGE));
+        let c: Config = toml::from_str("[empty_world_parts]\nblock_atms = false\nblock_car_storage = false\n").unwrap();
+        let bits = c.empty_world_parts.unwrap().bits();
+        assert!(!bits.has(P::BLOCK_ATMS) && !bits.has(P::BLOCK_CAR_STORAGE) && bits.has(P::BLOCK_RENTALS));
+    }
+
+    #[test]
+    fn game_cash_can_be_hidden_without_an_empty_world() {
+        let hidden = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.hide_cash
+        };
+        let server = ["sixm-server"];
+        assert!(!hidden(&server, ""), "servers keep the game's money shown");
+        assert!(!hidden(&server, TEMPLATE));
+        assert!(hidden(&server, "hide_cash = true"));
+        assert!(!hidden(&server, "hide_cash = false"));
+        assert!(hidden(&["sixm-server", "--hide-cash"], "hide_cash = false"), "the flag wins");
+        assert!(!hidden(&server, "empty_world = true"), "the empty-world part is separate");
     }
 
     #[test]
@@ -1128,6 +1195,88 @@ mod tests {
         let (mut args, flags) = parse(&["sixm-server", "--traffic", "0.25"]);
         apply(&mut args, &flags, toml::from_str("traffic = 1\npeople = 0").unwrap());
         assert_eq!((args.traffic.value(), args.people.value()), (0.25, 0.0));
+    }
+
+    #[test]
+    fn max_wanted_settings_and_overrides() {
+        let (defaults, _) = parse(&["sixm-server"]);
+        assert!(!defaults.no_wanted);
+        assert_eq!(defaults.max_wanted, larp_net::MAX_WANTED_LEVEL);
+
+        let (mut a, m) = parse(&["sixm-server"]);
+        apply(&mut a, &m, toml::from_str(TEMPLATE).unwrap());
+        assert!(!a.no_wanted);
+        assert_eq!(a.max_wanted, larp_net::MAX_WANTED_LEVEL);
+
+        let (mut a, m) = parse(&["sixm-server"]);
+        apply(
+            &mut a,
+            &m,
+            toml::from_str("wanted = true\nmax_wanted = 3\n").unwrap(),
+        );
+        assert!(!a.no_wanted);
+        assert_eq!(a.max_wanted, 3);
+
+        for ok in [0u8, larp_net::MAX_WANTED_LEVEL] {
+            let (mut a, m) = parse(&["sixm-server"]);
+            apply(
+                &mut a,
+                &m,
+                toml::from_str(&format!("max_wanted = {ok}\n")).unwrap(),
+            );
+            assert_eq!(a.max_wanted, ok);
+        }
+
+        let (mut a, m) = parse(&["sixm-server", "--no-wanted", "--max-wanted", "2"]);
+        apply(
+            &mut a,
+            &m,
+            toml::from_str("wanted = true\nmax_wanted = 4\n").unwrap(),
+        );
+        assert!(a.no_wanted);
+        assert_eq!(a.max_wanted, 2);
+
+        for bad in ["7", "-1", "256", "2.5", "true", "'high'"] {
+            assert!(
+                toml::from_str::<Config>(&format!("max_wanted = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            toml::from_str::<Config>("max_wanted = 7")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("0 to 6")
+        );
+        assert!(
+            Args::command()
+                .try_get_matches_from(["sixm-server", "--max-wanted", "7"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn map_marks_per_resource_defaults_to_100_and_server_toml_raises_it() {
+        let each = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.map_marks_per_resource
+        };
+        let server = ["sixm-server"];
+        assert_eq!(each(&server, ""), 100);
+        assert_eq!(each(&server, TEMPLATE), 100, "the template keeps the default");
+        assert_eq!(each(&server, "map_marks_per_resource = 250"), 250);
+        assert_eq!(each(&server, "map_marks_per_resource = 500"), 500);
+        // The command line wins over the file.
+        assert_eq!(each(&["sixm-server", "--map-marks-per-resource", "50"], "map_marks_per_resource = 250"), 50);
+        for bad in ["0", "501", "-1", "70000", "2.5", "true"] {
+            let e = toml::from_str::<Config>(&format!("map_marks_per_resource = {bad}")).err();
+            assert!(e.is_some_and(|e| bad.contains(['.', 't']) || e.to_string().contains("1 to 500")), "{bad}");
+        }
+        for bad in ["0", "501"] {
+            assert!(Args::command().try_get_matches_from(["sixm-server", "--map-marks-per-resource", bad]).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -36,6 +36,14 @@ not access to the server window. Use Ctrl+C to shut down; `stop` is for a resour
 | `admins` | same as `admin` | Alias for all three operations. |
 | `anticheat` | none, `off`, `log`, `on`, or `kick` | Show the current server-side god mode anticheat mode (`off` by default), or change it until restart. `log` emits `ev=anticheat` trigger (`would_kick`) and near-miss lines by player ID without kicking; `kick`/`on` kicks offenders. Admins and resource-exempt players bypass anticheat. |
 
+### Which resource costs what
+
+`resources` shows each running resource's script time as `scripts 1.2 ms/s`:
+how long its scripts ran per second over the last two seconds, events,
+timers and commands together. The server runs every resource's scripts on
+one thread, so the sum of these figures is how busy that thread is: a
+resource at hundreds of ms/s is slowing every other one down.
+
 ### Machine-readable status
 
 For a local supervisor, type `players --json` or `resources --json` in the
@@ -43,7 +51,10 @@ server window. After the usual time prefix, each reply is one JSON object
 with `sixm_status` set to `1` and either a `players` or a `resources` array.
 Player rows contain numeric `id`, `name` and the same short public `key`
 shown by `players`. Resource rows contain `name`, `running`, `version` and
-`kib` (Luau memory in KiB). Stopped resources have an empty version and
+`kib` (Luau memory in KiB) and `script_us_per_s`: the time its scripts
+took per second of real time over the last two seconds, in microseconds
+(1000 is 1 ms a second). It is null for a stopped resource and in a
+resource's first two seconds. Stopped resources have an empty version and
 null memory. Ignore unknown fields. Neither command opens a network port.
 Older builds may reply in plain text. Treat names as untrusted display
 text and short keys as hints, never as proof of identity.
@@ -214,7 +225,7 @@ Stop moderation to disable these commands and other moderation tools.
 | Server command | Arguments | Result |
 | --- | --- | --- |
 | `rules` | [reload] | Show greeting and name filter status, or reread both for future joins. |
-| `world` | none | Clock, rate, weather hash or local mode, ambient state, traffic, people and whether names are shown. |
+| `world` | none | Clock, rate, weather hash or local mode, ambient state, traffic, people, whether names are shown, and wanted AI status. |
 | `time` | `HH:MM` | Set the clock to 00:00–23:59, resetting seconds. |
 | `weather` | none; `cycle`; or optional `instant` followed by a name, `0x` hash or `none` | Report the weather cycle, resume it, or stop it and request a fixed type or local weather. A normal change may wait for the current blend. Use `weather instant rain` for an immediate change. |
 | `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. Off: in free roam the games also share none of their own. |
@@ -222,6 +233,7 @@ Stop moderation to disable these commands and other moderation tools.
 | `cops` | `on` or `off` | Let the game make its own street police in free roam, or not, in every game that knows the setting, until restart. `world` shows it. |
 | `traffic` | `0` to `1` | Change the free roam traffic cap until restart, e.g. `traffic 0.5`. Existing cars stay until the game removes them. |
 | `people` | `0` to `1` | Change the free roam pedestrian cap until restart. `world` shows both settings. `ambient off` overrides both. |
+| `wanted` | none, `on`, `off`, or `max <0-6>` | Show or change wanted AI and maximum wanted level until restart (e.g. `wanted on`, `wanted max 3`, `wanted off`) in updated games that know the setting. Turning it off clears wanted levels in those games. Older games ignore runtime changes and `max`, keeping police on or off as negotiated at join (with up to 6 stars when on). |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |
 | `remove` | decimal object ID | Remove the matching shared object, not a player. Check `objects` first. |
 
@@ -344,11 +356,12 @@ Each kind of teleport can be on for everyone, for admins only, or off:
 | `travel` | `access` at the top of `resources/waypoint/server.luau` | `"all"` (default), `"admin"`, `"off"` | `/tp` alone, to your marker; accepting a `/meet` invitation |
 | `share` | the same | `"all"` (default), `"admin"`, `"off"` | `/meet`, inviting others to your marker |
 | `player` | the same | `"all"` (default), `"admin"`, `"off"` | `/tp <name or #id>`, `/tp @p`, `/tp @r` |
+| `coords` | the same | `"admin"` (default), `"all"`, `"off"` | `/tp x y z` to a place, and `~` for where you are (`/tp ~ ~ ~100`) |
 | `moves` | top of `resources/moderation/server.luau` | `"admin"` (default), `"off"` | admins moving other players: `/tp <who> <to>` and `@a` |
 
-Set all four to `"off"`, then `restart waypoint` and `restart moderation`
+Set all five to `"off"`, then `restart waypoint` and `restart moderation`
 to disable these commands. The server checks travel, sharing and forced
-moves. `player` is a client command setting, not a server admission check;
+moves, and coordinates. `player` is a client command setting, not a server admission check;
 older clients may ignore it. None of these switches controls admin visits
 (`/goto`) or invitations via `/bring`.
 

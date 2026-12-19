@@ -73,6 +73,7 @@ mod restart;
 mod store;
 mod station;
 mod database;
+mod network;
 mod weather;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -139,6 +140,9 @@ struct Args {
     /// `[empty_world_parts]` in server.toml: the parts of an empty world kept on.
     #[arg(skip = larp_net::proto::EmptyParts::ALL)]
     empty_world_parts: larp_net::proto::EmptyParts,
+    /// Hide the game's own cash and bank (BuckMe) on the HUD and the map, empty world or not.
+    #[arg(long)]
+    hide_cash: bool,
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
@@ -157,6 +161,20 @@ struct Args {
     /// Free roam pedestrian cap, from 0 to 1.
     #[arg(long, default_value = "1")]
     people: larp_net::proto::Density,
+    /// Highest wanted level allowed when wanted is enabled, from 0 to 6.
+    #[arg(
+        long,
+        default_value_t = larp_net::MAX_WANTED_LEVEL,
+        value_parser = clap::value_parser!(u8).range(0..=6),
+    )]
+    max_wanted: u8,
+    /// How many of the 500 map marks (`map.marks`) one resource may have, from 1 to 500.
+    #[arg(
+        long,
+        default_value_t = larp_net::proto::MAP_MARKS_EACH,
+        value_parser = clap::value_parser!(u16).range(1..=i64::from(larp_net::proto::MAP_MARKS_TOTAL)),
+    )]
+    map_marks_per_resource: u16,
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
@@ -390,6 +408,7 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
             if let Err(e) = c.admin_tag() { problems.push(e); }
             if let Err(e) = c.discord() { problems.push(e); }
             if let Err(e) = c.convars() { problems.push(e); }
+            if let Err(e) = c.network() { problems.push(e); }
             config::apply(args, given, c);
         }
         Ok(None) => problems.push("missing server settings".into()),
@@ -405,8 +424,9 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
     {
         problems.push(e);
     }
-    if !args.bind.rsplit_once(':' ).is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok()) {
-        problems.push("--bind: expected a host and port".into());
+    // The same reading as the start, so the check and the start agree.
+    if let Err(e) = larp_net::client::resolve(&args.bind) {
+        problems.push(format!("--bind: {e}"));
     }
     if let Err(e) = public_address(args) { problems.push(e); }
     if let Err(e) = fluxer_options(args) { problems.push(e); }
@@ -452,6 +472,27 @@ fn preflight_reports_multiple_problems_without_creating_files() {
     let problems = check_config(&mut args, &matches, &config, None);
     assert!(problems.len() >= 3, "{problems:?}");
     assert!(!root.exists());
+}
+
+#[test]
+fn the_check_takes_a_bind_as_the_start_does() {
+    let bind_problems = |bind: &str| {
+        let matches = Args::command()
+            .try_get_matches_from(["sixm-server", "--check-config", "--bind", bind])
+            .unwrap();
+        let mut args = Args::from_arg_matches(&matches).unwrap();
+        let config = std::env::temp_dir().join("sixm-no-such-config.toml");
+        let problems = check_config(&mut args, &matches, &config, None);
+        problems.into_iter().filter(|p| p.starts_with("--bind")).collect::<Vec<_>>()
+    };
+    // The start takes these (the default port when none is given).
+    for fine in ["0.0.0.0:30120", "0.0.0.0", "127.0.0.1:30121", "[::1]:30120", "[::1]"] {
+        assert!(bind_problems(fine).is_empty(), "{fine}: {:?}", bind_problems(fine));
+    }
+    // The start refuses these, so the check must too.
+    for bad in ["::1:30120", "0.0.0.0:99999", "0.0.0.0:port"] {
+        assert!(!bind_problems(bad).is_empty(), "{bad}");
+    }
 }
 
 fn main() {
@@ -517,6 +558,9 @@ fn main() {
                     Ok(v) => v,
                     Err(e) => return stop(e),
                 };
+                if let Err(e) = c.network() {
+                    return stop(e);
+                }
                 console = c.console();
                 discord = match c.discord() {
                     Ok(d) => d,
@@ -575,10 +619,24 @@ fn main() {
             }
         },
         None => {
-            let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, empty_world: args.empty_world,
-                empty_parts: Some(args.empty_world_parts), traffic: Some(args.traffic), people: Some(args.people),
+            let mut world = World {
+                ms_per_minute: args.minute_ms,
+                ambient: !args.no_ambient,
+                empty_world: args.empty_world,
+                empty_parts: Some(args.empty_world_parts),
+                traffic: Some(args.traffic),
+                people: Some(args.people),
                 // Unset sends nothing: only a server that hides names says so.
-                nameplates: args.no_nameplates.then_some(false), cops: args.no_cops.then_some(false), ..World::default() };
+                nameplates: args.no_nameplates.then_some(false),
+                wanted: Some(!args.no_wanted),
+                max_wanted: Some(args.max_wanted),
+                cops: args.no_cops.then_some(false),
+                // The default sends nothing: games take 100 without being told.
+                map_marks_each: (args.map_marks_per_resource != larp_net::proto::MAP_MARKS_EACH)
+                    .then_some(args.map_marks_per_resource),
+                hide_cash: args.hide_cash.then_some(true),
+                ..World::default()
+            };
             if let Err(e) = set_time(&mut world, &args.time) {
                 return stop(format!("--time: {e}"));
             }
@@ -682,9 +740,10 @@ fn main() {
     }
 }
 
-/// Says why the server can't run. Opened by a double-click, its window would
-/// close with the reason in it: Enter is waited for.
-fn stop(why: String) {
+/// Says why the server can't run, and ends with code 1 so a supervisor or a
+/// script sees the failure. Opened by a double-click, its window would close
+/// with the reason in it: Enter is waited for first.
+fn stop(why: String) -> ! {
     eprintln!("{why}");
     // A build `restart` just put in that can't start gives way to the one before.
     restart::failed_start();
@@ -692,6 +751,7 @@ fn stop(why: String) {
         eprintln!("\nPress Enter to close.");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
+    std::process::exit(1);
 }
 
 /// What a bot says in chat.
@@ -793,6 +853,16 @@ fn set_time(world: &mut World, t: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn wanted_status(w: &World) -> String {
+    format!(
+        "wanted: {} (max {})",
+        if w.effective_wanted() { "on" } else { "off" },
+        w.max_wanted
+            .unwrap_or(larp_net::MAX_WANTED_LEVEL)
+            .min(larp_net::MAX_WANTED_LEVEL),
+    )
+}
+
 /// The parts of an empty world a host turned off, by their server.toml names.
 fn empty_parts_off(p: larp_net::proto::EmptyParts) -> String {
     use larp_net::proto::EmptyParts as P;
@@ -801,7 +871,8 @@ fn empty_parts_off(p: larp_net::proto::EmptyParts) -> String {
         (P::HIDE_STORY_FEEDS, "hide_story_feeds"), (P::BLOCK_WEAPON_WHEEL, "block_weapon_wheel"),
         (P::BLOCK_PHONE, "block_phone"), (P::BLOCK_SHOPS, "block_shops"),
         (P::UNLIMITED_STAMINA, "unlimited_stamina"), (P::DISABLE_FOCUS, "disable_focus"),
-        (P::UNLOCK_DOORS, "unlock_doors"),
+        (P::UNLOCK_DOORS, "unlock_doors"), (P::BLOCK_ATMS, "block_atms"),
+        (P::BLOCK_RENTALS, "block_rentals"), (P::BLOCK_CAR_STORAGE, "block_car_storage"),
     ];
     let off: Vec<&str> = names.iter().filter(|(bit, _)| !p.has(*bit)).map(|(_, name)| *name).collect();
     format!("off: {}", off.join(", "))
@@ -812,14 +883,27 @@ fn show(w: &World) -> String {
     let clock = if w.ms_per_minute == 0 { "stopped".to_owned() } else { format!("{} ms a minute", w.ms_per_minute) };
     let mode = match (w.empty_world, w.empty_parts) {
         (false, _) => String::new(),
-        (true, Some(p)) if p != larp_net::proto::EmptyParts::ALL => format!(", empty world (parts {})", empty_parts_off(p)),
+        (true, Some(p)) if p != larp_net::proto::EmptyParts::ALL => {
+            format!(", empty world (parts {})", empty_parts_off(p))
+        }
         (true, _) => ", empty world".to_owned(),
     };
-    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}{mode}",
-        w.hour, w.minute, if w.ambient { "on" } else { "off" },
-        w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()),
+    let wanted = if w.effective_wanted() {
+        format!("wanted on (max {})", w.effective_max_wanted())
+    } else {
+        "wanted off".to_owned()
+    };
+    format!(
+        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}, {wanted}{mode}{}",
+        w.hour,
+        w.minute,
+        if w.ambient { "on" } else { "off" },
+        w.traffic.map_or(1.0, |v| v.value()),
+        w.people.map_or(1.0, |v| v.value()),
         if w.nameplates == Some(false) { "off" } else { "on" },
-        if w.cops == Some(false) { "off" } else { "on" })
+        if w.cops == Some(false) { "off" } else { "on" },
+        if w.hide_cash == Some(true) { ", game cash hidden" } else { "" },
+    )
 }
 
 /// The admins, and the file they are kept in.
@@ -960,6 +1044,24 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             "on" | "off" => show(&server.set_world(|w| w.nameplates = Some(rest == "on"))),
             _ => "nameplates on|off".into(),
         },
+        "wanted" => match rest {
+            "" => wanted_status(&server.world()),
+            "on" => wanted_status(&server.set_world(|w| {
+                w.wanted = Some(true);
+                if w.max_wanted.is_none() {
+                    w.max_wanted = Some(larp_net::MAX_WANTED_LEVEL);
+                }
+            })),
+            "off" => wanted_status(&server.set_world(|w| {
+                w.wanted = Some(false);
+            })),
+            _ => match rest.strip_prefix("max ").and_then(|s| s.trim().parse::<u8>().ok()) {
+                Some(n) if n <= larp_net::MAX_WANTED_LEVEL => {
+                    wanted_status(&server.set_world(|w| w.max_wanted = Some(n)))
+                }
+                _ => "use: wanted [on|off|max 0..6]".into(),
+            },
+        },
         "cops" => match rest {
             "on" | "off" => show(&server.set_world(|w| w.cops = Some(rest == "on"))),
             _ => "cops on|off".into(),
@@ -1001,7 +1103,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | cops on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | cops on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..6] | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -1292,8 +1394,7 @@ fn serve(
         let bind = match larp_net::client::resolve(&bind) {
             Ok(b) => b,
             Err(e) => {
-                stop(format!("--bind: {e}"));
-                return None;
+                stop(format!("--bind: {e}"))
             }
         };
         // Another server on this PC may have the port: the next free one then
@@ -1309,8 +1410,7 @@ fn serve(
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
                 Err(e) => {
-                    stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port()));
-                    return None;
+                    stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port()))
                 }
             }
         };
@@ -1330,8 +1430,10 @@ fn serve(
         println!("{} anticheat: {}", stamp(), server.anticheat().as_str());
         let check_dir = resource_dir.clone();
         let mut checking: Option<tokio::task::JoinHandle<()>> = None;
-        let settings = config::read(&config_path, config_explicit)
-            .map(|config| config.unwrap_or_default().database)
+        let file_settings = config::read(&config_path, config_explicit);
+        let settings = file_settings
+            .as_ref()
+            .map(|config| config.as_ref().map(|c| c.database.clone()).unwrap_or_default())
             .unwrap_or_else(|_| {
                 eprintln!("database disabled: cannot read server.toml");
                 let mut settings = database::Settings::default();
@@ -1339,10 +1441,26 @@ fn serve(
                 settings
             });
         let engine = database::Engine::new(config_path.with_file_name("data"), settings);
+        // Read and checked at the start already: an error here leaves the network off.
+        let net = file_settings
+            .ok()
+            .flatten()
+            .and_then(|c| c.network().ok().flatten())
+            .map(|n| network::Engine::new(Some(n)))
+            .transpose()
+            .unwrap_or_else(|e| {
+                eprintln!("network off: {e}");
+                None
+            })
+            .unwrap_or_default();
+        if net.on() {
+            println!("{} network: on for server scripts, to the hosts [network] in server.toml allows", stamp());
+        }
         let db_owner = engine.owner_console();
         let outstanding = engine.pending_writes.clone();
         let resources = resources::Resources::configured(
             engine,
+            net,
             &server,
             resource_dir.clone(),
             admins.keys.clone(),
@@ -2017,6 +2135,8 @@ fn bot(
     // Dead since (seconds in), and the next death.
     let mut dead_at: Option<f32> = None;
     let mut next_death = fight.die_every;
+    // An admin's /kill (the god resource's `kill:do`): die as a game would.
+    let mut killed = false;
     let mut held: Option<PlayerState> = None;
     let mut car: Option<(u32, PlayerState)> = None;
     let mut car_asked = false;
@@ -2165,6 +2285,7 @@ fn bot(
                         println!("{} moved by an admin's group to slot {slot}", stamp());
                     }
                 }
+                Event::Script { name, .. } if name == "kill:do" => killed = true,
                 Event::Script { name, args } if name == "chat:add" && talk.line.is_some() => {
                     // The chat resource's line: {kind, author_id, to, text, ...}.
                     let m = args.first().cloned().unwrap_or_default();
@@ -2250,6 +2371,24 @@ fn bot(
                         client.impact(Impact::hit(target, ImpactKind::Melee, fight.damage, 0, [0.0; 3]));
                     }
                 }
+            }
+            if std::mem::take(&mut killed) {
+                // Answered as a game does: true once dead, here at once.
+                if dead_at.is_none() {
+                    dead_at = Some(t);
+                    client.died(None, 0);
+                    println!("{} killed by /kill", stamp());
+                }
+                client.emit("kill:done", vec![true.into()]);
+            }
+            if fight.die_every <= 0.0
+                && let Some(at) = dead_at
+                && t - at >= DEAD_FOR
+            {
+                dead_at = None;
+                held = None;
+                client.respawned();
+                println!("{} respawned", stamp());
             }
             if fight.die_every > 0.0 {
                 match dead_at {
@@ -2422,7 +2561,7 @@ fn bot(
                     let off = hat_tick.is_some_and(|(_, off): (Instant, bool)| !off);
                     hat_tick = Some((now, off));
                     let extra = off.then(|| larp_net::proto::LookVariants {
-                        model, pairs: vec![], preset: None, knocked_off: vec![item],
+                        model, pairs: vec![], preset: None, knocked_off: vec![item], whole: false,
                     });
                     client.look_with_variants(if off { vec![] } else { vec![item] }, extra);
                 }
@@ -2655,4 +2794,90 @@ fn bot_shove_needs_negotiation_and_never_deals_damage() {
     assert!(push.valid_shove() && !push.ragdoll);
     assert_eq!(push.shove_id, Some(9));
     assert_eq!(push.at, [1.; 3]);
+}
+
+#[cfg(test)]
+mod wanted_console_tests {
+    use super::*;
+
+    #[test]
+    fn wanted_console_command_updates_world_and_reports_status() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            ..Default::default()
+        };
+        let server = rt
+            .block_on(larp_net::server::start(options, |_| {}))
+            .unwrap();
+        let admins = Admins {
+            keys: resources::Admins::default(),
+            file: "admins.txt".into(),
+        };
+        assert_eq!(
+            admin(&server, &admins, "wanted").as_deref(),
+            Some("wanted: on (max 6)")
+        );
+        assert!(
+            admin(&server, &admins, "world")
+                .unwrap()
+                .contains("wanted on (max 6)")
+        );
+        assert!(
+            admin(&server, &admins, "help")
+                .unwrap()
+                .contains("wanted [on|off|max 0..6]")
+        );
+
+        assert_eq!(
+            admin(&server, &admins, "wanted max 6").as_deref(),
+            Some("wanted: on (max 6)")
+        );
+        assert_eq!(server.world().max_wanted, Some(6));
+
+        assert_eq!(
+            admin(&server, &admins, "wanted max 3").as_deref(),
+            Some("wanted: on (max 3)")
+        );
+        assert_eq!(server.world().max_wanted, Some(3));
+        assert!(
+            admin(&server, &admins, "world")
+                .unwrap()
+                .contains("wanted on (max 3)")
+        );
+
+        assert_eq!(
+            admin(&server, &admins, "wanted off").as_deref(),
+            Some("wanted: off (max 3)")
+        );
+        assert_eq!(server.world().wanted, Some(false));
+        assert_eq!(server.world().max_wanted, Some(3));
+        assert!(
+            admin(&server, &admins, "world")
+                .unwrap()
+                .contains("wanted off")
+        );
+
+        assert_eq!(
+            admin(&server, &admins, "wanted on").as_deref(),
+            Some("wanted: on (max 3)")
+        );
+        assert_eq!(server.world().wanted, Some(true));
+        assert_eq!(server.world().max_wanted, Some(3));
+
+        for bad in [
+            "wanted max 7",
+            "wanted max -1",
+            "wanted max",
+            "wanted maybe",
+        ] {
+            assert_eq!(
+                admin(&server, &admins, bad).as_deref(),
+                Some("use: wanted [on|off|max 0..6]"),
+                "{bad}"
+            );
+        }
+        assert_eq!(server.world().max_wanted, Some(3));
+    }
 }

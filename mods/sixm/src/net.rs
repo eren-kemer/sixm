@@ -435,7 +435,7 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         let n = net();
         (n.pin.clone(), n.share_fluxer)
     };
-    let client = Client::connect_streaming(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache")).map_err(|e| format!("Check the address and port with the host. {e}"))?;
+    let client = Client::connect_game_with_model_keys(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache"), crate::own_models::keyed_model_support()).map_err(|e| format!("Check the address and port with the host. {e}"))?;
     DELIVERY.lock().unwrap_or_else(|e| e.into_inner()).start(None);
     crate::things::stop();
     // Mutes use this server's session numbers, not global player identities.
@@ -800,6 +800,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// anew), so keeping them left each car and person twice once it sent them
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
+    crate::world_systems::clear(m);
     crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
     crate::gestures::clear(m);
@@ -817,6 +818,8 @@ fn clear_replicas(m: &Mod) {
     crate::ipl_probe::clear_scan();
     crate::ride::reset(m);
     crate::radio::reset();
+    // A /clearwanted or /neverwanted from this server ends with it.
+    crate::wanted::cancel();
     // Neither Radio key stays armed past the connection that armed it: the
     // next server has to say so again before the mic is taken for radio.
     crate::voice::set_radio_armed(false);
@@ -1216,7 +1219,7 @@ fn shared_objects_are_counted_not_logged_one_by_one() {
             paint_epoch: None,
             paint: None,
             owner_epoch: 0,
-            looks: None,
+            preset: None, looks: None,
         })
     };
     assert!(seen.due(t + OBJECTS_EVERY).is_none());
@@ -1236,6 +1239,44 @@ fn shared_objects_are_counted_not_logged_one_by_one() {
 
 /// Logs the client's events, sends the player's state 20 times a second
 /// (and records it, if recording) and steers the puppets.
+/// How often our carried weapons are read.
+const CARRIED_EVERY: Duration = Duration::from_secs(1);
+
+/// Sends the weapons we carry, stowed or in hand, when they change or we are
+/// on a new connection (each connection counts in [`CONNECTION`], so one that
+/// keeps our player id still hears the list), read once a [`CARRIED_EVERY`].
+fn send_carried(m: &Mod, c: &Client) {
+    if world::carried_off() { return; }
+    static LAST: Mutex<(Option<Instant>, Option<(u64, Vec<u32>)>)> = Mutex::new((None, None));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0.is_some_and(|at| at.elapsed() < CARRIED_EVERY) { return; }
+    last.0 = Some(Instant::now());
+    if c.with_view(|v| v.id).is_none() { return; }
+    let id = u64::from(CONNECTION.load(Ordering::Relaxed));
+    let Some(me) = game::player_ped(m) else { return };
+    let Some(weapons) = world::carried(m, me) else { return };
+    if !carried_due(last.1.as_ref(), id, &weapons) { return; }
+    if c.carried(weapons.clone()) {
+        m.log(&format!("net: sending our weapons: {} carried", weapons.len()));
+    }
+    // Kept even when the server didn't agree, so the list isn't asked again each second.
+    last.1 = Some((id, weapons));
+}
+
+/// Whether a carried list is to be sent: new, changed, or on a new connection.
+fn carried_due(last: Option<&(u64, Vec<u32>)>, id: u64, weapons: &[u32]) -> bool {
+    last.is_none_or(|(was_id, was)| *was_id != id || was.as_slice() != weapons)
+}
+
+#[test]
+fn carried_weapons_are_sent_once_per_change_and_connection() {
+    assert!(carried_due(None, 1, &[]));
+    let sent = (1, vec![5, 9]);
+    assert!(!carried_due(Some(&sent), 1, &[5, 9]));
+    assert!(carried_due(Some(&sent), 1, &[5]));
+    assert!(carried_due(Some(&sent), 2, &[5, 9]), "a new connection is told again, the same list too");
+}
+
 pub fn tick(m: &Mod) {
     combat::fall::begin_frame();
     if CLEAR_ON_TICK.swap(false, Ordering::AcqRel) { clear_replicas(m); }
@@ -1267,6 +1308,11 @@ pub fn tick(m: &Mod) {
             crate::ui::notify(m, hint, 8000);
             console::line_from(m, "net", hint, larp_mod_api::Tone::Warn);
             return;
+        }
+        {
+            use larp_net::proto::EmptyParts as P;
+            let part = |bit| crate::story::free(m) && empty_part(&view_now, bit);
+            crate::world_systems::tick(m, part(P::BLOCK_ATMS), part(P::BLOCK_RENTALS), part(P::BLOCK_CAR_STORAGE));
         }
         crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
         crate::gestures::tick(m, client, &view_now, &events);
@@ -1327,7 +1373,7 @@ pub fn tick(m: &Mod) {
                 client.emit("sixm:mode", vec![story.into()]);
                 // Welcome can still contain free roam peers until the server moves us.
                 story_notice = story.then(Instant::now);
-                crate::stats::event(format!("ev=join build={} runner={} update={}", crate::update::BUILD, crate::stats::runner(), crate::update::health(m)));
+                crate::stats::event(format!("ev=join build={}{} runner={} update={}", crate::update::BUILD, crate::update::TEST_BUILD.map(|t| format!(" test={t}")).unwrap_or_default(), crate::stats::runner(), crate::update::health(m)));
                 for line in crate::ending::joined(client.farewell()) {
                     crate::stats::event(line);
                 }
@@ -1599,6 +1645,9 @@ pub fn tick(m: &Mod) {
         m.log(&format!("net: sending our clothes: {} items", items.len()));
         c.look_with_variants(items, variants);
     }
+    if connected && let Some(c) = n.client.as_ref() {
+        crate::timed(m, "our weapons", || send_carried(m, c));
+    }
     let now = Instant::now();
     let due = n.send_gate.interval_due(now);
     let takeoff_bypass = !due
@@ -1674,6 +1723,9 @@ pub fn tick(m: &Mod) {
     if crate::tp::busy() {
         puppets::unseen::suspend(client);
         crate::timed(m, "net/tp", || crate::tp::underway(m, client));
+        // Nothing below runs on a move, our pose included: without this, others
+        // see us stand where we were until it ends (a respawn's body on the ground).
+        crate::pose::while_held(client);
         return;
     }
     let view = loopback(m, frame_view(client));
@@ -1810,6 +1862,11 @@ pub(crate) fn empty_part(view: &larp_net::View, part: u32) -> bool {
     empty_world(view) && view.world_now().is_some_and(|world| world.empty_part(part))
 }
 
+/// Whether the server hides the game's cash and bank, empty world or not.
+pub(crate) fn hides_cash(view: &larp_net::View) -> bool {
+    view.id.is_some() && view.world_now().is_some_and(|world| world.hide_cash == Some(true))
+}
+
 pub(crate) fn tick_resources(m: &Mod) {
     let network = net();
     let loopback = network.server.as_deref()
@@ -1926,6 +1983,11 @@ const FLIGHT_LINE_EVERY: Duration = Duration::from_millis(100);
 /// Which connection to a server this is: one more each time one is made.
 /// A report's lines are for the connection they were asked on.
 static CONNECTION: AtomicU32 = AtomicU32::new(0);
+
+/// Which connection to a server this is ([`CONNECTION`]).
+pub(crate) fn connection() -> u32 {
+    CONNECTION.load(Ordering::Relaxed)
+}
 
 /// Why a report was not taken.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]

@@ -33,7 +33,7 @@ fn player_queue_budget_is_bounded_and_released() {
 fn one_players_full_queue_still_serves_another() {
     let (player_queue, warnings) = PlayerQueueBudget::new();
     let (tx, rx) = mpsc::channel();
-    let scripts = ToThread { tx, player_queue };
+    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default(), connecting: Default::default(), admitted: Default::default() };
     let name = "chat:message";
     let args = vec![json!("hello")];
     let charge = event_queue_bytes(name, &args);
@@ -53,6 +53,37 @@ fn one_players_full_queue_still_serves_another() {
     drop(rx);
     scripts.session_command(2, 3, "closed".into());
     assert_eq!(scripts.player_queue.charges().total, 0);
+}
+
+/// A join turned away at the scripts' queue was never seen there: its end
+/// is not told. One that got in is told once.
+#[test]
+fn only_joins_the_thread_took_have_their_end_told() {
+    let (player_queue, _) = PlayerQueueBudget::new();
+    let (tx, rx) = mpsc::channel();
+    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default(), connecting: Default::default(), admitted: Default::default() };
+    let who = |attempt| larp_net::server::Joining { attempt, name: "p".into(), key: None, fluxer: None };
+    let mut answers = Vec::new();
+    for n in 1..=connecting::MOST_QUEUED as u32 + 1 {
+        let (verdict, answer) = tokio::sync::oneshot::channel();
+        scripts.connecting(who(n), verdict);
+        answers.push(answer);
+    }
+    let busy = answers.pop().unwrap().try_recv();
+    assert_eq!(busy, Ok(Err(connecting::BUSY.into())), "the queue is full");
+    let queued: Vec<_> = rx.try_iter().collect();
+    assert_eq!(queued.len(), connecting::MOST_QUEUED);
+    scripts.connect_ended(connecting::MOST_QUEUED as u32 + 1);
+    assert!(rx.try_recv().is_err(), "never taken: no end told");
+    scripts.connect_ended(1);
+    assert!(matches!(rx.try_recv(), Ok(In::ConnectEnded(1))));
+    scripts.connect_ended(1);
+    assert!(rx.try_recv().is_err(), "told once");
+    let p = larp_net::PlayerInfo { id: 5, name: "p".into(), key: "k5".into(), fluxer: None };
+    scripts.joined_after(&p, Some(2));
+    assert!(matches!(rx.try_recv(), Ok(In::Joined(_, Some(2)))));
+    scripts.joined_after(&p, Some(999));
+    assert!(matches!(rx.try_recv(), Ok(In::Joined(_, None))), "a join the thread never had has no number");
 }
 
 #[test]
@@ -183,7 +214,7 @@ fn the_chat_resource_routes_lines() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = log.clone();
     let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    assert!(resources.console("resources").contains("chat 1.5: running, sent to players"), "{}", resources.console("resources"));
+    assert!(resources.console("resources").contains("chat 1.7: running, sent to players"), "{}", resources.console("resources"));
     let addr = server.addr.to_string();
 
     let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
@@ -266,7 +297,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.7: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.9: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
@@ -301,6 +332,46 @@ fn voice_resource_controls_range_and_live_start_stop() {
     assert_eq!(b.take_voice().len(), 1);
 }
 
+#[test]
+fn voice_resource_reports_mutes_to_target_and_voicemutes() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
+    let server = rt.block_on(start(opts, |_| {})).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let host = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let join = |name| {
+        let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
+        until("joined", || c.view().id.is_some());
+        let _ = wait(&c, 250);
+        c
+    };
+    let (a, b) = (join("alice"), join("bob"));
+    let (a_id, b_id) = (a.view().id.unwrap(), b.view().id.unwrap());
+    a.emit("voice:mutes", vec![json!([b_id, a_id, 999999, 1_000_000_000_000.0])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("muted you"))));
+    b.command(&format!("voicemutes {b_id}"));
+    let b_list = wait(&b, 350);
+    assert!(b_list.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("Only admins can use /voicemutes."))));
+    let _ = host.console(&format!("voicemutes {b_id}"));
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("is muted by: alice")));
+    a.emit("voice:mutes", vec![json!([])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("unmuted you"))));
+    let _ = host.console("voicemutes");
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("No active voice mutes.")));
+    a.emit("voice:mutes", vec![json!([b_id])]);
+    a.emit("voice:mutes", vec![json!([])]);
+    a.emit("voice:mutes", vec![json!([b_id])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("muted you"))));
+    let _ = host.console(&format!("voicemutes {b_id}"));
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("is muted by: alice")));
+    let _ = host.console("voicemutes 1000000000000");
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("Usage: /voicemutes [id]")));
+}
+
 /// Another resource puts players on a voice channel by event; a player's
 /// client cannot, and stopping voice clears the channels.
 #[test]
@@ -309,8 +380,7 @@ fn another_resource_joins_players_to_voice_channels() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("voice")).unwrap();
     std::fs::create_dir_all(root.join("radio")).unwrap();
-    std::fs::create_dir_all(root.join("voice/ui")).unwrap();
-    for file in ["resource.toml", "server.luau", "client.luau", "ui/index.html", "ui/voicemap.css", "ui/voicemap.js"] {
+    for file in ["resource.toml", "server.luau", "client.luau"] {
         std::fs::copy(shipped().join("voice").join(file), root.join("voice").join(file)).unwrap();
     }
     std::fs::write(root.join("radio/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
@@ -382,16 +452,9 @@ fn another_resource_joins_players_to_voice_channels() {
 fn voice_join_takes_a_word_for_how_they_are_on_the_channel() {
     let root = std::env::temp_dir().join(format!("sixm-voice-words-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("voice/ui")).unwrap();
+    std::fs::create_dir_all(root.join("voice")).unwrap();
     std::fs::create_dir_all(root.join("radio")).unwrap();
-    for file in [
-        "resource.toml",
-        "server.luau",
-        "client.luau",
-        "ui/index.html",
-        "ui/voicemap.css",
-        "ui/voicemap.js",
-    ] {
+    for file in ["resource.toml", "server.luau", "client.luau"] {
         std::fs::copy(
             shipped().join("voice").join(file),
             root.join("voice").join(file),
@@ -1043,6 +1106,36 @@ fn help_with_multibyte_text_reaches_the_page_cut_on_a_whole_character() {
 }
 
 #[test]
+fn a_system_line_shows_in_its_own_colour_when_it_has_one() {
+    let (vm, g) = client_vm_with(PAGE);
+    vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "plain"})]);
+    vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "yellow", "color": [255, 214, 0]})]);
+    // A colour that isn't one is left out, and the line still shows.
+    for bad in [json!([255, 214]), json!([300, 0, 0]), json!("yellow"), json!([1, "2", 3])] {
+        vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "bad", "color": bad})]);
+    }
+    let sent = reopen(&vm, &g);
+    let colours: Vec<(Json, Json)> = sent["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l[0]["text"].clone(), l[0]["color"].clone()))
+        .collect();
+    let line = |text: &str, color: Json| (json!(text), color);
+    assert_eq!(
+        colours,
+        [
+            line("plain", json!("dim")),
+            line("yellow", json!([255, 214, 0])),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+        ]
+    );
+}
+
+#[test]
 fn no_more_than_256_suggestions_are_kept_and_the_page_is_told_what_fits() {
     let (vm, g) = client_vm_with(PAGE);
     tick(&vm, &g, &["t"], "");
@@ -1272,7 +1365,7 @@ fn a_fivem_folder_becomes_a_bundle_without_its_server_code() {
     assert!(b.files.contains_key("locale.json") && b.files.contains_key("ui/img/a.png"));
     assert!(!b.files.contains_key("server.lua"), "{:?}", b.files.keys());
     let notes = fx.notes.join("\n");
-    for n in ["@other/lib.lua", "client/*.lua", "other: exports"] {
+    for n in ["@other/lib.lua", "client/*.lua", "depends on other"] {
         assert!(notes.contains(n), "{n} in {notes}");
     }
     let (page, assets) = sixm_script::nui::unpack(&b.files, &b.scripts).unwrap().unwrap();
@@ -1335,6 +1428,7 @@ fn a_server_setting_never_reaches_a_players_game_unless_the_host_lists_it_for_pl
     let l = lines.clone();
     let _r = Resources::configured(
         crate::database::Engine::new(root.join("data"), Default::default()),
+        Default::default(),
         &server,
         root.clone(),
         Admins::default(),
@@ -2061,6 +2155,7 @@ fn admins_lines_carry_their_tag_and_each_admin_sets_their_own() {
         let db = crate::database::Engine::new(root.join("data"), Default::default());
         let resources = Resources::configured(
             db,
+            Default::default(),
             &server,
             dir.clone(),
             admins.clone(),
@@ -2897,6 +2992,190 @@ fn resources_call_each_other_while_they_run() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn start_order_respects_dependencies_ties_and_cycles() {
+    let entries = vec![
+        ("app_jobs".into(), true, vec!["z_core".into(), "oxmysql".into()]),
+        ("late_off".into(), false, vec![]),
+        ("mid_ui".into(), true, vec!["z_core".into(), "late_off".into()]),
+        ("z_core".into(), true, vec![]),
+    ];
+    let (order, warnings) = start_order(&entries);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(order, ["z_core", "app_jobs", "mid_ui"]);
+
+    let cyclic = vec![
+        ("a".into(), true, vec!["b".into()]),
+        ("b".into(), true, vec!["a".into()]),
+        ("c".into(), true, vec![]),
+    ];
+    let (order, warnings) = start_order(&cyclic);
+    assert_eq!(order, ["c", "a", "b"]);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("a, b"), "{warnings:?}");
+}
+
+#[test]
+fn autostart_runs_dependencies_before_dependents() {
+    struct OwnedTempDir(PathBuf);
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root_path = std::env::temp_dir().join(format!(
+        "sixm-deps-order-{}-{nanos}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root_path).unwrap();
+    let root = OwnedTempDir(root_path);
+    let write = |name: &str, manifest: &str, file: &str, body: &str| {
+        let dir = root.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fxmanifest.lua"), manifest).unwrap();
+        std::fs::write(dir.join(file), body).unwrap();
+    };
+    write(
+        "app_jobs",
+        "fx_version 'cerulean'\ngame 'gta5'\ndependencies { 'z_core', 'oxmysql' }\nserver_script 's.lua'\n",
+        "s.lua",
+        "local v = exports.z_core:version()\nRegisterCommand('dep_ver', function() print('DEP:' .. v) end)",
+    );
+    write(
+        "z_core",
+        "fx_version 'cerulean'\ngame 'gta5'\nserver_script 's.lua'\n",
+        "s.lua",
+        "exports('version', function() return 'core-9' end)",
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 4, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    until("both start", || {
+        lines.lock().unwrap().iter().any(|l| l.starts_with("app_jobs ") && l.contains("started"))
+    });
+    lines.lock().unwrap().clear();
+    r.console("dep_ver");
+    let out = lines.lock().unwrap().join("\n");
+    assert!(out.contains("DEP:core-9"), "{out}");
+
+    drop((r, server));
+}
+
+#[test]
+fn fivem_loads_cross_resource_scripts_and_reads_running_resource_files() {
+    struct OwnedTempDir(PathBuf);
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root_path = std::env::temp_dir().join(format!(
+        "sixm-cross-files-{}-{nanos}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root_path).unwrap();
+    let root = OwnedTempDir(root_path);
+
+    let lib = root.0.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(
+        lib.join("fxmanifest.lua"),
+        "fx_version 'cerulean'\ngame 'gta5'\nshared_script 'shared.lua'\nclient_scripts { '@app/c.lua', 'client_helper.lua' }\nserver_script 's.lua'\nfile 'data.json'\n",
+    )
+    .unwrap();
+    std::fs::write(lib.join("s.lua"), "-- lib server-only").unwrap();
+    std::fs::write(lib.join("shared.lua"), "LIB_VAL = 'from-lib'").unwrap();
+    std::fs::write(lib.join("client_helper.lua"), "CLIENT_HELPER = true").unwrap();
+    std::fs::write(lib.join("undeclared.lua"), "SECRET_UNDECLARED = true").unwrap();
+    std::fs::write(lib.join("data.json"), "{\"ok\":true}").unwrap();
+    std::fs::write(lib.join(".secret"), "hidden").unwrap();
+
+    let app = root.0.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("fxmanifest.lua"),
+        r#"fx_version 'cerulean'
+game 'gta5'
+shared_script '@lib/shared.lua'
+client_scripts { '@lib/client_helper.lua', '@lib/s.lua', '@lib/undeclared.lua', 'c.lua' }
+server_scripts { '@lib/data.json', '@lib/undeclared.lua', '@missing/x.lua', 's.lua' }
+"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("c.lua"), "print(CLIENT_HELPER)").unwrap();
+    std::fs::write(
+        app.join("s.lua"),
+        r#"
+        RegisterCommand("probe_files", function()
+            local data = LoadResourceFile("lib", "data.json")
+            local srv = LoadResourceFile("lib", "s.lua")
+            local und = LoadResourceFile("lib", "undeclared.lua")
+            local hidden = LoadResourceFile("lib", ".secret")
+            local trav = LoadResourceFile("lib", "../app/s.lua")
+            local saved = SaveResourceFile("lib", "out.json", "{}")
+            print("PROBE:" .. tostring(LIB_VAL) .. "|" .. tostring(data) .. "|" .. tostring(srv == nil) .. "|" .. tostring(und == nil) .. "|" .. tostring(hidden == nil) .. "|" .. tostring(trav == nil) .. "|" .. tostring(saved))
+        end)
+        RegisterCommand("probe_stopped", function()
+            print("AFTER_STOP:" .. tostring(LoadResourceFile("lib", "data.json") == nil))
+        end)
+        "#,
+    )
+    .unwrap();
+
+    // Verify client bundle includes only publicly client-readable @lib scripts, never server-only or undeclared files.
+    let (m, fx) = fivem::load(&app, "fxmanifest.lua").unwrap();
+    assert_eq!(m.client_scripts, ["@lib/shared.lua", "@lib/client_helper.lua", "c.lua"]);
+    assert_eq!(m.server_scripts, ["@lib/shared.lua", "s.lua"]);
+    assert!(fx.notes.iter().any(|n| n.contains("@lib/s.lua")));
+    assert!(fx.notes.iter().any(|n| n.contains("@lib/undeclared.lua")));
+    assert!(fx.notes.iter().any(|n| n.contains("@lib/data.json")));
+    assert!(fx.notes.iter().any(|n| n.contains("@missing/x.lua")));
+    let b = client_bundle("app", &app, &m, Some(&fx), &Default::default()).unwrap();
+    assert_eq!(b.files.get("@lib/shared.lua").map(String::as_str), Some("LIB_VAL = 'from-lib'"));
+    assert_eq!(b.files.get("@lib/client_helper.lua").map(String::as_str), Some("CLIENT_HELPER = true"));
+    assert!(!b.files.contains_key("@lib/s.lua"));
+    assert!(!b.files.contains_key("@lib/undeclared.lua"));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 4, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    until("lib starts before app", || {
+        lines.lock().unwrap().iter().any(|l| l.starts_with("lib ") && l.contains("started"))
+    });
+
+    lines.lock().unwrap().clear();
+    r.console("probe_files");
+    let out = lines.lock().unwrap().join("\n");
+    assert!(out.contains("PROBE:from-lib|{\"ok\":true}|true|true|true|true|false"), "{out}");
+
+    assert!(r.console("stop lib").contains("stopped"));
+    lines.lock().unwrap().clear();
+    r.console("probe_stopped");
+    let stopped_out = lines.lock().unwrap().join("\n");
+    assert!(stopped_out.contains("AFTER_STOP:true"), "{stopped_out}");
+
+    drop((r, server));
+}
+
 /// What `c` is sent until `done` says it has all it needs (or 10 s), in order: script events as
 /// (name, first argument), notices as ("notice", text). A batch is kept whole.
 fn collect(c: &Client, done: impl Fn(&[(String, serde_json::Value)]) -> bool) -> Vec<(String, serde_json::Value)> {
@@ -3486,6 +3765,315 @@ fn player_data_in(events: &[Event]) -> (Vec<(u64, String, Json)>, Vec<u64>) {
     (sets, gone)
 }
 
+/// `resources` says how much script time each resource takes a second,
+/// once it has run a window: a busy one more than an idle one.
+#[test]
+fn resources_say_their_script_time() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-load-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    for (name, script) in [
+        ("busy", "set_interval(50, function() local t = os.clock() + 0.01 while os.clock() < t do end end)"),
+        ("idle", "set_interval(1000, function() end)"),
+    ] {
+        let dir = own.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+        std::fs::write(dir.join("server.luau"), script).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), |_| {});
+    assert!(!r.console("resources").contains("ms/s"), "nothing before a window");
+    let until = Instant::now() + Duration::from_secs(10);
+    let json = loop {
+        let json: Json = serde_json::from_str(&r.console("resources --json")).unwrap();
+        if json["resources"].as_array().unwrap().iter().all(|x| !x["script_us_per_s"].is_null()) {
+            break json;
+        }
+        assert!(Instant::now() < until, "no figure: {json}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let us = |name: &str| json["resources"].as_array().unwrap().iter().find(|x| x["name"] == name).unwrap()["script_us_per_s"].as_u64().unwrap();
+    // 10 ms every 50 ms is about 200 ms a second; give a slow machine room.
+    assert!(us("busy") > 50_000, "{json}");
+    assert!(us("idle") < us("busy") / 10, "{json}");
+    let text = r.console("resources");
+    assert!(text.lines().any(|l| l.contains("busy") && l.contains("ms/s")), "{text}");
+}
+
+/// Player 0's data is the server's own: every game gets it, a game that
+/// joins later too, and it can't be made private.
+#[test]
+fn the_servers_own_data_reaches_every_game() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-gdata-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let root = own.0.clone();
+    let dir = root.join("world");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        print("set", player_data.set(0, "weather", "rain"))
+        print("private", pcall(player_data.private, 0, "weather"))
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    assert_eq!(player_data_in(&wait(&a, 400)).0, [(0, "weather".into(), json!("rain"))]);
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    assert_eq!(player_data_in(&wait(&b, 400)).0, [(0, "weather".into(), json!("rain"))], "a later game gets it too");
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("set true") && said.contains("private false"), "{said}");
+    drop((a, b, own));
+}
+
+/// A line said in the chat reaches FiveM's server scripts as `chatMessage`
+/// (source, author, text), cleaned as the chat shows it; /me does not.
+#[test]
+fn fivem_server_scripts_hear_the_chat() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-fxchat-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let chat = own.0.join("chat");
+    std::fs::create_dir(&chat).unwrap();
+    for f in ["resource.toml", "server.luau", "client.luau"] {
+        std::fs::copy(shipped().join("chat").join(f), chat.join(f)).unwrap();
+    }
+    let toml = std::fs::read_to_string(chat.join("resource.toml")).unwrap();
+    let toml: String = toml.lines().filter(|l| !l.starts_with("ui_page") && !l.starts_with("files")).collect::<Vec<_>>().join("\n");
+    std::fs::write(chat.join("resource.toml"), toml).unwrap();
+    let fx = own.0.join("fxchat");
+    std::fs::create_dir(&fx).unwrap();
+    std::fs::write(fx.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(fx.join("server.lua"), r#"
+        AddEventHandler('chatMessage', function(src, author, text)
+            print(('heard %s %s [%s] %s'):format(tostring(src == source), author, text, type(src)))
+        end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let a = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.emit("chat:message", vec![json!("  hello\u{7} all  ")]);
+    a.command("me waves");
+    let until = Instant::now() + Duration::from_secs(5);
+    let said = loop {
+        let all = lines.lock().unwrap().join("\n");
+        if all.contains("heard") || Instant::now() > until {
+            break all;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let said = said + &lines.lock().unwrap().join("\n");
+    assert!(said.contains("heard true alice [hello all] number"), "{said}");
+    assert!(!said.contains("waves]"), "/me is not chatMessage: {said}");
+    drop((a, own));
+}
+
+/// A shared car that comes and goes is `object_created` and
+/// `object_removed` for sixm's scripts, and entityCreated / entityRemoved
+/// for FiveM's, once a handler listens.
+#[test]
+fn a_car_coming_and_going_is_heard() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-spawns-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let root = own.0.clone();
+    for d in ["objs", "fxobjs"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("objs/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(root.join("objs/server.luau"), r#"
+        on("object_created", function(o) print(`created {o.id} {o.kind} {o.model} {o.owner}`) end)
+        on("object_removed", function(id, kind) print(`removed {id} {kind}`) end)
+    "#).unwrap();
+    std::fs::write(root.join("fxobjs/fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(root.join("fxobjs/server.lua"), r#"
+        AddEventHandler('entityCreated', function(e)
+            print('fx created ' .. NetworkGetNetworkIdFromEntity(e) .. ' ' .. GetEntityType(e))
+        end)
+        AddEventHandler('entityRemoved', function(e) print('fx removed ' .. (e - 0x40000000)) end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], ..Default::default() });
+    // The first look only learns what is there.
+    std::thread::sleep(Duration::from_millis(500));
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [1., 0., 0.], 0.);
+    let until = Instant::now() + Duration::from_secs(5);
+    let car = loop {
+        if let Some(id) = a.view().objects.keys().next().copied() {
+            break id;
+        }
+        assert!(Instant::now() < until, "no car");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let said = |what: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all = lines.lock().unwrap().join("\n");
+            if all.contains(what) || Instant::now() > until {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let all = said(&format!("fx created {car} 2"));
+    assert!(all.contains(&format!("created {car} vehicle 0000000000003d45")), "{all}");
+    assert!(all.contains(&format!("fx created {car} 2")), "{all}");
+    assert!(server.handle().remove_object(car));
+    let all = said(&format!("fx removed {car}"));
+    assert!(all.contains(&format!("removed {car} vehicle")), "{all}");
+    assert!(all.contains(&format!("fx removed {car}")), "{all}");
+    assert_eq!(all.matches("fx created").count(), 1, "{all}");
+}
+
+/// A player getting into a shared car, taking the wheel and getting out is
+/// `player_car` for sixm's scripts and baseevents' car events for FiveM's.
+#[test]
+fn getting_in_and_out_of_a_car_is_heard() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-seats-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let root = own.0.clone();
+    for d in ["cars", "fxcars"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("cars/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(root.join("cars/server.luau"), r#"
+        on("player_car", function(p, now, before)
+            local function s(x) return if x then `{x.object}/{tostring(x.driver)}` else "none" end
+            print(`car {p.name} {s(now)} was {s(before)} {tostring(p.car and p.car.object)}`)
+        end)
+    "#).unwrap();
+    std::fs::write(root.join("fxcars/fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(root.join("fxcars/server.lua"), r#"
+        AddEventHandler('baseevents:enteredVehicle', function(veh, seat, name, net)
+            print('entered ' .. GetPlayerName(source) .. ' ' .. net .. ' ' .. seat .. ' ' .. tostring(veh == 0x40000000 + net))
+        end)
+        AddEventHandler('baseevents:leftVehicle', function(veh, seat, _, net)
+            print('left ' .. GetPlayerName(source) .. ' ' .. (veh - 0x40000000) .. ' ' .. seat)
+        end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], ..Default::default() });
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [1., 0., 0.], 0.);
+    let until = Instant::now() + Duration::from_secs(5);
+    let car = loop {
+        if let Some(id) = a.view().objects.keys().next().copied() {
+            break id;
+        }
+        assert!(Instant::now() < until, "no car");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let said = |what: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all = lines.lock().unwrap().join("\n");
+            if all.contains(what) || Instant::now() > until {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let seated = |seq, seat: i8, flags| PlayerState { seq, seat, seat_parent: car, vehicle: 0x3d45, pos: [1., 0., 0.], flags, ..Default::default() };
+    a.send_state(seated(2, 0, larp_net::flags::IN_VEHICLE));
+    let all = said(&format!("entered alice {car} 0 true"));
+    assert!(all.contains(&format!("car alice {car}/false was none {car}")), "{all}");
+    assert!(all.contains(&format!("entered alice {car} 0 true")), "{all}");
+    a.send_state(seated(3, -1, larp_net::flags::IN_VEHICLE | larp_net::flags::DRIVER));
+    let all = said(&format!("car alice {car}/true was {car}/false"));
+    assert!(all.contains(&format!("car alice {car}/true was {car}/false")), "{all}");
+    a.send_state(PlayerState { seq: 4, pos: [3., 0., 0.], ..Default::default() });
+    let all = said(&format!("left alice {car} -1"));
+    assert!(all.contains(&format!("car alice none was {car}/true false")), "{all}");
+    assert!(all.contains(&format!("left alice {car} -1")), "{all}");
+    assert_eq!(all.matches("entered alice").count(), 1, "taking the wheel is no second entry: {all}");
+    drop((a, own));
+}
+
 #[test]
 fn a_private_player_data_key_reaches_only_its_owner() {
     let root = std::env::temp_dir().join(format!("sixm-pdata-{}", std::process::id()));
@@ -3574,4 +4162,286 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     d.close();
     drop(r);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_round_starts_after_the_resource_served_last() {
+    let running: BTreeMap<String, ()> = ["a", "b", "c"].map(|n| (n.to_owned(), ())).into();
+    let names = |after: Option<&str>| {
+        round(&running, after)
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(None), ["a", "b", "c"]);
+    // `a` used up the time: `b` and `c` go first next tick.
+    assert_eq!(names(Some("a")), ["b", "c", "a"]);
+    assert_eq!(names(Some("c")), ["a", "b", "c"]);
+    // The last one served has stopped since: the round goes on after its name.
+    assert_eq!(names(Some("bb")), ["c", "a", "b"]);
+    assert_eq!(round(&BTreeMap::<String, ()>::new(), Some("a")).count(), 0);
+}
+
+/// Which way a player faces and how fast they move, by their last state,
+/// reach server scripts: `player(id).heading` and `.velocity`, and FiveM's
+/// GetEntityHeading, GetEntityVelocity and GetEntitySpeed on their ped.
+#[test]
+fn server_scripts_read_heading_and_velocity() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-motion-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let fx = own.0.join("fxmotion");
+    std::fs::create_dir(&fx).unwrap();
+    std::fs::write(fx.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(fx.join("server.lua"), r#"
+        RegisterCommand('motion', function(_, args)
+            local id = tonumber(args[1])
+            local ped = GetPlayerPed(id)
+            local v = GetEntityVelocity(ped)
+            print(('motion %s %s %s %s'):format(tostring(GetEntityHeading(ped)), tostring(v.x), tostring(GetEntitySpeed(ped)),
+                tostring(GetEntityHeading(GetPlayerPed(999)))))
+            print(('online %s %s'):format(tostring(GetPlayerTimeOnline(id) >= 1), tostring(GetPlayerTimeOnline(999))))
+        end, true)
+    "#).unwrap();
+    let own_dir = own.0.join("motion");
+    std::fs::create_dir(&own_dir).unwrap();
+    std::fs::write(own_dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(own_dir.join("server.luau"), r#"
+        register_command("sixmmotion", function(_, args)
+            local p = player(tonumber(args[1]))
+            print(`sixm {p.heading} {p.velocity.y} {p.online >= 1}`)
+        end, { restricted = true })
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let a = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    let id = a.view().id.unwrap();
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], heading: 450.0, velocity: [3., 4., 0.], ..Default::default() });
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.handle().motion(id).is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Past a whole second since alice came in, for `online`.
+    std::thread::sleep(Duration::from_millis(1100));
+    r.console(&format!("motion {id}"));
+    r.console(&format!("sixmmotion {id}"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("motion 90 3 5 0"), "{said}");
+    assert!(said.contains("sixm 90 4 true"), "{said}");
+    assert!(said.contains("online true 0"), "{said}");
+    drop((a, r, own));
+}
+
+/// FiveM's server scripts see shared cars as entities: found from their
+/// network ID, the one a player sits in, its owner and place, all of them,
+/// and deleted.
+#[test]
+fn fivem_server_scripts_see_shared_cars() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-fxcars-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let dir = own.0.join("fxcars");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(dir.join("server.lua"), r#"
+        RegisterCommand('cars', function(_, args)
+            local id = tonumber(args[1])
+            local ped = GetPlayerPed(id)
+            local veh = GetVehiclePedIsIn(ped, false)
+            local net = NetworkGetNetworkIdFromEntity(veh)
+            local at = GetEntityCoords(veh)
+            print(('cars %d %s %s %s %s %s %s %s %s'):format(#GetAllVehicles(), tostring(veh ~= 0), tostring(NetworkGetEntityFromNetworkId(net) == veh),
+                tostring(DoesEntityExist(veh)), tostring(GetEntityType(veh)), tostring(NetworkGetEntityOwner(veh) == id),
+                tostring(GetPedInVehicleSeat(veh, -1) == ped), tostring(at.x), tostring(#GetAllPeds())))
+            if args[2] == 'delete' then DeleteEntity(veh) end
+        end, true)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    let ia = a.view().id.unwrap();
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], ..Default::default() });
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [7., 0., 0.], 0.);
+    let until = Instant::now() + Duration::from_secs(5);
+    let car = loop {
+        if let Some(id) = a.view().objects.keys().next().copied() {
+            break id;
+        }
+        assert!(Instant::now() < until, "no car");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let flags = larp_net::flags::IN_VEHICLE | larp_net::flags::DRIVER;
+    a.send_state(PlayerState { seq: 2, seat: -1, seat_parent: car, vehicle: 0x3d45, pos: [7., 0., 0.], flags, ..Default::default() });
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.handle().seat(ia).flatten().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r.console(&format!("cars {ia} delete"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("cars 1 true true true 2 true true 7 1"), "{said}");
+    assert!(server.handle().object(car).is_none(), "deleted");
+    // Their last report still has them in it: a car that is gone is none.
+    r.console(&format!("cars {ia}"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("cars 0 false"), "{said}");
+    drop((a, r, own));
+}
+
+/// Resources decide who comes in: a native one with `player_connecting`
+/// (refusing, or holding until `connecting.done`), and a FiveM one with
+/// `playerConnecting` (CancelEvent and deferrals), together on one server.
+#[test]
+fn resources_decide_who_comes_in() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-connecting-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let dir = own.0.clone();
+    for d in ["gate", "fxgate"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("gate/resource.toml"), r#"server_scripts = ["server.luau"]"#).unwrap();
+    std::fs::write(
+        dir.join("gate/server.luau"),
+        r#"on("player_connecting", function(p)
+            if p.name == "mallory" then return false, "not on the list" end
+            if p.name == "bob" then
+                connecting.hold(p)
+                set_timeout(300, function() connecting.done(p) end)
+            end
+        end)"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("fxgate/fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(
+        dir.join("fxgate/server.lua"),
+        r#"local seen = {}
+        AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+            local src = source
+            seen[name] = src
+            print('connecting ' .. name .. ' ' .. #GetPlayerIdentifiers(src) .. ' ' .. tostring(GetPlayerName(src)) .. ' ' .. tostring(src > 65535))
+            if name == 'eve' then setKickReason('eve is banned'); CancelEvent(); return end
+            if name == 'carol' then
+                deferrals.defer()
+                Wait(200)
+                deferrals.done('carol must wait for tomorrow')
+            elseif name == 'dave' or name == 'frank' or name == 'gina' then
+                deferrals.defer()
+                Wait(if name == 'dave' then 200 else 50)
+                deferrals.done()
+            end
+        end)
+        -- A second handler: its deferral is its own, and the join waits for it.
+        AddEventHandler('playerConnecting', function(name, _, deferrals)
+            if name ~= 'frank' and name ~= 'gina' then return end
+            deferrals.defer()
+            Wait(400)
+            if name == 'frank' then deferrals.done('frank failed the second check') else deferrals.done() end
+        end)
+        AddEventHandler('playerJoining', function(old)
+            local name = GetPlayerName(source)
+            print('joining ' .. name .. ' was ' .. tostring(tonumber(old) > 65535) .. ' same ' .. tostring(tonumber(old) == seen[name]))
+        end)"#,
+    )
+    .unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let host = Resources::start(&server, dir.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let join = |name: &str| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+    let outcome = |c: &Client| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            for e in c.events() {
+                if let Event::Refused(why) = e {
+                    return Err(why);
+                }
+            }
+            if c.view().id.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("no answer".into())
+    };
+    let alice = join("alice");
+    assert_eq!(outcome(&alice), Ok(()));
+    let mallory = join("mallory");
+    assert_eq!(outcome(&mallory), Err("not on the list".into()));
+    let bob = join("bob");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(bob.view().id.is_none(), "bob is held");
+    assert_eq!(outcome(&bob), Ok(()));
+    let eve = join("eve");
+    assert_eq!(outcome(&eve), Err("eve is banned".into()));
+    let carol = join("carol");
+    assert_eq!(outcome(&carol), Err("carol must wait for tomorrow".into()));
+    let dave = join("dave");
+    assert_eq!(outcome(&dave), Ok(()));
+    // One handler done doesn't end another's check.
+    let frank = join("frank");
+    assert_eq!(outcome(&frank), Err("frank failed the second check".into()));
+    let gina = join("gina");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(gina.view().id.is_none(), "gina waits for the second handler");
+    assert_eq!(outcome(&gina), Ok(()));
+    assert_eq!(server.players().len(), 4);
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("connecting alice 1 alice true"), "{said}");
+    // Their `oldID` is the very `source` they had while joining, held or not.
+    for name in ["alice", "dave", "gina"] {
+        assert!(said.contains(&format!("joining {name} was true same true")), "{said}");
+    }
+    assert!(said.contains("[gate] refused \"mallory\" joining"), "{said}");
+    drop((alice, mallory, bob, eve, carol, dave, frank, gina));
+    drop((host, own));
 }

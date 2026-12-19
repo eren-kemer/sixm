@@ -480,18 +480,27 @@ fn own_play() -> std::sync::MutexGuard<'static, Own> {
 }
 
 /// The play block the puppets' clips use (2026-12-12, live), with `flags`
-/// at +0x38: dictionary +8, clip +12, two 1.0 at +0x18/+0x1C, the duration
-/// at +0x28.
+/// at +0x38: dictionary +8, clip +12, the speed at +0x14, two 1.0 at
+/// +0x18/+0x1C, the duration at +0x28. At speed 0 the body takes the clip's
+/// first frame and stays in it (bones and clip time read live, 2026-12-17):
+/// right for a puppet, whose clip time [`DRIVE`] sets, not for us.
 fn play_block(dict: u32, clip: u32, flags: u32, duration: Option<u32>) -> Box<[u8; 0x200]> {
     let mut block = Box::new([0u8; 0x200]);
     block[8..12].copy_from_slice(&dict.to_le_bytes());
     block[12..16].copy_from_slice(&clip.to_le_bytes());
+    block[0x14..0x18].copy_from_slice(&1f32.to_le_bytes());
     block[0x18..0x1C].copy_from_slice(&1f32.to_le_bytes());
     block[0x1C..0x20].copy_from_slice(&1f32.to_le_bytes());
     block[DURATION_AT..DURATION_AT + 4]
         .copy_from_slice(&duration.unwrap_or(u32::MAX).to_le_bytes());
     block[0x38..0x3C].copy_from_slice(&flags.to_le_bytes());
     block
+}
+
+/// The flags of a clip of ours. Seen 2026-12-17: 1 starts it again at its end;
+/// without it the clip ends there and the body goes back to standing.
+fn own_flags(once: bool) -> u32 {
+    if once { 0x4000 } else { 0x4001 }
 }
 
 /// A name or `0x…` number as the title's hash.
@@ -516,9 +525,9 @@ fn resource_name_hash(word: &str) -> Option<u32> {
 /// How a resource's clip runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct How {
-    /// Ms it runs: a one-shot's length, or a loop's timer (none: until stopped).
+    /// Ms it runs at most (none: a one-shot to its end, a loop until stopped).
     pub duration: Option<u32>,
-    /// A one-shot: it needs its length, and ends by itself after it.
+    /// A one-shot: it ends by itself at the clip's end.
     pub once: bool,
     /// Walking ends it.
     pub cancel_on_move: bool,
@@ -531,10 +540,37 @@ const MOVE_BLEND: f32 = 4.;
 /// Past this the left stick counts as walking.
 const STICK_MOVES: f32 = 0.35;
 
+/// Where W, A, S and D are on a US keyboard (scan codes), and those letters.
+/// The walking keys are in these places on every keyboard: Z, Q, S and D on a
+/// French one, where W does something else.
+const WASD: [(u32, u32); 4] = [(0x11, 0x57), (0x1E, 0x41), (0x1F, 0x53), (0x20, 0x44)];
+
+/// The key in that place, or the letter where the system can't tell.
+fn key_at((place, letter): (u32, u32), vk_at: impl Fn(u32) -> u32) -> u32 {
+    match vk_at(place) {
+        0 => letter,
+        key => key,
+    }
+}
+
+/// The virtual key in a place of the keyboard, in the player's layout.
+fn vk_at(scan: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyW};
+        // SAFETY: a lookup without pointers.
+        unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scan;
+        0
+    }
+}
+
 /// Whether the player asks to walk: W, A, S or D, or the left stick.
-fn moving_input(m: &Mod) -> bool {
-    const WASD: [u32; 4] = [0x57, 0x41, 0x53, 0x44];
-    WASD.iter().any(|&k| m.key_down(k))
+pub(crate) fn moving_input(m: &Mod) -> bool {
+    WASD.iter().any(|&key| m.key_down(key_at(key, vk_at)))
         || crate::pad_source::sample(m).is_some_and(|p| p.left_x.hypot(p.left_y) > STICK_MOVES)
 }
 
@@ -548,9 +584,6 @@ pub fn request(owner: &str, dict: &str, clip: &str, how: How) -> Result<(), &'st
     if duration.is_some_and(|d| d == 0 || d > LONGEST_MS) {
         return Err("duration: 1 to 600000 ms");
     }
-    if how.once && duration.is_none() {
-        return Err("once: give the clip's length as duration");
-    }
     if how.prop.is_some_and(|p| !p.bounded()) {
         return Err("prop: a model and a bone below 4096");
     }
@@ -560,7 +593,7 @@ pub fn request(owner: &str, dict: &str, clip: &str, how: How) -> Result<(), &'st
     own.pending = Some(OwnPlay {
         dict,
         clip,
-        flags: 0x4000,
+        flags: own_flags(how.once),
         duration,
         cancel_on_move: how.cancel_on_move,
         prop: how.prop,
@@ -572,13 +605,34 @@ pub fn request(owner: &str, dict: &str, clip: &str, how: How) -> Result<(), &'st
 
 /// `anim.stop([blend])` from `owner`: only what it asked is stopped.
 pub fn request_stop(owner: &str, blend: f32) -> bool {
-    let mut own = own_play();
+    stop_where(&mut own_play(), owner, blend, None)
+}
+
+/// `anim.stop(blend, dict, clip)` from `owner`: only that clip of its own,
+/// asked for (dropped before it plays) or running (stopped). False for a
+/// name `anim.play` would refuse.
+pub fn request_stop_named(owner: &str, blend: f32, dict: &str, clip: &str) -> bool {
+    let (Some(dict), Some(clip)) = (resource_name_hash(dict), resource_name_hash(clip)) else {
+        return false;
+    };
+    stop_where(&mut own_play(), owner, blend, Some((dict, clip)))
+}
+
+/// Stops `owner`'s clip, asked or running, or only the one that is `named`.
+fn stop_where(own: &mut Own, owner: &str, blend: f32, named: Option<(u32, u32)>) -> bool {
     let mine = |o: &Option<String>| o.as_deref() == Some(owner);
-    let pending = own.pending.as_ref().is_some_and(|p| mine(&p.owner));
+    let is = |dict: u32, clip: u32| named.is_none_or(|n| n == (dict, clip));
+    let pending = own
+        .pending
+        .as_ref()
+        .is_some_and(|p| mine(&p.owner) && is(p.dict, p.clip));
     if pending {
         own.pending = None;
     }
-    let running = own.current.as_ref().is_some_and(|c| mine(&c.owner));
+    let running = own
+        .current
+        .as_ref()
+        .is_some_and(|c| mine(&c.owner) && is(c.dict, c.clip));
     if running {
         own.stop = Some(if blend.is_finite() {
             blend.clamp(0., 10.)
@@ -595,6 +649,30 @@ pub fn playing_for(owner: &str) -> bool {
     let mine = |o: &Option<String>| o.as_deref() == Some(owner);
     own.pending.as_ref().is_some_and(|p| mine(&p.owner))
         || (own.playing && own.current.as_ref().is_some_and(|c| mine(&c.owner)))
+}
+
+/// `anim.is(dict, clip)` for `owner`: `"playing"` when that clip of its own
+/// runs on our ped as the game says, `"asked"` while it waits to start,
+/// else none (also for a name `anim.play` would refuse).
+pub fn is_for(owner: &str, dict: &str, clip: &str) -> Option<&'static str> {
+    let named = (resource_name_hash(dict)?, resource_name_hash(clip)?);
+    which(&own_play(), owner, named)
+}
+
+fn which(own: &Own, owner: &str, named: (u32, u32)) -> Option<&'static str> {
+    let mine = |o: &Option<String>| o.as_deref() == Some(owner);
+    if own.playing
+        && own
+            .current
+            .as_ref()
+            .is_some_and(|c| mine(&c.owner) && (c.dict, c.clip) == named && own.stop.is_none())
+    {
+        return Some("playing");
+    }
+    own.pending
+        .as_ref()
+        .is_some_and(|p| mine(&p.owner) && (p.dict, p.clip) == named)
+        .then_some("asked")
 }
 
 /// A resource stops: what it played on our ped ends with it.
@@ -960,6 +1038,24 @@ mod tests {
     }
 
     #[test]
+    fn walking_keys_are_places_not_letters() {
+        let french = |place| [(0x11, 0x5A), (0x1E, 0x51), (0x1F, 0x53), (0x20, 0x44)].iter().find(|k| k.0 == place).unwrap().1;
+        assert_eq!(WASD.map(|k| key_at(k, french)), [0x5A, 0x51, 0x53, 0x44], "Z, Q, S, D");
+        assert_eq!(WASD.map(|k| key_at(k, |_| 0)), [0x57, 0x41, 0x53, 0x44], "the letters where nothing tells");
+    }
+
+    #[test]
+    fn a_loop_starts_again_and_a_one_shot_needs_no_length() {
+        let _turn = OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let flags = |how| {
+            request("rp-anim", "dict", "clip", how).unwrap();
+            own_play().pending.take().unwrap().flags
+        };
+        assert_eq!(flags(How::default()) & 1, 1);
+        assert_eq!(flags(How { once: true, ..How::default() }) & 1, 0);
+    }
+
+    #[test]
     fn a_duration_goes_where_all_ones_hold_the_clip() {
         assert_eq!(&play_block(1, 2, 0x4000, Some(4_500))[0x28..0x2C], &4_500u32.to_le_bytes());
     }
@@ -971,7 +1067,6 @@ mod tests {
         assert!(request("rp-anim", "dict with space", "clip", How::default()).is_err());
         assert!(request("rp-anim", "dict", "clip", How { duration: Some(0), ..How::default() }).is_err());
         assert!(request("rp-anim", "dict", "clip", How { duration: Some(LONGEST_MS + 1), ..How::default() }).is_err());
-        assert!(request("rp-anim", "dict", "clip", How { once: true, ..How::default() }).is_err());
         request("rp-anim", "ambient@iteminteraction@cellphone@lh@portrait@hud", "texting_portrait", How { duration: Some(3_000), cancel_on_move: true, ..How::default() }).unwrap();
         assert!(request("rp-anim", "d", "c", How { prop: Some(larp_net::proto::Prop { model: 1, bone: 4096, offset: None, rotation: None }), ..How::default() }).is_err());
         {
@@ -997,6 +1092,7 @@ mod tests {
     fn own_play_block_is_the_puppets_block() {
         let b = play_block(0x1122_3344, 0x5566_7788, 0x4000, None);
         assert_eq!(&b[8..16], &[0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55]);
+        assert_eq!(&b[0x14..0x18], &[0, 0, 0x80, 0x3F], "at speed 0 the clip never leaves its first frame");
         assert_eq!(&b[0x18..0x20], &[0, 0, 0x80, 0x3F, 0, 0, 0x80, 0x3F]);
         assert_eq!(&b[0x28..0x2C], &[0xFF; 4]);
         assert_eq!(&b[0x38..0x3C], &[0, 0x40, 0, 0]);
@@ -1084,6 +1180,35 @@ mod tests {
             let late = t + Duration::from_millis(LOAD_WITHIN_MS as u64 + 1);
             assert!(tick(&mut own, Some(ONE), true, false, late).is_empty());
             assert!(own.pending.is_none() && own.current.is_none());
+        }
+
+        /// A loop plays while its replacement's dictionary never loads: each
+        /// is asked about and stopped by its own names.
+        #[test]
+        fn a_clip_is_told_from_the_one_waiting_to_replace_it() {
+            let t = Instant::now();
+            let mut own = Own::new();
+            own.current = Some(running(0xA, ONE, t, false));
+            own.pending = Some(asked(0xB, t));
+            assert!(tick(&mut own, Some(ONE), false, false, t).contains(&Act::Load(0xB)));
+            assert_eq!(which(&own, "r", (0xA, 2)), Some("playing"));
+            assert_eq!(which(&own, "r", (0xB, 2)), Some("asked"));
+            assert_eq!(which(&own, "other", (0xA, 2)), None, "another resource's clip");
+            // Stopping the one that never came leaves the loop playing.
+            assert!(stop_where(&mut own, "r", 1., Some((0xB, 2))));
+            assert!(own.pending.is_none() && own.stop.is_none());
+            assert_eq!(which(&own, "r", (0xA, 2)), Some("playing"));
+            assert!(!stop_where(&mut own, "r", 1., Some((0xC, 2))), "a clip that is neither");
+            // Asked again, it never loads and goes: the loop still plays.
+            own.pending = Some(asked(0xB, t));
+            let late = t + Duration::from_millis(LOAD_WITHIN_MS as u64 + 1);
+            tick(&mut own, Some(ONE), false, false, late);
+            assert_eq!(which(&own, "r", (0xB, 2)), None);
+            assert_eq!(which(&own, "r", (0xA, 2)), Some("playing"));
+            // Stopping the loop by its names: no longer playing from that call.
+            assert!(stop_where(&mut own, "r", 0.5, Some((0xA, 2))));
+            assert_eq!(own.stop, Some(0.5));
+            assert_eq!(which(&own, "r", (0xA, 2)), None);
         }
 
         #[test]

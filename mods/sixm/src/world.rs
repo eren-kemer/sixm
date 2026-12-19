@@ -113,6 +113,12 @@ fn ped_args(model:u64,at:Vector3,heading_degrees:f32,d:[u32;3]) -> Args {
         .u64(first).u64(u64::from(d[2])).u64(0).u64(0).u64(0).u64(ID_BOX)
 }
 
+/// [`request_ped`], in a look made to measure (`crate::outfit::made`).
+pub(crate) fn request_ped_made(m: &Mod, model: u64, at: Vector3, heading_degrees: f32, name: [u32; 3]) -> bool {
+    let args = ped_args(model, at, heading_degrees, name);
+    crate::spawn_trace::trace(m, crate::spawn_trace::Operation::Ped, || m.call(n::CREATE_PED, &args).is_some())
+}
+
 pub(crate) fn request_ped_with_preset(m:&Mod, model:u64, at:Vector3, heading_degrees:f32, key:Option<u32>) -> (bool,Option<u32>) {
     let descriptor=key.and_then(|k|crate::outfit::spawn_preset_descriptor(model,k));
     let actual=key.filter(|_|descriptor.is_some());
@@ -749,9 +755,23 @@ pub(crate) fn try_delete(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
 /// Asks for an object of ours to go; DELETE_OBJECT takes the id's address.
 /// It clears the id even when it refuses, so that says nothing.
 pub(crate) fn delete_object(m: &Mod, entity: Guid) {
-    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) { return; }
+    let _ = request_object_delete(m, entity);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ObjectDeleteRequest { Sent, AwaitingPrior, NoReply }
+
+/// Dispatch only. A return from the native is not proof that the object is gone.
+pub(crate) fn request_object_delete(m: &Mod, entity: Guid) -> ObjectDeleteRequest {
+    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) {
+        return ObjectDeleteRequest::AwaitingPrior;
+    }
     let mut var = entity;
-    m.call(n::DELETE_OBJECT, &Args::new().ptr(&raw mut var));
+    if m.call(n::DELETE_OBJECT, &Args::new().ptr(&raw mut var)).is_some() {
+        ObjectDeleteRequest::Sent
+    } else {
+        ObjectDeleteRequest::NoReply
+    }
 }
 
 /// Every delete sixm asks the game for, lately. The game removes an entity
@@ -1131,6 +1151,31 @@ fn a_weapon_is_found_in_the_hand_or_stowed() {
     assert_eq!(carried_at(0x362c_337e, holds), None);
 }
 
+/// Off with `SIXM_NO_CARRIED_WEAPONS=1`: ours aren't sent and copies keep
+/// whatever they were handed, as before carried weapons were shared.
+pub fn carried_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("SIXM_NO_CARRIED_WEAPONS").as_deref() == Ok("1"))
+}
+
+/// Every weapon `ped` carries, in the hand or stowed, as the game says at
+/// each carry place: 32-bit hashes, without unarmed. None when the game
+/// answered at no place (no ped, or not now).
+pub fn carried(m: &Mod, ped: Guid) -> Option<Vec<u32>> {
+    let mut answered = false;
+    let mut out = Vec::new();
+    for at in CARRIED_AT {
+        let mut hash = 0u64;
+        let r = m.call(n::GET_CURRENT_PED_WEAPON, &Args::new().guid(ped).ptr(&raw mut hash).int(at).bool(false));
+        answered |= r.is_some();
+        if r.is_some_and(|r| r.bool()) {
+            let w = (hash & 0xffff_ffff) as u32;
+            if w != 0 && u64::from(w) != UNARMED { out.push(w); }
+        }
+    }
+    answered.then(|| larp_net::proto::carried_list(out))
+}
+
 /// Takes `weapon` from `ped`, in the hand or stowed. None: it carries none
 /// that could be found; false: the game would not say which one it is.
 /// `_REMOVE_WEAPON_FROM_PED_BY_GUID(ped, &guid, 0)`, checked live.
@@ -1172,8 +1217,29 @@ pub(crate) fn equip(m: &Mod, ped: Guid, weapon: u64, request: bool) -> bool {
 /// Checked live: 119 of the 168 weapons arrive this way; asking for ammo
 /// refuses those that take none.
 pub fn give_weapon(m: &Mod, ped: Guid, weapon: u32) {
-    let args = Args::new().guid(ped).u64(0).u64(0).u64(weapon.into()).u64(0).u64(0).u64(0).u64(0).int(0);
-    m.call(n::_GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &args);
+    m.call(n::_GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &give_args(ped, weapon));
+}
+
+/// The last slot is the type of the result object the native makes, as on
+/// the create natives ([`ID_BOX`]). Left 0, the title's sweep of script memory
+/// steps by too small a size and lands inside the object; where the word there
+/// isn't zero it reads it as a header and faults. The PS5 port's author caught
+/// it there (game+0x2c070e4, garbage collector, 2026-12-18): 0 crashed, ID_BOX
+/// held through 256 checked gives. Not seen on PC yet, but the same call.
+fn give_args(ped: Guid, weapon: u32) -> Args {
+    Args::new().guid(ped).u64(0).u64(0).u64(weapon.into()).u64(0).u64(0).u64(0).u64(0).u64(ID_BOX)
+}
+
+#[cfg(test)]
+mod give_weapon_tests {
+    use super::*;
+    #[test]
+    fn a_weapon_is_given_with_the_id_box_as_its_result_type() {
+        let args = give_args(Guid::default(), 0x1b06d571);
+        let s = args.slots();
+        assert_eq!(s.last().copied(), Some(ID_BOX));
+        assert!(s.contains(&0x1b06d571));
+    }
 }
 
 /// The ammo type of `weapon` as `ped` has it; none for one that takes no
@@ -1781,3 +1847,121 @@ mod camera_tests {
 #[cfg(test)]
 #[path = "world_retirement_tests.rs"]
 mod retirement_tests;
+/// The local player's current wanted level (`GET_PLAYER_WANTED_LEVEL`),
+/// clamped to `0..=larp_net::MAX_WANTED_LEVEL`. The game (1.0.2.1) takes the
+/// 128-bit player ped [`Guid`] (`q q -> q`), not a 1-slot player index.
+pub fn wanted_level(m: &Mod, ped: Guid) -> Option<u8> {
+    larp_mod_api::script::player::get_player_wanted_level(m, ped)
+        .map(|n| n.clamp(0, i32::from(larp_net::MAX_WANTED_LEVEL)) as u8)
+}
+
+/// Clears the local player's wanted level (`CLEAR_PLAYER_WANTED_LEVEL`,
+/// `q q -> void`).
+pub fn clear_wanted(m: &Mod, ped: Guid) -> bool {
+    larp_mod_api::script::player::clear_player_wanted_level(m, ped).is_some()
+}
+
+/// Raises the local player's wanted level to `level` (`1..=MAX_WANTED_LEVEL`)
+/// via Build 193's tested `LAW::_RAISE_PLAYER_WANTED_LEVEL` (`q q i -> void`).
+///
+/// Lowering from a higher level must clear on a prior frame before raising,
+/// because calling `CLEAR_PLAYER_WANTED_LEVEL` and `_RAISE_PLAYER_WANTED_LEVEL`
+/// in the same tick lets the pending clear wipe the raise back to `0`.
+pub fn raise_wanted(m: &Mod, ped: Guid, level: u8) -> bool {
+    let clamped = i32::from(level.min(larp_net::MAX_WANTED_LEVEL));
+    if clamped <= 0 {
+        return false;
+    }
+    larp_mod_api::script::law::raise_player_wanted_level(m, ped, clamped).is_some()
+}
+
+/// Whether the local player is currently being arrested
+/// (`IS_PLAYER_BEING_ARRESTED(ped, false)`, `q q i -> q`).
+pub fn being_arrested(m: &Mod, ped: Guid) -> bool {
+    m.call(
+        n::IS_PLAYER_BEING_ARRESTED,
+        &Args::new().guid(ped).bool(false),
+    )
+    .is_some_and(|r| r.bool())
+}
+
+/// Resets the local player's arrest state (`RESET_PLAYER_ARREST_STATE`,
+/// `q q -> void`) so the single-player busted sequence does not trigger.
+pub fn reset_arrest_state(m: &Mod, ped: Guid) -> bool {
+    m.call(n::RESET_PLAYER_ARREST_STATE, &Args::new().guid(ped))
+        .is_some()
+}
+
+/// The entity that killed `ped` (`GET_PED_SOURCE_OF_DEATH`, `v -> v`), or
+/// `None` if unknown or `Guid::NONE`.
+pub fn ped_source_of_death(m: &Mod, ped: Guid) -> Option<Guid> {
+    m.call(n::GET_PED_SOURCE_OF_DEATH, &Args::new().guid(ped))
+        .map(|r| r.guid())
+        .filter(|g| g.is_some())
+}
+
+/// The weapon or damage hash that killed `ped` (`GET_PED_CAUSE_OF_DEATH`,
+/// `v -> q`).
+pub fn ped_cause_of_death(m: &Mod, ped: Guid) -> Option<u64> {
+    m.call(n::GET_PED_CAUSE_OF_DEATH, &Args::new().guid(ped))
+        .map(|r| r.0[0])
+}
+
+/// `ped`'s default relationship group hash
+/// (`GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH`, `v -> q`).
+pub fn rel_group_default(m: &Mod, ped: Guid) -> Option<u32> {
+    m.call(
+        n::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH,
+        &Args::new().guid(ped),
+    )
+    .map(|r| r.uint())
+}
+
+/// Compile-time ASCII-lowercasing Jenkins one-at-a-time hash matching the
+/// title's name hashes (`crate::script_markers::joaat`).
+const fn joaat(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = h.wrapping_add(bytes[i].to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+const REL_GROUP_COP: u32 = joaat("COP");
+const REL_GROUP_ARMY: u32 = joaat("ARMY");
+const REL_GROUP_SECURITY_GUARD: u32 = joaat("SECURITY_GUARD");
+const REL_GROUP_LAW: u32 = joaat("LAW");
+
+/// Whether `hash` is one of the title's law-enforcement relationship groups.
+pub fn is_law_rel_group(hash: u32) -> bool {
+    matches!(
+        hash,
+        REL_GROUP_COP | REL_GROUP_ARMY | REL_GROUP_SECURITY_GUARD | REL_GROUP_LAW
+    )
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::*;
+
+    #[test]
+    fn law_relationship_groups_match_title_joaat() {
+        for name in ["COP", "ARMY", "SECURITY_GUARD", "LAW"] {
+            assert!(
+                is_law_rel_group(crate::script_markers::joaat(name)),
+                "{name}"
+            );
+        }
+        assert_eq!(joaat("CRIMINAL"), CRIMINAL);
+        assert!(!is_law_rel_group(0));
+        assert!(!is_law_rel_group(CRIMINAL));
+        assert!(!is_law_rel_group(REL_GROUP_FRIEND));
+    }
+}

@@ -13,7 +13,7 @@ pub const MAX_CORNERS: usize = 65_535;
 pub const MAX_TRIANGLES: usize = 131_072;
 type Checked<T> = Result<T, &'static str>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fingerprint {
     pub sha256: [u8; 32],
     pub len: u32,
@@ -39,6 +39,8 @@ pub struct Corner {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub rgba: [u8; 4],
+    /// Rebased UV from a repeating picture; never stored in v1 .s6mo.
+    pub uv: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,11 +89,13 @@ fn lookup(target: Target, stock: &[Stock], seen: &mut Vec<(u8, u16)>) -> Checked
     Ok(s)
 }
 
-fn check_corner(c: Corner, s: Stock) -> Checked<()> {
-    for ((v, lo), hi) in c.position.into_iter().zip(s.low).zip(s.high) {
-        if !v.is_finite() || v < lo || v > hi {
-            return Err("corner nonfinite or outside stock part box");
-        }
+/// How far from the part's own origin a corner may be, in metres. Outside the stock part's box
+/// a part can only go in grown (with a box of its own); fitted in place it stays stock.
+pub const MOST_REACH: f32 = 1000.;
+
+fn check_corner(c: Corner, _: Stock) -> Checked<()> {
+    if c.position.iter().any(|v| !v.is_finite() || v.abs() > MOST_REACH) {
+        return Err("corner nonfinite or more than 1000 m from the part's origin");
     }
     let norm = c.normal.iter().map(|v| v * v).sum::<f32>();
     if !(0.98..=1.02).contains(&norm) {
@@ -217,6 +221,7 @@ fn read(bytes: &[u8], stock: &[Stock], collect: bool) -> Checked<Vec<Part>> {
                 position: r.vector()?,
                 normal: r.vector()?,
                 rgba: r.bytes()?,
+                uv: None,
             };
             check_corner(c, s)?;
             if collect {
@@ -275,6 +280,7 @@ mod tests {
             position,
             normal: [0., 0., 1.],
             rgba: [255, 25, 60, 255],
+            uv: None,
         });
         (
             stock,
@@ -317,7 +323,7 @@ mod tests {
             assert!(decode(&bad, &[s]).is_err(), "offset {offset}");
         }
         for (at, value) in [
-            (91, 1.01f32),
+            (91, 1001f32),
             (95, f32::NAN),
             (103, f32::INFINITY),
             (111, 0.),
