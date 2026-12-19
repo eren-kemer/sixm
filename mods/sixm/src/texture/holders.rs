@@ -4,6 +4,12 @@
 //! that fails part way puts back what was there, and a give-back or a
 //! put-back the runner failed is kept and tried again. The pictures the
 //! book keeps for that are capped in bytes, for all holders together.
+//!
+//! The book keeps two records per texture: who holds it and with which
+//! picture (what should show), and the picture the runner last confirmed
+//! it shows. A failed runner call changes neither; only a confirmed paint
+//! or clear moves the second. What waits on the runner is where the two
+//! differ, and the bytes counted are both records' pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -52,24 +58,28 @@ struct Undone {
     unclear: usize,
 }
 
-/// How long the book waits between tries of an owed give-back on its own.
+/// How long the book waits between tries of what the runner refused.
 const RETRY: Duration = Duration::from_secs(1);
 
 /// The decoded pictures the book may keep, all holders together, counting
 /// a picture shared by several textures once: one 8192 a side picture.
 pub(crate) const MOST_BYTES: usize = 8192 * 8192 * 4;
 
+/// How often [`Book::retire`] asks the runner before the mod goes.
+const RETIRE_TRIES: usize = 3;
+
 pub(crate) struct Book {
+    /// Who holds each texture, and the picture that should show there.
     held: HashMap<Id, (Holder, Arc<Picture>)>,
-    /// Held textures whose holder's picture the runner refused to paint back
-    /// after a failed request: still that holder's, and painted again by
-    /// [`Book::retry`]. A newer paint or the holder's give-back ends it.
-    unshown: HashSet<Id>,
-    /// Clears the runner refused, by the holder that asked, with the
-    /// picture still on the runner (counted in [`Book::kept_bytes`] until
-    /// the clear works): tried again by [`Book::retry`] and before every
-    /// later paint or give-back.
-    owed: HashMap<Id, (Holder, Option<Arc<Picture>>)>,
+    /// The picture the runner last confirmed on each texture. Moved only by
+    /// a paint or clear the runner accepted, never by a refusal. A texture
+    /// here that nobody holds is an owed clear; a held texture whose
+    /// picture is not this one waits to be painted back. Counted in
+    /// [`Book::kept_bytes`] until the runner confirms it is gone.
+    shown: HashMap<Id, Arc<Picture>>,
+    /// Whether the runner refused something since the records last agreed:
+    /// `retry` looks only then, not every frame.
+    refused: bool,
     /// When `retry` tries again next.
     next_try: Option<Instant>,
     most_bytes: usize,
@@ -79,8 +89,8 @@ impl Default for Book {
     fn default() -> Self {
         Book {
             held: HashMap::new(),
-            unshown: HashSet::new(),
-            owed: HashMap::new(),
+            shown: HashMap::new(),
+            refused: false,
             next_try: None,
             most_bytes: MOST_BYTES,
         }
@@ -89,6 +99,10 @@ impl Default for Book {
 
 fn mb(bytes: usize) -> String {
     format!("{:.1} MB", bytes as f64 / (1 << 20) as f64)
+}
+
+fn accepted(answer: Result<i32, String>) -> bool {
+    answer.is_ok_and(|n| n >= 0)
 }
 
 impl Book {
@@ -108,40 +122,78 @@ impl Book {
         ids
     }
 
-    /// Tries the owed give-backs again. An id someone painted since is no
-    /// longer owed (paint takes it out).
+    /// Owed clears: textures the runner still shows a picture on that
+    /// nobody holds.
+    fn owed(&self) -> Vec<Id> {
+        let mut ids: Vec<Id> = self
+            .shown
+            .keys()
+            .filter(|id| !self.held.contains_key(id))
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Held textures the runner doesn't show their holder's picture on.
+    fn unshown(&self) -> Vec<Id> {
+        let mut ids: Vec<Id> = self
+            .held
+            .iter()
+            .filter(|(id, (_, p))| !self.shown.get(id).is_some_and(|s| Arc::ptr_eq(s, p)))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Asks the runner to clear `ids`; on its yes they show nothing of ours.
+    fn clear(&mut self, r: &mut dyn Runner, ids: &[Id]) -> Result<i32, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let answer = r.clear(ids);
+        if accepted(answer.clone()) {
+            for id in ids {
+                self.shown.remove(id);
+            }
+        } else {
+            self.refused = true;
+        }
+        answer
+    }
+
+    /// Asks the runner to paint `ids` with `pic`; on its yes they show it.
+    fn show(&mut self, r: &mut dyn Runner, ids: &[Id], pic: &Arc<Picture>) -> Result<i32, String> {
+        let answer = r.replace(ids, pic.width, pic.height, &pic.rgba);
+        if accepted(answer.clone()) {
+            for id in ids {
+                self.shown.insert(*id, pic.clone());
+            }
+        } else {
+            self.refused = true;
+        }
+        answer
+    }
+
+    /// Tries the owed clears again.
     fn settle(&mut self, r: &mut dyn Runner) {
-        if self.owed.is_empty() {
-            return;
-        }
-        let ids: Vec<Id> = self.owed.keys().copied().collect();
-        if r.clear(&ids).is_ok_and(|n| n >= 0) {
-            self.owed.clear();
-        }
+        let ids = self.owed();
+        let _ = self.clear(r, &ids);
     }
 
     /// Paints the unshown textures with their holder's picture again.
     fn repaint(&mut self, r: &mut dyn Runner) {
         let mut groups: Vec<(Arc<Picture>, Vec<Id>)> = Vec::new();
-        for id in &self.unshown {
-            let Some((_, pic)) = self.held.get(id) else {
-                continue;
-            };
+        for id in self.unshown() {
+            let pic = &self.held[&id].1;
             match groups.iter_mut().find(|(p, _)| Arc::ptr_eq(p, pic)) {
-                Some((_, ids)) => ids.push(*id),
-                None => groups.push((pic.clone(), vec![*id])),
+                Some((_, ids)) => ids.push(id),
+                None => groups.push((pic.clone(), vec![id])),
             }
         }
-        self.unshown.retain(|id| self.held.contains_key(id));
         for (pic, ids) in groups {
-            if r.replace(&ids, pic.width, pic.height, &pic.rgba)
-                .is_ok_and(|n| n >= 0)
-            {
-                for id in ids {
-                    self.unshown.remove(&id);
-                    self.owed.remove(&id);
-                }
-            }
+            let _ = self.show(r, &ids, &pic);
         }
     }
 
@@ -150,15 +202,15 @@ impl Book {
         self.held.len()
     }
 
-    /// Every picture the book keeps or the runner may still show for it:
-    /// the held ones and those of clears not yet done.
+    /// Every picture the book keeps or the runner may still show: the held
+    /// ones and the shown ones.
     fn pictures(&self) -> impl Iterator<Item = &Arc<Picture>> {
         let held = self.held.values().map(|(_, p)| p);
-        held.chain(self.owed.values().filter_map(|(_, p)| p.as_ref()))
+        held.chain(self.shown.values())
     }
 
     /// The bytes of the pictures the book keeps now, each once, with those
-    /// of clears the runner has not done yet.
+    /// the runner may still show.
     pub(crate) fn kept_bytes(&self) -> usize {
         let mut seen: HashSet<*const Picture> = HashSet::new();
         self.pictures()
@@ -167,26 +219,26 @@ impl Book {
             .sum()
     }
 
-    /// What waits on the runner: (give-backs owed, earlier pictures not yet
+    /// What waits on the runner: (clears owed, earlier pictures not yet
     /// painted back).
     pub(crate) fn pending(&self) -> (usize, usize) {
-        (self.owed.len(), self.unshown.len())
+        (self.owed().len(), self.unshown().len())
     }
 
-    /// Tries the owed give-backs again, at most once a [`RETRY`]: called
-    /// every frame, so a failed give-back (a stopped resource's) is not
-    /// left until someone paints or clears again.
+    /// Tries what the runner refused again, at most once a [`RETRY`]:
+    /// called every frame, so a failed give-back (a stopped resource's) is
+    /// not left until someone paints or clears again.
     pub(crate) fn retry(&mut self, r: &mut dyn Runner, now: Instant) {
-        let idle = self.owed.is_empty() && self.unshown.is_empty();
-        if idle || self.next_try.is_some_and(|t| now < t) {
+        if !self.refused || self.next_try.is_some_and(|t| now < t) {
+            return;
+        }
+        if self.pending() == (0, 0) {
+            (self.refused, self.next_try) = (false, None);
             return;
         }
         self.next_try = Some(now + RETRY);
         self.settle(r);
         self.repaint(r);
-        if self.owed.is_empty() && self.unshown.is_empty() {
-            self.next_try = None;
-        }
     }
 
     /// Paints for `who`, one runner call per picture. A texture another
@@ -233,13 +285,10 @@ impl Book {
             if ids.is_empty() {
                 continue;
             }
-            let pic = &p.picture;
-            let why = match r.replace(&ids, pic.width, pic.height, &pic.rgba) {
+            let why = match self.show(r, &ids, &p.picture) {
                 Ok(n) if n >= 0 => {
                     for id in &ids {
-                        self.owed.remove(id);
-                        self.unshown.remove(id);
-                        let old = self.held.insert(*id, (who.clone(), pic.clone()));
+                        let old = self.held.insert(*id, (who.clone(), p.picture.clone()));
                         if !before.iter().any(|(b, _)| b == id) {
                             before.push((*id, old));
                         }
@@ -254,7 +303,7 @@ impl Book {
                 return Err(why);
             }
             let n = before.len();
-            let u = self.undo(r, who, before);
+            let u = self.undo(r, before);
             let mut why = format!(
                 "{why}; {} of the {n} texture(s) this call had painted are put back",
                 n - u.unshown - u.unclear
@@ -281,71 +330,59 @@ impl Book {
         Ok(painted)
     }
 
-    /// Puts back what `who` painted over in a failed call: the earlier
-    /// holder's picture, or none. The pick's colours are not put back (the
-    /// pick no longer follows a texture someone took). An earlier picture
-    /// the runner refuses stays its holder's, unshown: this call's picture
-    /// is cleared from it and [`Book::retry`] paints it back. A texture
-    /// nobody held before whose clear the runner refuses is owed.
+    /// Puts back what a failed call painted over: the earlier holder's
+    /// picture (the pick's colour too, so the pick still follows it), or
+    /// none. An earlier picture the runner refuses stays its holder's: this
+    /// call's picture is cleared from it if the runner lets it, and
+    /// [`Book::retry`] paints it back. A texture nobody held before whose
+    /// clear the runner refuses keeps this call's picture counted until a
+    /// retried clear works.
     fn undo(
         &mut self,
         r: &mut dyn Runner,
-        who: &Holder,
         before: Vec<(Id, Option<(Holder, Arc<Picture>)>)>,
     ) -> Undone {
         let mut clear: Vec<Id> = Vec::new();
         // The earlier pictures, one runner call each.
-        let mut back: Vec<(Holder, Arc<Picture>, Vec<Id>)> = Vec::new();
+        let mut back: Vec<(Arc<Picture>, Vec<Id>)> = Vec::new();
         for (id, old) in before {
             match old {
-                None | Some((Holder::Pick, _)) => clear.push(id),
-                Some((h, pic)) => match back
-                    .iter_mut()
-                    .find(|(bh, bp, _)| *bh == h && Arc::ptr_eq(bp, &pic))
-                {
-                    Some((_, _, ids)) => ids.push(id),
-                    None => back.push((h, pic, vec![id])),
-                },
-            }
-        }
-        let mut waiting: Vec<(Id, Option<Arc<Picture>>)> = Vec::new();
-        for (h, pic, ids) in back {
-            let shown = r
-                .replace(&ids, pic.width, pic.height, &pic.rgba)
-                .is_ok_and(|n| n >= 0);
-            for id in &ids {
-                let mine = self.held.insert(*id, (h.clone(), pic.clone()));
-                if !shown {
-                    // This call's picture, still on the runner for now.
-                    waiting.push((*id, mine.map(|(_, p)| p)));
+                None => {
+                    self.held.remove(&id);
+                    clear.push(id);
+                }
+                Some((h, pic)) => {
+                    self.held.insert(id, (h, pic.clone()));
+                    match back.iter_mut().find(|(bp, _)| Arc::ptr_eq(bp, &pic)) {
+                        Some((_, ids)) => ids.push(id),
+                        None => back.push((pic, vec![id])),
+                    }
                 }
             }
         }
-        let unclear = match self.give_back(r, &clear, Some(who)) {
-            Ok(_) => 0,
-            Err(_) => clear.len(),
-        };
-        let unshown = waiting.len();
-        let mut shown = true;
-        if !waiting.is_empty() {
-            let ids: Vec<Id> = waiting.iter().map(|(id, _)| *id).collect();
-            self.unshown.extend(ids.iter().copied());
-            if !r.clear(&ids).is_ok_and(|n| n >= 0) {
-                shown = false;
-                self.owed
-                    .extend(waiting.into_iter().map(|(id, p)| (id, (who.clone(), p))));
+        let mut waiting: Vec<Id> = Vec::new();
+        for (pic, ids) in back {
+            if !accepted(self.show(r, &ids, &pic)) {
+                waiting.extend(ids);
             }
         }
+        let unclear = if accepted(self.clear(r, &clear)) {
+            0
+        } else {
+            clear.len()
+        };
+        let shown = waiting.is_empty() || accepted(self.clear(r, &waiting));
         Undone {
-            unshown,
+            unshown: waiting.len(),
             unclear,
             shown,
         }
     }
 
     /// Gives back those of `ids` that `who` holds; with no `who` (the F9
-    /// console's clear), whoever holds them. How many had an override. A
-    /// give-back the runner fails is owed, and tried again later.
+    /// console's clear), all of them, whoever holds them. How many had an
+    /// override. What the runner then still shows of ours is owed, and
+    /// tried again every second.
     pub(crate) fn give_back(
         &mut self,
         r: &mut dyn Runner,
@@ -366,30 +403,35 @@ impl Book {
             return Ok(0);
         }
         for id in &mine {
-            self.unshown.remove(id);
+            self.held.remove(id);
         }
-        let asked: Vec<(Id, (Holder, Option<Arc<Picture>>))> = mine
-            .iter()
-            .map(|id| {
-                let (h, p) = match self.held.remove(id) {
-                    Some((h, p)) => (h, Some(p)),
-                    None => (who.cloned().unwrap_or(Holder::Console), None),
-                };
-                (*id, (h, p))
-            })
-            .collect();
-        let why = match r.clear(&mine) {
+        let why = match self.clear(r, &mine) {
             Ok(n) if n >= 0 => return Ok(n as usize),
             Ok(n) => format!("the runner refused to give back {} ({n})", list(&mine)),
             Err(why) => why,
         };
-        self.owed.extend(asked);
-        Err(format!("{why} (tried again within a second)"))
+        let owed = mine.iter().filter(|id| self.shown.contains_key(id)).count();
+        if owed > 0 {
+            Err(format!("{why} ({owed} tried again every second)"))
+        } else {
+            Err(why)
+        }
     }
 
-    #[cfg(test)]
-    fn owed(&self) -> usize {
-        self.owed.len()
+    /// The mod is going: nothing will tick again, so every override the
+    /// book knows of (held, or still on the runner) is cleared now, asked a
+    /// few times. The textures the runner still shows a picture of ours on
+    /// after that, which stay until the game ends.
+    pub(crate) fn retire(&mut self, r: &mut dyn Runner) -> usize {
+        self.held.clear();
+        (self.refused, self.next_try) = (false, None);
+        for _ in 0..RETIRE_TRIES {
+            let ids = self.owed();
+            if ids.is_empty() || accepted(self.clear(r, &ids)) {
+                break;
+            }
+        }
+        self.shown.len()
     }
 }
 
@@ -487,12 +529,12 @@ mod tests {
         b.paint(&mut r, &res("a"), &on(&[X, Y])).unwrap();
         r.fail_clear = true;
         assert!(b.give_back(&mut r, &[X, Y], Some(&res("a"))).is_err());
-        assert_eq!(b.owed(), 2);
+        assert_eq!(b.owed().len(), 2);
         assert!(b.held_by(&res("a")).is_empty());
         // Painted again meanwhile: that one is no longer owed.
         r.fail_clear = false;
         b.paint(&mut r, &res("b"), &on(&[Y])).unwrap();
-        assert_eq!(b.owed(), 0);
+        assert_eq!(b.owed().len(), 0);
         assert!(!r.painted.contains_key(&X) && r.painted.contains_key(&Y));
     }
 
@@ -504,7 +546,7 @@ mod tests {
         assert!(b.give_back(&mut r, &[X], Some(&res("a"))).is_err());
         let t = Instant::now();
         b.retry(&mut r, t);
-        assert_eq!((r.clears, b.owed()), (2, 1), "tried, still failing");
+        assert_eq!((r.clears, b.owed().len()), (2, 1), "tried, still failing");
         // Not again within the second, however often the frame asks.
         b.retry(&mut r, t + RETRY / 2);
         assert_eq!(r.clears, 2);
@@ -512,7 +554,7 @@ mod tests {
         // painting or clearing meanwhile.
         r.fail_clear = false;
         b.retry(&mut r, t + RETRY);
-        assert_eq!((r.clears, b.owed()), (3, 0));
+        assert_eq!((r.clears, b.owed().len()), (3, 0));
         assert!(r.painted.is_empty());
         // Nothing owed: no runner calls.
         b.retry(&mut r, t + RETRY * 5);
@@ -728,5 +770,113 @@ mod tests {
         r.fail_clear = false;
         b.retry(&mut r, Instant::now());
         assert_eq!(b.kept_bytes(), 0);
+    }
+
+    #[test]
+    fn a_second_failed_clear_on_an_owed_texture_keeps_its_picture_counted() {
+        let (mut b, mut r) = (Book::default(), Fake::default());
+        b.most_bytes = 8;
+        b.paint(&mut r, &res("a"), &[with(1, &[X])]).unwrap();
+        r.fail_clear = true;
+        assert!(b.give_back(&mut r, &[X], Some(&res("a"))).is_err());
+        assert_eq!((b.pending(), b.kept_bytes()), ((1, 0), 4));
+        // The F9 console clears it again, and that fails too: the picture
+        // still on the runner stays counted and owed.
+        assert!(b.give_back(&mut r, &[X], None).is_err());
+        assert_eq!((b.pending(), b.kept_bytes()), ((1, 0), 4));
+        let t = Instant::now();
+        b.retry(&mut r, t);
+        assert_eq!((b.pending(), b.kept_bytes()), ((1, 0), 4));
+        assert_eq!(r.painted.get(&X), Some(&1));
+        // Meanwhile a request that fits only without it is refused.
+        let big = || Paint {
+            ids: vec![Y],
+            picture: Arc::new(Picture {
+                width: 2,
+                height: 1,
+                rgba: vec![5; 8],
+            }),
+        };
+        assert!(b.paint(&mut r, &res("b"), &[big()]).is_err());
+        // The runner recovers: the retry clears it and frees its bytes.
+        r.fail_clear = false;
+        b.retry(&mut r, t + RETRY);
+        assert_eq!((b.pending(), b.kept_bytes()), ((0, 0), 0));
+        assert!(r.painted.is_empty());
+        assert_eq!(b.paint(&mut r, &res("b"), &[big()]), Ok(1));
+    }
+
+    #[test]
+    fn stopping_during_a_failed_put_back_keeps_the_picture_left_on_the_runner() {
+        let (mut b, mut r) = (Book::default(), Fake::default());
+        b.paint(&mut r, &res("a"), &[with(7, &[X])]).unwrap();
+        // b's second picture, a's repaint and the clear of b's picture are
+        // all refused: X stays a's, and b's picture is what shows there.
+        r.fail_replace_after = Some(2);
+        r.fail_clear = true;
+        let why = b
+            .paint(&mut r, &res("b"), &[with(1, &[X]), with(2, &[Y])])
+            .unwrap_err();
+        assert!(why.contains("this call's picture shows there"), "{why}");
+        assert_eq!(b.holder(X), Some(&res("a")));
+        assert_eq!(r.painted.get(&X), Some(&1));
+        assert_eq!((b.pending(), b.kept_bytes()), ((0, 1), 8));
+        // a stops while waiting, and its clear is refused too: b's picture,
+        // the one on the runner, stays owed and counted, not a's.
+        assert!(b.give_back(&mut r, &[X], Some(&res("a"))).is_err());
+        assert_eq!(b.holder(X), None);
+        assert_eq!((b.pending(), b.kept_bytes()), ((1, 0), 4));
+        assert_eq!(b.shown[&X].rgba[0], 1, "b's picture is the one counted");
+        // Nothing paints a's picture back; the retry clears X once it can.
+        r.fail_replace_after = None;
+        r.fail_clear = false;
+        b.retry(&mut r, Instant::now());
+        assert_eq!((b.pending(), b.kept_bytes()), ((0, 0), 0));
+        assert!(r.painted.is_empty());
+    }
+
+    #[test]
+    fn a_failed_request_paints_the_picks_colour_back() {
+        let (mut b, mut r) = (Book::default(), Fake::default());
+        b.paint(&mut r, &Holder::Pick, &[with(3, &[X])]).unwrap();
+        // Only Y is refused.
+        struct FailY<'a>(&'a mut Fake);
+        impl Runner for FailY<'_> {
+            fn replace(&mut self, ids: &[Id], w: u32, h: u32, p: &[u8]) -> Result<i32, String> {
+                if ids.contains(&Y) {
+                    return Ok(-1);
+                }
+                self.0.replace(ids, w, h, p)
+            }
+            fn clear(&mut self, ids: &[Id]) -> Result<i32, String> {
+                self.0.clear(ids)
+            }
+        }
+        let paints = [with(1, &[X]), with(2, &[Y])];
+        assert!(
+            b.paint(&mut FailY(&mut r), &Holder::Console, &paints)
+                .is_err()
+        );
+        // Still the pick's, in its colour: the pick's stop gives it back.
+        assert_eq!(b.holder(X), Some(&Holder::Pick));
+        assert_eq!(r.painted.get(&X), Some(&3));
+        assert_eq!(b.give_back(&mut r, &[X], Some(&Holder::Pick)), Ok(1));
+        assert!(r.painted.is_empty());
+    }
+
+    #[test]
+    fn retiring_clears_everything_and_says_what_stays() {
+        let (mut b, mut r) = (Book::default(), Fake::default());
+        b.paint(&mut r, &res("a"), &[with(1, &[X])]).unwrap();
+        b.paint(&mut r, &Holder::Console, &[with(2, &[Y])]).unwrap();
+        r.fail_clear = true;
+        assert_eq!(b.retire(&mut r), 2);
+        assert_eq!(r.clears, RETIRE_TRIES);
+        r.fail_clear = false;
+        let (mut b, mut r) = (Book::default(), Fake::default());
+        b.paint(&mut r, &res("a"), &[with(1, &[X])]).unwrap();
+        b.paint(&mut r, &Holder::Pick, &[with(2, &[Y])]).unwrap();
+        assert_eq!(b.retire(&mut r), 0);
+        assert!(r.painted.is_empty() && b.held_count() == 0);
     }
 }
