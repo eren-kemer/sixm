@@ -339,8 +339,8 @@ pub mod clock {
     pub const GET_POSIX_TIME: u64 = 0x587b1baa6fcc752b;
     /// `void PAUSE_CLOCK(bool paused, Any p1)`
     ///
-    /// title+0x3CD53C0. Holds: the minutes read the same 4 s later. sixm stops the clock and sets it to the
-    /// server's every second.
+    /// title+0x3CD53C0. Holds: the minutes read the same 4 s later. FasterMP stops the clock and sets it to
+    /// the server's every second.
     pub const PAUSE_CLOCK: u64 = 0x6d40c881b2e5a6f3;
     /// `void SET_CLOCK_DATE(int p0, int p1, int p2)`
     pub const SET_CLOCK_DATE: u64 = 0xa9d6be1dfd52cf6d;
@@ -456,7 +456,7 @@ pub mod decorator {
     pub const DECOR_SET_INT: u64 = 0xad59f6f01770b280;
     /// `bool DECOR_SET_STRING(Entity entity, uint32_t name, uint32_t value_hash)`
     ///
-    /// title+0x3CDA300. Takes a 32-bit value (a string's hash, as GTA V stores string decorators), not a
+    /// title+0x3CDA300. Takes a 32-bit value (a string's hash, as FiveM stores string decorators), not a
     /// string. Returned true on a type-2 name but _DECOR_GET_STRING read 0: the right type number is not
     /// known yet.
     ///
@@ -774,7 +774,7 @@ pub mod entity {
     pub const SET_ENTITY_PROOFS: u64 = 0x9076f4470511f663;
     /// `void SET_ENTITY_ROTATION(Entity entity, Vector3 rotation, int rotationOrder, bool p5)`
     ///
-    /// title+0x3C14D00. Radians, like GET_ENTITY_ROTATION; the vector takes two slots. sixm's
+    /// title+0x3C14D00. Radians, like GET_ENTITY_ROTATION; the vector takes two slots. FasterMP's
     /// world::set_rotation takes degrees and converts.
     pub const SET_ENTITY_ROTATION: u64 = 0x0121bbe16337ceb2;
     /// `void SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION(Entity p0, bool p1)`
@@ -922,6 +922,12 @@ pub mod fire {
     /// `void ADD_EXPLOSION_WITH_USER_VFX(Vector3 p0, int p1, int p2, float p3, int p4, bool p5, float p6)`
     pub const ADD_EXPLOSION_WITH_USER_VFX: u64 = 0xc5985661ac45da60;
     /// `void ADD_EXPLOSION(Vector3 p0, int p1, float p2, bool p3, bool p4, float p5)`
+    ///
+    /// Finding from SixMP's research (Kane & Kai, CC BY 4.0): thrown-weapons.md. Reported tags in build
+    /// 1.0.2.1: 0 grenade, 1 sticky bomb, 2 molotov, 53 flashbang. Not locally verified; there is no
+    /// confirmed damage-free replay mode.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const ADD_EXPLOSION: u64 = 0x6256dacf8290a709;
     /// `void ADD_OWNED_EXPLOSION(Vector3 p0, Vector3 p1, int p2, float p3, int p4, int p5, float p6)`
     pub const ADD_OWNED_EXPLOSION: u64 = 0x9b2b2fe927b56e85;
@@ -1609,6 +1615,17 @@ pub mod map {
     pub const _SET_PAUSEMAP_COORDS_WITH_RADIUS: u64 = 0xb8d738a41f77b3e7;
     /// `void _TRIGGER_SONAR_BLIP_ON_ENTITY(Any p0, Entity p1, Any p2)`
     pub const _TRIGGER_SONAR_BLIP_ON_ENTITY: u64 = 0x5a3b2836f385dd76;
+    /// `void _SET_NEW_WAYPOINT_AT_COORD(float x, float y, float z, int flags)`
+    ///
+    /// Static only, title+0x44C3730 -> 0x44EDDA0. Sets the player's map waypoint as a click on the pause
+    /// map does: its blip, and a GPS route to it (the CGpsManager's slot 0, the player's route). x, y and z
+    /// are three float slots, not a packed Vector3. What flags does is not known; 0 is what others pass.
+    /// SET_WAYPOINT_OFF takes it away. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage); layout and the GPS request from moooohung/pqpnavi (gtaVI/docs/gta6-natives.md), whose
+    /// driving runs set it and follow the route it makes.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_NEW_WAYPOINT_AT_COORD: u64 = 0x43d5f41aed047ff0;
 }
 
 /// The `MISC` namespace.
@@ -1696,7 +1713,7 @@ pub mod misc {
     /// title+0x3E920D0. joaat('rain') = 0x54A69840 (with true,true,true,0.0,false,false and
     /// _SET_WEATHER_TYPE_FROZEN(true)) gave rain at once; the game then reports 0x2F55E2BE from
     /// _GET_NEXT/_PREV_WEATHER_TYPE_HASH_NAME. Free roam started on 0x93874CE2 -> 0x2ADBAD80 (names
-    /// unknown; not GTA V's).
+    /// unknown; not FiveM's).
     pub const SET_WEATHER_TYPE: u64 = 0x01f6a4a5a6e8b0e5;
     /// `void SET_WIND_SPEED(float p0)`
     pub const SET_WIND_SPEED: u64 = 0x23fb56602ff3d27d;
@@ -1754,6 +1771,23 @@ pub mod misc {
     pub const _SHOULD_USE_METRIC_TEMPERATURE: u64 = 0x8a4554b000b550cd;
     /// `bool _SHOULD_USE_METRIC_WEIGHT()`
     pub const _SHOULD_USE_METRIC_WEIGHT: u64 = 0x1247a15d70dbea80;
+    /// `void _SET_WORLD_SYSTEM_ENABLED(Hash name, bool on)`
+    ///
+    /// Static only, title+0x3CD75A0. Switches a named world system (joaat of names in the story script,
+    /// e.g. 'ATMs' 0x1C7A8485, 'Rentals' 0x2C71251F) on or off for the calling script: true adds a (script
+    /// id, name) pair and the name to the set of systems on; false drops the caller's pair and the name
+    /// unless another script holds it. A script that ends drops its pairs. FasterMP's empty world switches
+    /// ATMs and Rentals off (#640).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_WORLD_SYSTEM_ENABLED: u64 = 0x6da2fd9e44c7b556;
+    /// `bool _IS_WORLD_SYSTEM_ENABLED(Hash name)`
+    ///
+    /// Static only, title+0x3CD20F0. Whether the named world system is in the set _SET_WORLD_SYSTEM_ENABLED
+    /// keeps.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _IS_WORLD_SYSTEM_ENABLED: u64 = 0x47b44f3d493ac37e;
     /// `void _REQUEST_STORY_RESUME(uint32_t mode)`
     ///
     /// title+0x3C0F4D0 -> 0x2AFE990. Live 2026-12-12: with joaat('STORY000_RESUME') = 0x1DE05EB0 the title
@@ -1777,19 +1811,19 @@ pub mod network {
     /// `Any NETWORK_CAN_BAIL()`
     ///
     /// STUB in this build (IDA: the handler calls no worker): returns false. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_CAN_BAIL: u64 = 0x7b86339ea7f31bbc;
     /// `Any NETWORK_CHECK_ACCESS_AND_ALERT_IF_FAIL()`
     ///
     /// STUB in this build (IDA: the handler calls no worker): returns false. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_CHECK_ACCESS_AND_ALERT_IF_FAIL: u64 = 0x8b21e109d57eed56;
     /// `Any NETWORK_GET_ENTITY_IS_NETWORKED(Any p0, Any p1)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): returns false. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_GET_ENTITY_IS_NETWORKED: u64 = 0xb8623387387d86a6;
     /// `void NETWORK_GET_LOCAL_HANDLE(Any p0)`
@@ -1797,21 +1831,21 @@ pub mod network {
     /// `Any NETWORK_GET_PLAYER_FROM_GAMER_HANDLE(Any p0)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): returns 255 (no player). The console build
-    /// has no net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
-    /// replicates on its own (crates/larp-net).
+    /// has no net-object layer: entity replication, ownership and migration natives are all stubs, so
+    /// FasterMP replicates on its own (crates/larp-net).
     pub const NETWORK_GET_PLAYER_FROM_GAMER_HANDLE: u64 = 0x0a5f5b6231a09763;
     /// `bool NETWORK_GET_PLAYER_INDEX_FROM_PED(Entity p0)`
     pub const NETWORK_GET_PLAYER_INDEX_FROM_PED: u64 = 0xda9efd8793f1d1fe;
     /// `Any NETWORK_GET_THIS_SCRIPT_IS_NETWORK_SCRIPT()`
     ///
     /// STUB in this build (IDA: the handler calls no worker): returns false. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_GET_THIS_SCRIPT_IS_NETWORK_SCRIPT: u64 = 0x9616aca1d6ef9966;
     /// `void NETWORK_HANDLE_FROM_FRIEND(Any p0, Any p1)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): does nothing. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_HANDLE_FROM_FRIEND: u64 = 0x281e882d2ba347e8;
     /// `void NETWORK_HANDLE_FROM_MEMBER_ID(Any p0, Any p1)`
@@ -1827,7 +1861,7 @@ pub mod network {
     /// `Any NETWORK_HAS_CONTROL_OF_NETWORK_ID(Any p0, Any p1)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): returns true. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_HAS_CONTROL_OF_NETWORK_ID: u64 = 0x1fdeae79b2c9f8f0;
     /// `bool NETWORK_IS_HANDLE_VALID(Any p0)`
@@ -1835,7 +1869,7 @@ pub mod network {
     /// `Any NETWORK_IS_HOST_OF_THIS_SCRIPT()`
     ///
     /// STUB in this build (IDA: the handler calls no worker): returns true. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_IS_HOST_OF_THIS_SCRIPT: u64 = 0x19f9e54a7c32665e;
     /// `bool NETWORK_IS_PLAYER_ACTIVE(bool p0)`
@@ -1847,14 +1881,14 @@ pub mod network {
     /// `void NETWORK_REQUEST_CONTROL_OF_NETWORK_ID(Any p0, Any p1)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): does nothing. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_REQUEST_CONTROL_OF_NETWORK_ID: u64 = 0xd050042f598f4c99;
     /// `void NETWORK_RESURRECT_LOCAL_PLAYER(Vector3 pos, float heading, int p2, Any unused, Vector3 p4, bool p5)`
     ///
     /// title+0x4C15360 -> title+0x4C1DAD0. Works in free roam (no network needed): brings the dead local
     /// player back at pos, heading in RADIANS. Slot 4 is not read; p5 picks flags 73 (true) or 77 (false).
-    /// sixm: world::resurrect.
+    /// FasterMP: world::resurrect.
     pub const NETWORK_RESURRECT_LOCAL_PLAYER: u64 = 0x557c530415dc3b61;
     /// `void NETWORK_SET_SCRIPT_READY_FOR_EVENTS(bool p0)`
     pub const NETWORK_SET_SCRIPT_READY_FOR_EVENTS: u64 = 0xc7a904df8538adef;
@@ -1871,26 +1905,26 @@ pub mod network {
     /// `void NETWORK_UNREGISTER_NETWORKED_ENTITY(Any p0, Any p1)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): does nothing. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const NETWORK_UNREGISTER_NETWORKED_ENTITY: u64 = 0x446fc7298c97197c;
     /// `void REMOVE_ALL_STICKY_BOMBS_FROM_ENTITY(Any p0, Any p1)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): does nothing. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const REMOVE_ALL_STICKY_BOMBS_FROM_ENTITY: u64 = 0x47d536f28eaeca0b;
     /// `void SET_NETWORK_ID_EXISTS_ON_ALL_MACHINES(Any p0, Any p1, Any p2)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): does nothing. The console build has no
-    /// net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
+    /// net-object layer: entity replication, ownership and migration natives are all stubs, so FasterMP
     /// replicates on its own (crates/larp-net).
     pub const SET_NETWORK_ID_EXISTS_ON_ALL_MACHINES: u64 = 0x77059c371fa17e57;
     /// `Any _NETWORK_GET_PLAYER_OWNER_OF_NETWORK_ID(Any p0, Any p1)`
     ///
     /// STUB in this build (IDA: the handler calls no worker): returns 255 (no player). The console build
-    /// has no net-object layer: entity replication, ownership and migration natives are all stubs, so sixm
-    /// replicates on its own (crates/larp-net).
+    /// has no net-object layer: entity replication, ownership and migration natives are all stubs, so
+    /// FasterMP replicates on its own (crates/larp-net).
     pub const _NETWORK_GET_PLAYER_OWNER_OF_NETWORK_ID: u64 = 0xbc36a7c1593f878b;
     /// `void _NETWORK_RESURRECT_LOCAL_PLAYER_2(Any p0, Any p1, Any p2, Any p3, Any p4, Any p5, Any p6, Any p7, Any p8, Any p9, Any p10, Any p11)`
     pub const _NETWORK_RESURRECT_LOCAL_PLAYER_2: u64 = 0x38a1a230beab4827;
@@ -1991,7 +2025,13 @@ pub mod object {
 pub mod pad {
     /// `void DISABLE_ALL_CONTROL_ACTIONS(int control)`
     pub const DISABLE_ALL_CONTROL_ACTIONS: u64 = 0xef835089d65467a5;
-    /// `void DISABLE_CONTROL_ACTION(int p0, int p1, bool p2)`
+    /// `void DISABLE_CONTROL_ACTION(int control, int action, bool disableRelatedActions)`
+    ///
+    /// `action` is a 32-bit INPUT_* hash, like game_prompt's INPUT_AIM 0xF84FA74F, not a small index. Takes
+    /// effect for one frame: call it every frame. Used by input.block with control 0. Not called in the
+    /// game yet: whether control 0 and each hash take effect is unchecked.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const DISABLE_CONTROL_ACTION: u64 = 0xf863094301664992;
     /// `void ENABLE_CONTROL_ACTION(int p0, int p1, Any p2)`
     pub const ENABLE_CONTROL_ACTION: u64 = 0xa29b3eaacaeddfda;
@@ -2163,7 +2203,7 @@ pub mod ped {
     /// `bool GET_CLOSEST_PED(Vector3 pos, float radius, bool p3, bool p4, Guid* out_ped, int p6, int p7, int p8, int p9)`
     ///
     /// title+0x4BCA8C0. Whether a ped is within radius of pos; its guid (two slots) written to out_ped.
-    /// sixm calls it (pos, r, true, true, &out, 0, 0, 0, 0); the player counts.
+    /// FasterMP calls it (pos, r, true, true, &out, 0, 0, 0, 0); the player counts.
     pub const GET_CLOSEST_PED: u64 = 0x58807e9b3cc54789;
     /// `float GET_COMBAT_FLOAT(Ped p0, int p1)`
     pub const GET_COMBAT_FLOAT: u64 = 0xfaf7f6f5ad20075e;
@@ -2192,14 +2232,20 @@ pub mod ped {
     /// `Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset)`
     ///
     /// title+0x4BCBF70. A bone TAG, looked up safely: an unknown tag gives the entity's own position (no
-    /// fault). GTA V's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved
+    /// fault). FiveM's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved
     /// under 2 cm between crouched and standing, so it is not a crouch signal.
     pub const GET_PED_BONE_COORDS: u64 = 0xbf1794b1e83f8039;
     /// `int GET_PED_BONE_INDEX(Ped ped, int boneTag)`
     ///
     /// title+0x4BCBFF0. -1 for an unknown tag (31086 is unknown).
     pub const GET_PED_BONE_INDEX: u64 = 0x41a551cec0bd72f7;
-    /// `Any GET_PED_CAUSE_OF_DEATH(Ped p0)`
+    /// `Any GET_PED_CAUSE_OF_DEATH(Ped ped)`
+    ///
+    /// title+0x4bcc0f0 (catalog slots v -> q, real handler). Community DB name; expected to return the
+    /// weapon or damage hash that killed ped (64-bit slot). Used by world::ped_cause_of_death; not yet
+    /// live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const GET_PED_CAUSE_OF_DEATH: u64 = 0x4d2d23a6e9001bd5;
     /// `int GET_PED_COMBAT_MOVEMENT(Ped p0)`
     pub const GET_PED_COMBAT_MOVEMENT: u64 = 0x03514c0a2156dbed;
@@ -2227,7 +2273,7 @@ pub mod ped {
     pub const GET_PED_MONEY: u64 = 0x45784518c096eba4;
     /// `void GET_PED_NEARBY_PEDS(Ped ped, uint64_t* out_array, int ignore_type)`
     ///
-    /// title+0x4BCB640, worker title+0x4BEAD50. Live: sixm's npcs.rs uses it. Writes a script array's
+    /// title+0x4BCB640, worker title+0x4BEAD50. Live: FasterMP's npcs.rs uses it. Writes a script array's
     /// address to out_array: +8 the count (u32), +10h each entry's size (16), entries from +28h, each a
     /// ped's 16-byte guid. ignore_type is a ped type to leave out; -1 leaves none out.
     pub const GET_PED_NEARBY_PEDS: u64 = 0x8173b594dc070a03;
@@ -2235,11 +2281,22 @@ pub mod ped {
     pub const GET_PED_NEARBY_VEHICLES: u64 = 0x05def27d30079634;
     /// `int GET_PED_PARACHUTE_STATE(Ped p0)`
     pub const GET_PED_PARACHUTE_STATE: u64 = 0x833686498630267d;
-    /// `int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped p0)`
+    /// `int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped ped)`
+    ///
+    /// title+0x4bcd640 (catalog slots v -> q, real handler). Community DB name; expected to return ped's
+    /// default relationship group hash (low 32 bits of the return slot). Used by world::rel_group_default;
+    /// not yet live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH: u64 = 0xe84e1c71bd022f0f;
     /// `int GET_PED_RELATIONSHIP_GROUP_HASH(Ped p0)`
     pub const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9d26a0fb82422fb7;
-    /// `Ped GET_PED_SOURCE_OF_DEATH(Ped p0)`
+    /// `Entity GET_PED_SOURCE_OF_DEATH(Ped ped)`
+    ///
+    /// title+0x4bcd860 (catalog slots v -> v, real handler). Community DB name; expected to return the
+    /// killer entity guid (16 bytes) for ped. Used by world::ped_source_of_death; not yet live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const GET_PED_SOURCE_OF_DEATH: u64 = 0x147b8d736c3749b2;
     /// `Any GET_PED_TIME_OF_DEATH(Ped p0)`
     pub const GET_PED_TIME_OF_DEATH: u64 = 0xcee51675e1677e84;
@@ -2976,7 +3033,12 @@ pub mod player {
     pub const GET_PLAYER_WANTED_LEVEL: u64 = 0xf6740262543acd06;
     /// `int GET_WANTED_LEVEL_THRESHOLD(int p0)`
     pub const GET_WANTED_LEVEL_THRESHOLD: u64 = 0x708270f8e4e5c4ca;
-    /// `bool IS_PLAYER_BEING_ARRESTED(Entity p0, int p1)`
+    /// `bool IS_PLAYER_BEING_ARRESTED(Ped ped, bool p1)`
+    ///
+    /// title+0x3e8bb00 (catalog slots q q i -> q, real handler). Community DB name; takes the 128-bit
+    /// player ped guid (two slots) and a flag (world::being_arrested passes false). Not yet live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const IS_PLAYER_BEING_ARRESTED: u64 = 0x9c3a7c8b37e7c516;
     /// `bool IS_PLAYER_DEAD(bool p0)`
     pub const IS_PLAYER_DEAD: u64 = 0x98670c68d163c034;
@@ -3000,7 +3062,12 @@ pub mod player {
     pub const PLAYER_PED_ID: u64 = 0x6471f11ff69d8a77;
     /// `void REPORT_POLICE_SPOTTED_PLAYER(Entity p0, int p1)`
     pub const REPORT_POLICE_SPOTTED_PLAYER: u64 = 0x05963394343308c0;
-    /// `void RESET_PLAYER_ARREST_STATE(Entity p0)`
+    /// `void RESET_PLAYER_ARREST_STATE(Ped ped)`
+    ///
+    /// title+0x3e8f900 (catalog slots q q -> void, real handler). Community DB name; takes the 128-bit
+    /// player ped guid (two slots). Used by world::reset_arrest_state; not yet live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const RESET_PLAYER_ARREST_STATE: u64 = 0x3ce0e8afed6e86ce;
     /// `void RESET_PLAYER_INPUT_GAIT(bool p0)`
     pub const RESET_PLAYER_INPUT_GAIT: u64 = 0x4d8b7d649e5d1135;
@@ -3056,7 +3123,13 @@ pub mod player {
     pub const _MODIFY_PLAYER_UI_PROMPT: u64 = 0x0f91be31f8ae2b9e;
     /// `void _SET_AI_PLAYER_DEFENSE_MODIFIER_AGAINST_AI(bool p0, float p1)`
     pub const _SET_AI_PLAYER_DEFENSE_MODIFIER_AGAINST_AI: u64 = 0x6c50d96d6ebf8e00;
-    /// `void _SET_DISABLE_PLAYER_WANTED_LEVEL(Entity p0, int p1)`
+    /// `void _SET_DISABLE_PLAYER_WANTED_LEVEL(Ped ped, int disable)`
+    ///
+    /// title+0x3e91860 (catalog slots q q i -> void, real handler). Community DB name; takes the 128-bit
+    /// player ped guid (two slots) and an int flag (1 to disable, 0 to restore). Called alongside
+    /// SET_POLICE_IGNORE_PLAYER in wanted.rs and combat.rs; not independently live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const _SET_DISABLE_PLAYER_WANTED_LEVEL: u64 = 0xc6e004e4798b2ec7;
     /// `void _SET_MAX_WANTED_LEVEL_2(int p0)`
     pub const _SET_MAX_WANTED_LEVEL_2: u64 = 0xea51341d15921f32;
@@ -3374,10 +3447,12 @@ pub mod task {
     /// `void PLAY_ENTITY_SCRIPTED_ANIM(Entity entity, Any block)`
     ///
     /// Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary
-    /// joaat u32 at +8, clip joaat u32 at +12, 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28
-    /// (0xFFFFFFFF: until stopped, a one-shot then holds its last frame), flags u32 at +0x38 (0x4000 plays;
-    /// 0x400 keeps it from playing). Always the whole body: no bit of +0x38 and no field 0x10..0x7C tried
-    /// lets the ped walk meanwhile. Keep the block alive while it plays.
+    /// joaat u32 at +8, clip joaat u32 at +12, playback speed f32 at +0x14 (0: the first frame is held, as
+    /// everything before 2026-12-17 did; 2.0 is twice as fast), 1.0f at +0x18 and +0x1C, duration in ms u32
+    /// at +0x28 (0xFFFFFFFF: none), flags u32 at +0x38 (1: starts again at its end, else it ends there; 2:
+    /// holds its last frame; 0x400 keeps it from playing; 0x4000: no difference seen). Always the whole
+    /// body: no bit of +0x38 and no field 0x10..0x7C tried lets the ped walk meanwhile. Keep the block
+    /// alive while it plays.
     pub const PLAY_ENTITY_SCRIPTED_ANIM: u64 = 0xb818030e885e113a;
     /// `void REMOVE_COVER_POINT(int p0)`
     pub const REMOVE_COVER_POINT: u64 = 0xc276e8ea51d7836d;
@@ -3534,8 +3609,8 @@ pub mod task {
     /// `void TASK_JUMP(Ped ped)`
     ///
     /// title+0x44C6EF0. The ped alone (no unused bools as in other games). IS_PED_JUMPING is true right
-    /// after. A go-to task given while airborne cuts the jump short: sixm's puppets hold normal steering in
-    /// takeoff::AirTracker until landing (or the 1.8 s air timeout).
+    /// after. A go-to task given while airborne cuts the jump short: FasterMP's puppets hold normal
+    /// steering in takeoff::AirTracker until landing (or the 1.8 s air timeout).
     pub const TASK_JUMP: u64 = 0xfb1f984ef51bf79e;
     /// `void TASK_KNOCKED_OUT(Entity p0, int p1, bool p2)`
     pub const TASK_KNOCKED_OUT: u64 = 0xf5b6a5d706fbd80f;
@@ -3859,7 +3934,8 @@ pub mod vehicle {
     pub const EXPLODE_VEHICLE: u64 = 0x13a896288a231261;
     /// `Vehicle GET_CLOSEST_VEHICLE(Vector3 pos, float radius, uint64_t model, int flags)`
     ///
-    /// The guid of the nearest vehicle of model (0: any) within radius, zero if none; sixm passes flags 70.
+    /// The guid of the nearest vehicle of model (0: any) within radius, zero if none; FasterMP passes flags
+    /// 70.
     pub const GET_CLOSEST_VEHICLE: u64 = 0xc9bae7e4ad0ba2fc;
     /// `Vehicle GET_DRIVER_OF_VEHICLE(Vehicle p0)`
     pub const GET_DRIVER_OF_VEHICLE: u64 = 0x9c8175d8d69c4a3e;
@@ -3923,7 +3999,11 @@ pub mod vehicle {
     pub const IS_VEHICLE_STUCK_TIMER_UP: u64 = 0x6c6afc3ae54568ac;
     /// `bool IS_VEHICLE_WINDOW_INTACT(Vehicle p0, int p1)`
     pub const IS_VEHICLE_WINDOW_INTACT: u64 = 0xc1fa4ed3f186ef59;
-    /// `void MODIFY_VEHICLE_TOP_SPEED(Vehicle p0, float p1)`
+    /// `void MODIFY_VEHICLE_TOP_SPEED(Vehicle vehicle, float percent)`
+    ///
+    /// title+0x4A8BE20. Top speed of that one car as a relative percent, the game using 1 + 0.01 * percent:
+    /// -50 took one car from 140 to 89 km/h, and 0 put it back. It holds after one call (a whole 25 s run),
+    /// and it is a set, not an add: the same number again changes nothing.
     pub const MODIFY_VEHICLE_TOP_SPEED: u64 = 0x8b353295ca526c73;
     /// `void REMOVE_VEHICLE_ASSET(Any p0)`
     pub const REMOVE_VEHICLE_ASSET: u64 = 0xa4c70a527775b198;
@@ -4132,8 +4212,8 @@ pub mod vehicle {
     /// +20h position x,y,z, +30h heading in radians, bools from +38h), then slot 12 (u64) and 13 (u32).
     /// Checks the model's type is 5 (vehicle). Asynchronous like CREATE_PED (found after with
     /// GET_CLOSEST_VEHICLE by place and model), and refused the same way for a script class that may not
-    /// own entities. sixm builds the struct as: +0 model, +18h 0xffffffff00000000, +20h pos, +30h heading
-    /// (radians), +38h 0xffffffff00010000.
+    /// own entities. FasterMP builds the struct as: +0 model, +18h 0xffffffff00000000, +20h pos, +30h
+    /// heading (radians), +38h 0xffffffff00010000.
     pub const CREATE_VEHICLE: u64 = 0xe964952958def7b3;
     /// `float _GET_VEHICLE_DOOR_ANGLE_RATIO(Vehicle vehicle, int door)`
     ///
@@ -4197,48 +4277,99 @@ pub mod vehicle {
     pub const CLEAR_VEHICLE_EXCLUSIVE_DRIVERS: u64 = 0xd7d7c7a6864e6652;
     /// `void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset)`
     ///
-    /// title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit preset
-    /// hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the preset
-    /// lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known yet, so
-    /// remote looks never drive it.
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// Live 192, driver in own stopped car: with a preset of the model it changes the kit and the preset
+    /// reads back, and the number of fitted items stays the same. Bison 1800 0x2f56bea2: kit b15d46ff ->
+    /// 70612be3 (sheriff truck, no rear bumper). coquette4 0xa5088879: kit c5d61e8b -> 40aaa8f5 (Capri
+    /// police car, black). Tempesta 0x1f500350: kit c26db349 -> badbdc96 (body not drawn). A spec hash is
+    /// not a preset: 0x70612be3 (joaat bison1800_police_spec) read back preset 0x7e01062a and gave another
+    /// stock look. title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit
+    /// preset hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the
+    /// preset lacks and fits its items. FasterMP does not call it: no catalog check for a preset hash is
+    /// known yet, so remote looks never drive it.
     pub const _APPLY_VEHICLE_PRESET_BY_HASH: u64 = 0x6641a3e95c5a9bcf;
     /// `void _ADD_MOD_ITEM_TO_VEHICLE(Vehicle vehicle, uint32_t item)`
     ///
     /// title+0x4A7E390 -> worker +0x4ABE000. Reads a vehicle guid and a fitted item key and queues the item
     /// on the vehicle's mod component, in place of the item in its slot. Returns nothing: only a read of
     /// the fitted items shows whether it took. Live 1.0.2.1 (docs/vehicle-paint-sync.md): one paint item on
-    /// a stopped, empty car with a matching kit read back changed. sixm checks each item's slot in the
-    /// local catalog first and writes only to stopped, empty cars.
+    /// a stopped, empty car with a matching kit read back changed. FasterMP checks each item's slot in the
+    /// local catalog first and writes only to stopped, empty cars. Live build 192: car.fit fitted a
+    /// 156-item police '19 Buffalo build on the driver's own stopped car with the driver in it, and the
+    /// look changed at once.
     pub const _ADD_MOD_ITEM_TO_VEHICLE: u64 = 0xf8d9720ab9633c40;
     /// `void _REMOVE_MOD_ITEM_FROM_VEHICLE(Vehicle vehicle, uint32_t item)`
     ///
     /// title+0x4A8CF40 -> worker +0x4AA5360 (IDA on 1.0.2.1). Reads a vehicle guid and a fitted item key
-    /// and takes the item off the mod component. Returns nothing. sixm does not call it yet.
+    /// and takes the item off the mod component. Returns nothing. car.fit calls it for its remove list,
+    /// before adding; not yet checked in the game on its own.
     ///
     /// **Not live-tested**: named and laid out from IDA only.
     pub const _REMOVE_MOD_ITEM_FROM_VEHICLE: u64 = 0xbaf45734dd937c4e;
     /// `bool IS_VEHICLE_SIREN_ON(Vehicle vehicle)`
     ///
-    /// title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's siren is on.
+    /// title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's emergency lights are
+    /// on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran).
+    pub const IS_VEHICLE_SIREN_ON: u64 = 0x2bd8340a7e0612f6;
+    /// `bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle)`
+    ///
+    /// Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog
+    /// matches the slots. Whether this reports sound independently of the lights needs an in-game check.
     ///
     /// **Not live-tested**: named and laid out from IDA only.
-    pub const IS_VEHICLE_SIREN_ON: u64 = 0x2bd8340a7e0612f6;
+    pub const IS_VEHICLE_SIREN_AUDIO_ON: u64 = 0xc32047aeeaf9e21b;
+    /// `void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool muted)`
+    ///
+    /// Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog
+    /// matches the slots. The effect of unmuting a vehicle with its lights on needs an in-game check.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const SET_VEHICLE_HAS_MUTED_SIRENS: u64 = 0xa8f21f3c1960bf50;
     /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
     ///
-    /// title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off.
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off. Tested
+    /// in the game on the driver's own car: with true and no siren state set it changed nothing seen or
+    /// heard, and with a state set it added nothing to it.
     pub const SET_VEHICLE_SIREN: u64 = 0xbf8db1700ae93dc1;
     /// `void _SET_EMERGENCY_VEHICLE_SIREN_STATE(Vehicle vehicle, int state, int p2, int p3)`
     ///
-    /// title+0x4A8F360 -> worker +0x4AA26A0 (IDA on 1.0.2.1). Sets the emergency light and siren pattern,
-    /// state 0 (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the
-    /// state was set can reset it.
+    /// title+0x4A8F360 -> worker +0x4AA26A0 (IDA on 1.0.2.1). Sets the emergency light pattern, state 0
+    /// (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the state was
+    /// set can reset it. Tested in the game: states 1 to 5 each switch the emergency lights on, also with
+    /// nobody in the car, and make no sound; the siren sound comes only from the game's own siren button.
+    /// State 0 turns the lights off and leaves a sound the button started.
+    pub const _SET_EMERGENCY_VEHICLE_SIREN_STATE: u64 = 0x23e82748bcee97b8;
+    /// `void SET_VEHICLE_CHEAT_POWER_INCREASE(Vehicle vehicle, float value)`
+    ///
+    /// title+0x4A92630. Stores value on the car's control part; the game drives with 1 + value, so 0.0 is
+    /// normal (a fresh car stores 0), 1.0 is double, 2.0 is triple and -0.5 is half. Tested in the game on
+    /// one car, 0 to 100 km/h: no call 5.04 s, 0.0 5.03 s, 1.0 2.97 s. Called every frame, 2.0 pulled
+    /// harder with the top speed unchanged.
+    pub const SET_VEHICLE_CHEAT_POWER_INCREASE: u64 = 0xad41e5e73182066b;
+    /// `bool _VEHICLE_IS_KEY_LOCKED(Vehicle vehicle)`
+    ///
+    /// title+0x4a96d60. Whether the car's key lock is on: bit 12 or bit 13 of one flag word (see
+    /// _SET_VEHICLE_NEEDS_KEYS and _SET_VEHICLE_NEVER_UNLOCKS). The name is a community guess for this
+    /// hash. Not yet called through FasterMP's car.key_locked in the game.
     ///
     /// **Not live-tested**: named and laid out from IDA only.
-    pub const _SET_EMERGENCY_VEHICLE_SIREN_STATE: u64 = 0x23e82748bcee97b8;
+    pub const _VEHICLE_IS_KEY_LOCKED: u64 = 0x4ed3fb8c7eaa94af;
+    /// `void _SET_VEHICLE_NEEDS_KEYS(Vehicle vehicle, bool toggle)`
+    ///
+    /// title+0x4a93ea0. Sets bit 13 of the car's key lock flag word. A modern car with it set shows the
+    /// game's key offer and will not start; the game clears it on a car that has run. The name is a
+    /// community guess for this hash. Not yet called through FasterMP's car.unlock_keys and car.lock_keys
+    /// in the game.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_VEHICLE_NEEDS_KEYS: u64 = 0xe0ef4ffb6a7c23c7;
+    /// `void _SET_VEHICLE_NEVER_UNLOCKS(Vehicle vehicle, bool toggle)`
+    ///
+    /// title+0x4a93f00. Sets bit 12 of the car's key lock flag word. With it set the lock holds on a car
+    /// that has run. The name is a community guess for this hash. Not yet called through FasterMP's
+    /// car.unlock_keys and car.lock_keys in the game.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_VEHICLE_NEVER_UNLOCKS: u64 = 0xef7185cf3b34c7c6;
 }
 
 /// The `VOLUME` namespace.
@@ -4316,6 +4447,10 @@ pub mod weapon {
     /// `int GET_PED_AMMO_TYPE_FROM_WEAPON(Entity p0, int p1)`
     pub const GET_PED_AMMO_TYPE_FROM_WEAPON: u64 = 0xcd94608b80152c74;
     /// `bool GET_PED_WEAPON_GUID_AT_ATTACH_POINT(Entity p0, Any p1, int p2, int p3)`
+    ///
+    /// Live 2026-12-16 on the own ped: (ped, &guid, place, 0) writes the item's guid, two words seen. The
+    /// drawn weapon was at place 0, a stowed rifle at 9; 2 and 3 held other items. GET_CURRENT_PED_WEAPON
+    /// takes the same places.
     pub const GET_PED_WEAPON_GUID_AT_ATTACH_POINT: u64 = 0xa71add9a96d61dde;
     /// `int GET_WEAPONTYPE_GROUP(int p0)`
     pub const GET_WEAPONTYPE_GROUP: u64 = 0xae6600da1235eb35;
@@ -4420,6 +4555,10 @@ pub mod weapon {
     /// `void _REMOVE_ALL_PED_AMMO(Entity p0)`
     pub const _REMOVE_ALL_PED_AMMO: u64 = 0x14344debe47c3f21;
     /// `int _REMOVE_WEAPON_FROM_PED_BY_GUID(Entity p0, Any p1, int p2)`
+    ///
+    /// Live 2026-12-16 on the own ped: (ped, &guid, 0) takes a drawn or a stowed weapon away;
+    /// HAS_PED_GOT_WEAPON then says no. Still found in the same tick, gone a second later. The int returned
+    /// (983040, 1310720) is not understood.
     pub const _REMOVE_WEAPON_FROM_PED_BY_GUID: u64 = 0x6e7eeb7aae3c48ea;
     /// `void _SET_AMMO_TYPE_FOR_PED_WEAPON(Entity p0, int p1, int p2)`
     pub const _SET_AMMO_TYPE_FOR_PED_WEAPON: u64 = 0xadc7cc1d3363bc6c;
@@ -4432,7 +4571,7 @@ pub mod weapon {
     /// Not live-tested: IDA only (argument slots from tools/natives/sigs.py). title+0x4A87E00. Unnamed in
     /// the database. Reaches the same core as the weapon-collection native and returns the weapon. Slots:
     /// ped guid (q q), weapon hash (i, 32-bit, see _GET_DEFAULT_UNARMED_WEAPON_HASH), ammo (i), u64, int.
-    /// Live 2026-12-08: with GTA V's pistol hash (0x1B06D571) it returned 0x2837B0008 but
+    /// Live 2026-12-08: with FiveM's pistol hash (0x1B06D571) it returned 0x2837B0008 but
     /// HAS_PED_GOT_WEAPON stayed false (that hash may not be a weapon here; HAS_PED_GOT_WEAPON is true for
     /// the unarmed hash 0x5595784F). Later the same night: also fails with real weapon hashes from the
     /// weapon table, on an NPC and on the player. Use _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR instead.
@@ -4445,7 +4584,10 @@ pub mod weapon {
     /// given the pistol had it (HAS_PED_GOT_WEAPON) and held it after SET_CURRENT_PED_WEAPON. The 48-byte
     /// descriptor as 32-bit fields: [4] weapon hash, [5] a collection hash instead, [6] ammo mode (1: [7]
     /// is the count), [7] ammo, [10] equip mode. Asynchronous. All fields but the weapon zero gives 119 of
-    /// the 168 table weapons; asking for ammo fails for weapons that take none.
+    /// the 168 table weapons; asking for ammo fails for weapons that take none. p8 is the type of the
+    /// result object it makes (hidden type arg): pass 0x80000004 (ID_BOX), never 0. With 0 the title's
+    /// script garbage collector steps into the object and faults where the word there is not zero (PS5,
+    /// game+0x2c070e4, 2026-12-18); 0x80000004 held through 256 checked gives.
     pub const _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR: u64 = 0xf6b90b9a3b4f8493;
 }
 
@@ -4484,11 +4626,160 @@ pub mod draw {
     /// `void DISABLE_ALL_CONTROL_ACTIONS(int control)`
     pub const DISABLE_ALL_CONTROL_ACTIONS: u64 = 0xef835089d65467a5;
     /// `void DISABLE_CONTROL_ACTION(int control, int action, bool disableRelatedActions)`
+    ///
+    /// `action` is a 32-bit INPUT_* hash, like game_prompt's INPUT_AIM 0xF84FA74F, not a small index. Takes
+    /// effect for one frame: call it every frame. Used by input.block with control 0. Not called in the
+    /// game yet: whether control 0 and each hash take effect is unchecked.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const DISABLE_CONTROL_ACTION: u64 = 0xf863094301664992;
     /// `bool IS_CONTROL_JUST_PRESSED(int control, int action)`
     pub const IS_CONTROL_JUST_PRESSED: u64 = 0xe224b6d0a7fbe8ef;
     /// `bool IS_CONTROL_PRESSED(int control, int action)`
     pub const IS_CONTROL_PRESSED: u64 = 0x6a8da5b50c5de432;
+}
+
+/// The `MOBILE` namespace.
+pub mod mobile {
+    /// `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)`
+    ///
+    /// title+0x4C135F0 -> 0x4C1FCD0. The state of the ped's phone: its phone component's +0x70, else a
+    /// phone task's +0x290; -1 when it has none. What each value means is not known yet. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (player, offline,
+    /// 2026-12-16): -1 no phone in hand; 9 out on the home screen or an app's screen; 13 the camera (Camera
+    /// launched); 5 putting it away after back; 14 between the camera and -1 (second run, 2026-12-17); 0
+    /// right after picking a contact to call, then 4 about 2 s later until the call ended (-1). Other
+    /// values not seen.
+    pub const _GET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xa0567ffc02a30d36;
+    /// `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)`
+    ///
+    /// Static only, title+0x4C16E80 -> 0x4C1A250. -1 takes the phone away (calls the destroy path with
+    /// false, false). A ped whose entity entry (title+0x4DA28F0) marks it kind 2 gets the state on its
+    /// phone component; any other ped is given a phone task with that state (title+0xD92EB0). Which values
+    /// are safe is not known. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    /// Live 194 (2026-12-17, on a clone and players' copies): does nothing on a ped with no phone; once
+    /// _CREATE_MOBILE_PHONE_FOR_PED made one, 9, 13, 14, 0, 4 and 5 each show (home, camera, call poses).
+    /// -1 does not put the phone away on a copy: use _DESTROY_MOBILE_PHONE_FOR_PED.
+    pub const _SET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xc0e4642e65478112;
+    /// `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)`
+    ///
+    /// title+0x4C18200 -> 0x5E90680. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true for 20 ms to 1 s at each change of state (a move between states under
+    /// way), false while the phone sits in one state or is away. Not 'the phone is out'.
+    pub const _IS_PED_MOBILE_PHONE_ACTIVE: u64 = 0x7030af245d52aa90;
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)`
+    ///
+    /// Static only, title+0x4C12940 -> 0x4C22140, which packs the arguments into the struct
+    /// _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS takes. The handler never reads slot 2. `model` goes through
+    /// the model store (title+0xBF810). Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194 (2026-12-17): (ped, 0, state, 0.0, false, the player's phone model
+    /// 27ff07a669b198f4, false) puts a phone in a clone's or a player copy's hand in that state.
+    /// _GET_MOBILE_PHONE_STATE_FOR_PED reads -1 on it for a frame or more after; a copy far off can read -1
+    /// for seconds.
+    pub const _CREATE_MOBILE_PHONE_FOR_PED: u64 = 0x2efdebb5cedc5aa1;
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS(Ped ped, Any params)`
+    ///
+    /// Static only, title+0x4C128E0 -> 0x4C221A0. `params` points at a struct: +0 state (int), +4 float, +8
+    /// bool, +10h phone model (u64), +18h bool; 0 does nothing. Name from NotHGM/gta6-hash-database (MIT;
+    /// sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS: u64 = 0x540105f37d54fe21;
+    /// `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)`
+    ///
+    /// Static only, title+0x4C12E30 -> 0x4C1A2F0. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage). Live 194 (2026-12-17): (ped, false, false) puts the phone away on a clone
+    /// or a player copy.
+    pub const _DESTROY_MOBILE_PHONE_FOR_PED: u64 = 0x90bbf18029130f9d;
+    /// `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)`
+    ///
+    /// Static only, title+0x4C18380 -> 0x4C18420. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage). Live 194 (2026-12-17): (ped, 9, false, 0.0) on a clone with a phone out
+    /// showed no difference.
+    pub const _SET_MOBILE_PHONE_TASK_STATE_FOR_PED: u64 = 0x5014cbd0304182e2;
+    /// `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)`
+    ///
+    /// title+0x4C13B90 -> 0x4C1F0F0. The phone component's +0x90; 0 for a ped without one or not of kind 2.
+    /// Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 until the
+    /// camera was first opened, 1 from then on (also after the phone was put away). Meaning not known.
+    pub const _GET_PLAYER_MOBILE_PHONE_MODE: u64 = 0xee08aeb317290c94;
+    /// `void _SET_PLAYER_MOBILE_PHONE_MODE(Ped ped, int mode)`
+    ///
+    /// Static only, title+0x4C17990 -> 0x4C190C0. Writes the phone component's +0x90, clamped to 0..2. Name
+    /// from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_PLAYER_MOBILE_PHONE_MODE: u64 = 0xfb2f78a04fc0c8ee;
+    /// `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)`
+    ///
+    /// title+0x4C18300 -> 0x4C18550. A 64-bit model hash, 0 for no ped. Name from NotHGM/gta6-hash-database
+    /// (MIT; sources onlymoisties, openrage). Live 194: 27ff07a669b198f4 for the player throughout, the
+    /// phone away or out.
+    pub const _GET_MOBILE_PHONE_MODEL_FOR_PED: u64 = 0xc9c4698b309482ae;
+    /// `Any _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE(Ped ped, int state)`
+    ///
+    /// Static only, title+0x4C18280 -> 0x4C18580. A 32-bit value (zero-extended), 0 for no ped. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE: u64 = 0x1dc671ca5dd91a31;
+    /// `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)`
+    ///
+    /// title+0x4C12660 -> 0x4C22CC0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true throughout on foot (in a car not tried).
+    pub const _CAN_PED_USE_MOBILE_PHONE: u64 = 0xc8fca87acd4a3fa2;
+    /// `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)`
+    ///
+    /// title+0x4C126C0 -> 0x4C22C80. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true throughout on foot.
+    pub const _CAN_PED_USE_PHONE_CAMERA: u64 = 0xca39fc3f1ee623a8;
+    /// `bool _CAN_PED_ENTER_MOBILE_PHONE_STATE(Ped ped, int state, bool p2)`
+    ///
+    /// Static only, title+0x4C12590 -> 0x18D5A00. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _CAN_PED_ENTER_MOBILE_PHONE_STATE: u64 = 0x6f1311684178a291;
+    /// `void _EXIT_CELL_CAM_FOR_PED(Ped ped)`
+    ///
+    /// Static only, title+0x4C13070 -> 0x4C202B0. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _EXIT_CELL_CAM_FOR_PED: u64 = 0x63f2cfdeda1dc8d3;
+    /// `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)`
+    ///
+    /// title+0x4C13170 -> 0x4C20210. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: 0 throughout, also with the camera open (whether the filter was changed is not
+    /// known).
+    pub const _GET_CELL_CAM_FILTER_INDEX: u64 = 0x19a0c5033bdc7ebe;
+    /// `int _GET_CELL_CAM_LENS_INDEX(Ped ped)`
+    ///
+    /// title+0x4C131D0 -> 0x4C201C0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: 0 throughout, also with the camera open (whether the lens was changed is not
+    /// known).
+    pub const _GET_CELL_CAM_LENS_INDEX: u64 = 0x94dee5e8b9daf941;
+    /// `int _GET_CELL_CAM_NUM_FILTERS(Ped ped)`
+    ///
+    /// Static only, title+0x4C13230 -> 0x4C20170. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_CELL_CAM_NUM_FILTERS: u64 = 0x82ed7fbc8826b3c3;
+    /// `int _GET_CELL_CAM_NUM_LENSES(Ped ped)`
+    ///
+    /// Static only, title+0x4C13290 -> 0x4C20110. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_CELL_CAM_NUM_LENSES: u64 = 0xed5232186b69fb6c;
+    /// `int _GET_MOBILE_PHONE_FILTER_COUNT()`
+    ///
+    /// Static only, title+0x4C135A0, a jump to title+0x24BC760. Takes nothing. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_MOBILE_PHONE_FILTER_COUNT: u64 = 0x7adc4412c0653115;
 }
 
 pub use audio::ACTIVATE_AUDIO_SLOWMO_MODE;
@@ -5109,6 +5400,7 @@ pub use vehicle::IS_VEHICLE_MODEL;
 pub use path::IS_VEHICLE_NODE_ID_VALID;
 pub use vehicle::IS_VEHICLE_ON_ALL_WHEELS;
 pub use vehicle::IS_VEHICLE_SEAT_FREE;
+pub use vehicle::IS_VEHICLE_SIREN_AUDIO_ON;
 pub use vehicle::IS_VEHICLE_SIREN_ON;
 pub use vehicle::IS_VEHICLE_STOPPED;
 pub use vehicle::IS_VEHICLE_STUCK_TIMER_UP;
@@ -5497,6 +5789,7 @@ pub use vehicle::SET_VEHICLE_BODY_HEALTH;
 pub use vehicle::SET_VEHICLE_CAN_BE_TARGETTED;
 pub use vehicle::SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED;
 pub use vehicle::SET_VEHICLE_CAN_BREAK;
+pub use vehicle::SET_VEHICLE_CHEAT_POWER_INCREASE;
 pub use audio::SET_VEHICLE_CONVERSATIONS_PERSIST;
 pub use vehicle::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME;
 pub use vehicle::SET_VEHICLE_DIRT_LEVEL;
@@ -5518,6 +5811,7 @@ pub use vehicle::SET_VEHICLE_FIXED;
 pub use vehicle::SET_VEHICLE_FORWARD_SPEED;
 pub use vehicle::SET_VEHICLE_HANDBRAKE;
 pub use vehicle::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER;
+pub use vehicle::SET_VEHICLE_HAS_MUTED_SIRENS;
 pub use vehicle::SET_VEHICLE_HAS_STRONG_AXLES;
 pub use vehicle::SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS;
 pub use vehicle::SET_VEHICLE_INDIVIDUAL_DOORS_LOCKED;
@@ -5790,7 +6084,10 @@ pub use map::_BLIP_ADD_STYLE;
 pub use map::_BLIP_SET_STYLE;
 pub use graphics::_BLOCK_PICKUP_OBJECT_LIGHT;
 pub use hud::_BUSYSPINNER_SET_TEXT;
+pub use mobile::_CAN_PED_ENTER_MOBILE_PHONE_STATE;
 pub use ped::_CAN_PED_HEAR_TARGET_PED;
+pub use mobile::_CAN_PED_USE_MOBILE_PHONE;
+pub use mobile::_CAN_PED_USE_PHONE_CAMERA;
 pub use ped::_CHANGE_PED_STAMINA;
 pub use aitransport::_CLEAR_ALL_SEAT_PREFERENCE_SLOTS;
 pub use map::_CLEAR_BLIP;
@@ -5818,6 +6115,8 @@ pub use volume::_CREATE_ANTI_GRIEF_VOLUME;
 pub use entity::_CREATE_FOOTPATH_TRAIL;
 pub use law::_CREATE_GUARD_ZONE_FOR_ENTITY;
 pub use law::_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS;
+pub use mobile::_CREATE_MOBILE_PHONE_FOR_PED;
+pub use mobile::_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS;
 pub use audio::_CREATE_NEW_SCRIPTED_PED_AMBIENT_SPEECH;
 pub use ped::_CREATE_PED_2;
 pub use perschar::_CREATE_PERSISTENT_CHARACTER;
@@ -5846,6 +6145,7 @@ pub use entity::_DELETE_CARRIABLE;
 pub use perschar::_DELETE_PERSCHAR;
 pub use propset::_DELETE_PROP_SET;
 pub use task::_DELETE_SCENARIO_POINT;
+pub use mobile::_DESTROY_MOBILE_PHONE_FOR_PED;
 pub use ped::_DETACH_VOLUME_FROM_ENTITY;
 pub use graphics::_DISABLE_FAR_ARTIFICIAL_LIGHTS;
 pub use player::_DISABLE_PLAYER_INTERACTIVE_FOCUS_PRESET;
@@ -5858,6 +6158,7 @@ pub use law::_ENABLE_DISPATCH_LAW_2;
 pub use event::_EVENT_FLUSH_ALL_EVENT_TRACKERS;
 pub use event::_EVENT_GET_SOURCE_ENTITY_FROM_EVENT;
 pub use event::_EVENT_GET_TIME_SINCE_EVENT;
+pub use mobile::_EXIT_CELL_CAM_FOR_PED;
 pub use ped::_FAKE_SET_PED_LOCO_INJURED;
 pub use entity::_FIND_ENTITY_LOOTING_PED;
 pub use perschar::_FORCE_DESPAWN_PERSCHAR;
@@ -5874,6 +6175,10 @@ pub use weapon::_GET_BEST_PED_WEAPON_IN_INVENTORY;
 pub use ped::_GET_BLOCKING_OF_NON_TEMPORARY_EVENTS;
 pub use ped::_GET_CARRIER_AS_HUMAN;
 pub use ped::_GET_CARRIER_AS_PED;
+pub use mobile::_GET_CELL_CAM_FILTER_INDEX;
+pub use mobile::_GET_CELL_CAM_LENS_INDEX;
+pub use mobile::_GET_CELL_CAM_NUM_FILTERS;
+pub use mobile::_GET_CELL_CAM_NUM_LENSES;
 pub use entity::_GET_COLLISION_INTENSITY;
 pub use hud::_GET_COLOR_FROM_NAME;
 pub use player::_GET_CONSTRUCTED_DISCOVERED_CHARACTER_NAME;
@@ -5911,6 +6216,10 @@ pub use inventory::_GET_ITEM_ROLE_MAX_LEVEL_COUNT;
 pub use inventory::_GET_ITEM_SLOT_MAX_COUNT;
 pub use misc::_GET_ITEM_TYPE;
 pub use audio::_GET_LAST_PLAYED_SPEECH_FOR_PED;
+pub use mobile::_GET_MOBILE_PHONE_FILTER_COUNT;
+pub use mobile::_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE;
+pub use mobile::_GET_MOBILE_PHONE_MODEL_FOR_PED;
+pub use mobile::_GET_MOBILE_PHONE_STATE_FOR_PED;
 pub use misc::_GET_NEXT_WEATHER_TYPE_HASH_NAME;
 pub use misc::_GET_NUMBER_OF_BULLETS_IMPACTED_ENTITY;
 pub use vehicle::_GET_NUM_CARS_FROM_TRAIN_CONFIG;
@@ -5948,6 +6257,7 @@ pub use perschar::_GET_PERSCHAR_OUTFIT;
 pub use perschar::_GET_PERSCHAR_PED_INDEX;
 pub use entity::_GET_PINNED_MAP_ENTITY;
 pub use player::_GET_PLAYER_FREE_AIM_CLOSEST_ENTITY;
+pub use mobile::_GET_PLAYER_MOBILE_PHONE_MODE;
 pub use misc::_GET_PREV_WEATHER_TYPE_HASH_NAME;
 pub use task::_GET_SCENARIO_POINT_COORDS;
 pub use task::_GET_SCENARIO_POINT_ENTITY;
@@ -6030,6 +6340,7 @@ pub use ped::_IS_PED_IN_NAVIGABLE_WATER;
 pub use ped::_IS_PED_IN_POINT;
 pub use ped::_IS_PED_LEADING_ANY_GROUP;
 pub use task::_IS_PED_LOOKING_AT_COORD;
+pub use mobile::_IS_PED_MOBILE_PHONE_ACTIVE;
 pub use aitransport::_IS_PED_ON_TRANSPORT_ENTITY;
 pub use ped::_IS_PED_USING_ACTION_MODE_2;
 pub use ped::_IS_PED_VISIBILITY_TRACKED;
@@ -6059,6 +6370,7 @@ pub use weapon::_IS_WEAPON_SILENT;
 pub use weapon::_IS_WEAPON_SNIPER;
 pub use weapon::_IS_WEAPON_THROWABLE;
 pub use weapon::_IS_WEAPON_TWO_HANDED;
+pub use misc::_IS_WORLD_SYSTEM_ENABLED;
 pub use itemdatabase::_ITEMDATABASE_CAN_EQUIP_ITEM_ON_CATEGORY;
 pub use itemdatabase::_ITEMDATABASE_CREATE_ITEM_COLLECTION;
 pub use itemdatabase::_ITEMDATABASE_DOES_ITEM_HAVE_TAG;
@@ -6205,6 +6517,9 @@ pub use player::_SET_MAX_WANTED_LEVEL_2;
 pub use clock::_SET_MILLISECONDS_PER_GAME_MINUTE;
 pub use map::_SET_MINIMAP_FOW_SHOULD_UPDATE;
 pub use map::_SET_MINIMAP_ZONE;
+pub use mobile::_SET_MOBILE_PHONE_STATE_FOR_PED;
+pub use mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED;
+pub use map::_SET_NEW_WAYPOINT_AT_COORD;
 pub use object::_SET_OBJECT_BREAK_SCALE;
 pub use object::_SET_OBJECT_BURN_LEVEL;
 pub use object::_SET_OBJECT_INTERACTION_PRESET;
@@ -6251,6 +6566,7 @@ pub use player::_SET_PLAYER_DEFENSE_TYPE_MODIFIER;
 pub use ped::_SET_PLAYER_GREET_DISABLED_FOR_PED;
 pub use player::_SET_PLAYER_HAS_DISCOVERED_CHARACTER_NAME_SP;
 pub use player::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER;
+pub use mobile::_SET_PLAYER_MOBILE_PHONE_MODE;
 pub use ped::_SET_REMOVE_PED_NETWORKED;
 pub use task::_SET_SCENARIO_GROUP_ENABLED_HASH;
 pub use task::_SET_SCENARIO_POINT_ACTIVE;
@@ -6266,10 +6582,13 @@ pub use vehicle::_SET_TRAIN_LEAVE_STATION;
 pub use vehicle::_SET_TRAIN_STOPS_FOR_STATIONS;
 pub use vehicle::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP;
 pub use vehicle::_SET_VEHICLE_MUD_LEVEL;
+pub use vehicle::_SET_VEHICLE_NEEDS_KEYS;
+pub use vehicle::_SET_VEHICLE_NEVER_UNLOCKS;
 pub use vehicle::_SET_VEHICLE_ROAD_LINK_FORCED;
 pub use vehicle::_SET_VEHICLE_WET_LEVEL;
 pub use misc::_SET_WEATHER_TYPE_FROZEN;
 pub use audio::_SET_WHISTLE_CONFIG_FOR_PED;
+pub use misc::_SET_WORLD_SYSTEM_ENABLED;
 pub use ped::_SHOOT_TRIGGER_AT_COORDS;
 pub use misc::_SHOULD_USE_24_HOUR_CLOCK;
 pub use misc::_SHOULD_USE_METRIC_MEASUREMENTS_2;
@@ -6352,6 +6671,7 @@ pub use unlock::_UNLOCK_IS_NEW;
 pub use entity::_UNPIN_MAP_ENTITY;
 pub use ped::_UNRESERVE_AMBIENT_PEDS;
 pub use ped::_UPDATE_PED_WOUND_EFFECT;
+pub use vehicle::_VEHICLE_IS_KEY_LOCKED;
 pub use ped::_WARP_PED_OUT_OF_VEHICLE;
 
 /// Every native, as `(namespace, name, hash)`.
@@ -7005,6 +7325,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("MAP", "_SET_MINIMAP_ZONE", 0x439336ff59a81362),
     ("MAP", "_SET_PAUSEMAP_COORDS_WITH_RADIUS", 0xb8d738a41f77b3e7),
     ("MAP", "_TRIGGER_SONAR_BLIP_ON_ENTITY", 0x5a3b2836f385dd76),
+    ("MAP", "_SET_NEW_WAYPOINT_AT_COORD", 0x43d5f41aed047ff0),
     ("MISC", "CLEAR_AREA", 0x15882a4ec477d569),
     ("MISC", "CLEAR_OVERRIDE_WEATHER", 0x9001c33c7f5c670e),
     ("MISC", "CLEAR_WEATHER_TYPE_PERSIST", 0xece1b51627a201a3),
@@ -7071,6 +7392,8 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("MISC", "_SHOULD_USE_METRIC_MEASUREMENTS_2", 0x45adeef5a743238a),
     ("MISC", "_SHOULD_USE_METRIC_TEMPERATURE", 0x8a4554b000b550cd),
     ("MISC", "_SHOULD_USE_METRIC_WEIGHT", 0x1247a15d70dbea80),
+    ("MISC", "_SET_WORLD_SYSTEM_ENABLED", 0x6da2fd9e44c7b556),
+    ("MISC", "_IS_WORLD_SYSTEM_ENABLED", 0x47b44f3d493ac37e),
     ("MISC", "_REQUEST_STORY_RESUME", 0xec53db2d723600cc),
     ("NETWORK", "GET_NETWORK_TIME_ACCURATE", 0x06dff16076fdc044),
     ("NETWORK", "GET_NETWORK_TIME", 0x605594b785ab7801),
@@ -8123,8 +8446,14 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("VEHICLE", "_ADD_MOD_ITEM_TO_VEHICLE", 0xf8d9720ab9633c40),
     ("VEHICLE", "_REMOVE_MOD_ITEM_FROM_VEHICLE", 0xbaf45734dd937c4e),
     ("VEHICLE", "IS_VEHICLE_SIREN_ON", 0x2bd8340a7e0612f6),
+    ("VEHICLE", "IS_VEHICLE_SIREN_AUDIO_ON", 0xc32047aeeaf9e21b),
+    ("VEHICLE", "SET_VEHICLE_HAS_MUTED_SIRENS", 0xa8f21f3c1960bf50),
     ("VEHICLE", "SET_VEHICLE_SIREN", 0xbf8db1700ae93dc1),
     ("VEHICLE", "_SET_EMERGENCY_VEHICLE_SIREN_STATE", 0x23e82748bcee97b8),
+    ("VEHICLE", "SET_VEHICLE_CHEAT_POWER_INCREASE", 0xad41e5e73182066b),
+    ("VEHICLE", "_VEHICLE_IS_KEY_LOCKED", 0x4ed3fb8c7eaa94af),
+    ("VEHICLE", "_SET_VEHICLE_NEEDS_KEYS", 0xe0ef4ffb6a7c23c7),
+    ("VEHICLE", "_SET_VEHICLE_NEVER_UNLOCKS", 0xef7185cf3b34c7c6),
     ("VOLUME", "CREATE_VOLUME_AGGREGATE", 0x2ed60ef9a6090a3e),
     ("VOLUME", "DELETE_VOLUME", 0xa3b9c5acbc079810),
     ("VOLUME", "DOES_VOLUME_EXIST", 0x124ccd5c6d5872f4),
@@ -8230,6 +8559,26 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("DRAW", "DISABLE_CONTROL_ACTION", 0xf863094301664992),
     ("DRAW", "IS_CONTROL_JUST_PRESSED", 0xe224b6d0a7fbe8ef),
     ("DRAW", "IS_CONTROL_PRESSED", 0x6a8da5b50c5de432),
+    ("MOBILE", "_GET_MOBILE_PHONE_STATE_FOR_PED", 0xa0567ffc02a30d36),
+    ("MOBILE", "_SET_MOBILE_PHONE_STATE_FOR_PED", 0xc0e4642e65478112),
+    ("MOBILE", "_IS_PED_MOBILE_PHONE_ACTIVE", 0x7030af245d52aa90),
+    ("MOBILE", "_CREATE_MOBILE_PHONE_FOR_PED", 0x2efdebb5cedc5aa1),
+    ("MOBILE", "_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS", 0x540105f37d54fe21),
+    ("MOBILE", "_DESTROY_MOBILE_PHONE_FOR_PED", 0x90bbf18029130f9d),
+    ("MOBILE", "_SET_MOBILE_PHONE_TASK_STATE_FOR_PED", 0x5014cbd0304182e2),
+    ("MOBILE", "_GET_PLAYER_MOBILE_PHONE_MODE", 0xee08aeb317290c94),
+    ("MOBILE", "_SET_PLAYER_MOBILE_PHONE_MODE", 0xfb2f78a04fc0c8ee),
+    ("MOBILE", "_GET_MOBILE_PHONE_MODEL_FOR_PED", 0xc9c4698b309482ae),
+    ("MOBILE", "_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE", 0x1dc671ca5dd91a31),
+    ("MOBILE", "_CAN_PED_USE_MOBILE_PHONE", 0xc8fca87acd4a3fa2),
+    ("MOBILE", "_CAN_PED_USE_PHONE_CAMERA", 0xca39fc3f1ee623a8),
+    ("MOBILE", "_CAN_PED_ENTER_MOBILE_PHONE_STATE", 0x6f1311684178a291),
+    ("MOBILE", "_EXIT_CELL_CAM_FOR_PED", 0x63f2cfdeda1dc8d3),
+    ("MOBILE", "_GET_CELL_CAM_FILTER_INDEX", 0x19a0c5033bdc7ebe),
+    ("MOBILE", "_GET_CELL_CAM_LENS_INDEX", 0x94dee5e8b9daf941),
+    ("MOBILE", "_GET_CELL_CAM_NUM_FILTERS", 0x82ed7fbc8826b3c3),
+    ("MOBILE", "_GET_CELL_CAM_NUM_LENSES", 0xed5232186b69fb6c),
+    ("MOBILE", "_GET_MOBILE_PHONE_FILTER_COUNT", 0x7adc4412c0653115),
 ];
 
 /// A native's hash by its name (any case; `NAMESPACE::NAME` works too).

@@ -72,6 +72,33 @@ local function show_ids(): boolean
 	return type(chat) == "table" and type(chat.show_ids) == "function" and chat.show_ids() == true
 end
 
+-- Whether swearing is starred out (the settings), asked as `show_ids` is.
+-- A game that can't star it out filters nothing.
+local function filtering(): boolean
+	return type(chat) == "table" and type(chat.filter_swearing) == "function" and type(chat.masked) == "function"
+		and chat.filter_swearing() == true
+end
+
+-- Texts with their swearing starred out, kept: lines are drawn many times
+-- a second and never change.
+local masks: { [string]: string } = {}
+local mask_count = 0
+local function masked(text: string): string
+	local out = masks[text]
+	if out == nil then
+		if mask_count >= KEEP * 8 then
+			masks, mask_count = {}, 0
+		end
+		out = chat.masked(text)
+		if type(out) ~= "string" then
+			out = text
+		end
+		masks[text] = out
+		mask_count += 1
+	end
+	return out
+end
+
 -- `name` with player `id`'s ID by it, as "Ann #5"; nil if `id` is no player's.
 local function tagged(name: string, id: any): string?
 	if type(id) ~= "number" or id < 1 or id % 1 ~= 0 or name == "#" .. id then
@@ -86,11 +113,13 @@ local function named(before: string, name: string, id: any, after: string, color
 	return { text = before .. name .. after, color = color, with_id = tag and (before .. tag .. after) }
 end
 
--- A line's pieces as shown: with IDs by names when `ids`.
-local function as_shown(pieces: { Piece }, ids: boolean): { Piece }
+-- A line's pieces as shown: with IDs by names when `ids`, swearing
+-- starred out when `filter`.
+local function as_shown(pieces: { Piece }, ids: boolean, filter: boolean): { Piece }
 	local out = {}
 	for _, p in pieces do
-		table.insert(out, { text = if ids and p.with_id then p.with_id else p.text, color = p.color, bold = p.bold })
+		local text = if ids and p.with_id then p.with_id else p.text
+		table.insert(out, { text = if filter then masked(text) else text, color = p.color, bold = p.bold })
 	end
 	return out
 end
@@ -112,6 +141,19 @@ local function tag_piece(tag: any): Piece?
 		end
 	end
 	return { text = tag.text .. " ", color = { c[1], c[2], c[3] }, bold = tag.bold == true }
+end
+
+-- A system line's own colour ({r, g, b}, 0-255), or nil for the usual.
+local function rgb(c: any): { number }?
+	if type(c) ~= "table" then
+		return nil
+	end
+	for i = 1, 3 do
+		if type(c[i]) ~= "number" or c[i] ~= c[i] or c[i] < 0 or c[i] > 255 then
+			return nil
+		end
+	end
+	return { c[1], c[2], c[3] }
 end
 
 -- The pieces given, leaving out those that are nil.
@@ -149,7 +191,7 @@ local function add(m)
 	elseif kind == "server" then
 		push({ { text = "server: " .. m.text, color = "warn" } })
 	else
-		system(m.text)
+		system(m.text, rgb(m.color))
 	end
 end
 net.on("chat:add", add)
@@ -173,6 +215,89 @@ net.on("chat:suggestions", function(list)
 	end
 end)
 
+-- Empties the box. Nothing changes (and nothing is redrawn) when it is
+-- already empty, so a script that clears every frame costs nothing extra.
+local function clear_lines()
+	if #lines > 0 then
+		lines = {}
+		serial += 1
+	end
+end
+
+-- FiveM's chat events, for other resources' scripts (`TriggerEvent` here, or
+-- `TriggerClientEvent` from the server): command suggestions that show while
+-- typing, and a way to empty the box. Kept apart from the server's list, so
+-- that list arriving again does not wipe them. Every value is cut to size
+-- and what is not usable is ignored without a word (an event has no one to
+-- answer); the same suggestion again changes nothing, so calling every frame
+-- adds no work and no memory.
+local SUGGEST_MOST = 256 -- suggestions added this way, in all
+local SUGGEST_HELP = 128 -- characters of help
+local SUGGEST_PARAMS = 16
+local SUGGEST_PARAM = 32 -- characters in a parameter's name
+local added: { [string]: Command } = {}
+local added_key: { [string]: string } = {} -- what each one says, to see a repeat
+local added_count = 0
+
+-- `s` with control characters turned to spaces, cut to `most` characters;
+-- "" for anything that is not text.
+local function clip(s: any, most: number): string
+	if type(s) ~= "string" then return "" end
+	s = (s:gsub("%c", " "))
+	local n = utf8.len(s)
+	if not n then return "" end
+	if n > most then s = s:sub(1, (utf8.offset(s, most + 1) or #s + 1) - 1) end
+	return s
+end
+
+-- The command's name as typed: no leading /, lower case; nil if it is not
+-- one word of printable text.
+local suggestion_name = __chat_suggestion_name
+
+local function add_suggestion(raw: any, help: any, params: any)
+	local name = suggestion_name(raw)
+	if not name then return end
+	local c: Command = { name = name, help = clip(help, SUGGEST_HELP) }
+	local words, details = {}, {}
+	if type(params) == "table" then
+		for i = 1, math.min(#params, SUGGEST_PARAMS) do
+			local p = params[i]
+			local label = if type(p) == "table" then clip(p.name, SUGGEST_PARAM) else ""
+			if label ~= "" then
+				table.insert(words, "<" .. label .. ">")
+				local about = clip(p.help, SUGGEST_HELP)
+				table.insert(details, if about ~= "" then label .. ": " .. about else label)
+			end
+		end
+	end
+	c.usage = "/" .. name .. (if #words > 0 then " " .. table.concat(words, " ") else "")
+	if #details > 0 then c.details = details end
+	local key = c.help .. "\0" .. c.usage .. "\0" .. table.concat(details, "\0")
+	if added_key[name] == key then return end
+	if added[name] == nil then
+		if added_count >= SUGGEST_MOST then return end
+		added_count += 1
+	end
+	added[name], added_key[name] = c, key
+	serial += 1
+end
+
+local function remove_suggestion(raw: any)
+	local name = suggestion_name(raw)
+	if name and added[name] ~= nil then
+		added[name], added_key[name] = nil, nil
+		added_count -= 1
+		serial += 1
+	end
+end
+
+on("chat:addSuggestion", add_suggestion)
+on("chat:removeSuggestion", remove_suggestion)
+on("chat:clear", clear_lines)
+net.on("chat:addSuggestion", add_suggestion)
+net.on("chat:removeSuggestion", remove_suggestion)
+net.on("chat:clear", clear_lines)
+
 on("server_notice", function(text)
 	system("server: " .. tostring(text), "warn")
 end)
@@ -183,8 +308,8 @@ local OWN: { Command } = {
 		details = { "name: the start of a player's name, e.g. /tp An; Tab inserts #id", "#id: a player's number, from /players" } },
 }
 
--- Every command that can be typed here: this game's resources' own, the
--- server's, then sixm's; each name once, in order.
+-- Every command that can be typed here: this game's resources' own, what
+-- scripts suggested, the server's, then sixm's; each name once, in order.
 local function known(): { Command }
 	local out, seen = {}, {}
 	local function take(c)
@@ -199,6 +324,7 @@ local function known(): { Command }
 			for _, c in list do take(c) end
 		end
 	end
+	for _, c in added do take(c) end
 	for _, c in suggestions do take(c) end
 	for _, c in OWN do take(c) end
 	table.sort(out, function(a, b) return a.name < b.name end)
@@ -206,7 +332,7 @@ local function known(): { Command }
 end
 
 -- The commands whose first value is a player: show names but insert IDs.
-local NAMED = { tp = true, w = true, whisper = true, msg = true, move = true }
+local NAMED = { tp = true, w = true, whisper = true, msg = true, move = true, kill = true }
 
 -- What Tab gives for `text` (as typed before the first Tab) after `step`
 -- more Tabs, and every match. Unchanged when nothing matches.
@@ -312,9 +438,10 @@ local function complete(text: string, step: number): (string, { string })
 	end
 	local prefix = text:sub(1, #text - #rest) .. before
 	local start = string.lower(part)
-	if travel and start:sub(1, 1) == "@" then
+	if (travel or cmd == "kill") and start:sub(1, 1) == "@" then
 		local selectors = { "@p", "@r" }
-		if before ~= "" then table.insert(selectors, "@s")
+		if cmd == "kill" then selectors = { "@s", "@a", "@p", "@r" }
+		elseif before ~= "" then table.insert(selectors, "@s")
 		elseif admin then table.insert(selectors, "@a") end
 		for _, s in selectors do
 			if s:sub(1, #start) == start then table.insert(matches, s) end
@@ -335,10 +462,7 @@ local function complete(text: string, step: number): (string, { string })
 	return pick(prefix, " ")
 end
 
-register_command("clear", function()
-	lines = {}
-    serial += 1
-end, { help = "empties the chat box", usage = "/clear", details = { "no values: empties the chat box" } })
+register_command("clear", clear_lines, { help = "empties the chat box", usage = "/clear", details = { "no values: empties the chat box" } })
 
 register_command("help", function(_, args)
 	local asked = args and args[1]
@@ -650,9 +774,10 @@ local function draw()
 	local t = now()
 	local all = {}
 	local ids = show_ids()
+	local filter = filtering()
 	for _, l in lines do
 		if open or t - l.at < FADE then
-			for _, r in rows(as_shown(l.pieces, ids), COLUMNS) do
+			for _, r in rows(as_shown(l.pieces, ids, filter), COLUMNS) do
 				table.insert(all, r)
 			end
 		end
@@ -707,6 +832,7 @@ local function draw()
 	shown = true
 end
 
+local COMMANDS_BYTES = 14000 -- of the page's message, for the commands it suggests
 local function draw_web()
     local t = now()
     if t < next_web then return end
@@ -715,20 +841,25 @@ local function draw_web()
     local interactive = open and web
     local max = interactive and ROWS_OPEN or ROWS_CLOSED
     local ids = show_ids()
+    local filter = filtering()
     for i = #lines, 1, -1 do
         if #view >= max then break end
-        if interactive or t - lines[i].at < FADE then table.insert(view, 1, as_shown(lines[i].pieces, ids)) end
+        if interactive or t - lines[i].at < FADE then table.insert(view, 1, as_shown(lines[i].pieces, ids, filter)) end
     end
-    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive) .. ":" .. tostring(ids)
+    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive) .. ":" .. tostring(ids) .. ":" .. tostring(filter)
     if key == last_web then return end
     local history, commands = {}, {}
     if interactive then
         for i = math.max(1, #sent - 19), #sent do table.insert(history, sent[i]) end
-        local all = known()
-        for i = 1, math.min(#all, 80) do
+        -- The page's message holds 32 KiB in all: the commands get a share of it.
+        local all, room = known(), COMMANDS_BYTES
+        for i = 1, #all do
             local s = all[i]
             if type(s) == "table" and type(s.name) == "string" then
-                table.insert(commands, {name=s.name:sub(1,48), help=type(s.help)=="string" and s.help:sub(1,120) or ""})
+                local name, help = clip(s.name, 48), clip(s.help, 120)
+                room -= #name + #help + 24
+                if room < 0 then break end
+                table.insert(commands, {name=name, help=help})
             end
         end
     end

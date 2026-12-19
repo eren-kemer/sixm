@@ -113,6 +113,12 @@ fn ped_args(model:u64,at:Vector3,heading_degrees:f32,d:[u32;3]) -> Args {
         .u64(first).u64(u64::from(d[2])).u64(0).u64(0).u64(0).u64(ID_BOX)
 }
 
+/// [`request_ped`], in a look made to measure (`crate::outfit::made`).
+pub(crate) fn request_ped_made(m: &Mod, model: u64, at: Vector3, heading_degrees: f32, name: [u32; 3]) -> bool {
+    let args = ped_args(model, at, heading_degrees, name);
+    crate::spawn_trace::trace(m, crate::spawn_trace::Operation::Ped, || m.call(n::CREATE_PED, &args).is_some())
+}
+
 pub(crate) fn request_ped_with_preset(m:&Mod, model:u64, at:Vector3, heading_degrees:f32, key:Option<u32>) -> (bool,Option<u32>) {
     let descriptor=key.and_then(|k|crate::outfit::spawn_preset_descriptor(model,k));
     let actual=key.filter(|_|descriptor.is_some());
@@ -178,6 +184,13 @@ pub fn engine_running(m: &Mod, vehicle: Guid) -> bool {
 pub fn set_engine(m: &Mod, vehicle: Guid, on: bool) {
     // The last argument stops a seated driver starting it again.
     m.call(n::SET_VEHICLE_ENGINE_ON, &Args::new().guid(vehicle).bool(on).bool(true).bool(!on));
+}
+
+/// Lets a seated driver start `vehicle` again after [`set_engine`] switched it off. The engine
+/// stays as it is now.
+pub fn allow_engine_start(m: &Mod, vehicle: Guid) {
+    let on = engine_running(m, vehicle);
+    m.call(n::SET_VEHICLE_ENGINE_ON, &Args::new().guid(vehicle).bool(on).bool(true).bool(false));
 }
 
 /// Keeps a copy of someone's car in one piece: what breaks off it is its
@@ -253,6 +266,7 @@ fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Opti
 static MOVED: std::sync::Mutex<Vec<(Guid, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
 fn moved(entity: Guid) {
+    note_write(entity);
     let now = std::time::Instant::now();
     let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
     moved.retain(|(g, at)| *g != entity && now.saturating_duration_since(*at) < std::time::Duration::from_secs(1));
@@ -443,9 +457,9 @@ const CRIMINAL: u32 = 0xB94F_C338;
 /// (relationship 0) they lock on and land (2026-12-07: 30, 30, 19 and a
 /// knockout relayed). The game's AI then fights the player (melee combat,
 /// 40 health off): the puppets clear that every tick ([`in_combat`]).
-pub fn make_fightable(m: &Mod, ped: Guid) {
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(false));
-    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(CRIMINAL));
+pub fn make_fightable(m: &Mod, ped: Guid) -> bool {
+    let flag = m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(false)).is_some();
+    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(CRIMINAL)).is_some() && flag
 }
 
 /// `IS_PED_IN_COMBAT(ped, nobody)` or `IS_PED_IN_MELEE_COMBAT(ped)`.
@@ -471,6 +485,20 @@ pub(crate) fn combat_read(m: &Mod, ped: Guid) -> Option<bool> {
 /// the same flags: 5 of 5 tries against 0 of 5 here (measured 2026-12-13).
 pub(crate) const REL_GROUP_FRIEND: u32 = 0xA448_EF1C;
 
+/// The player's own relationship group, `PLAYER` (joaat), the one the game's
+/// people are strangers to.
+pub(crate) const REL_GROUP_PLAYER: u32 = 0x6F07_83F5;
+
+/// The relationship group `ped` is in, if it can be read.
+pub(crate) fn group_of(m: &Mod, ped: Guid) -> Option<u32> {
+    m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped)).map(|r| r.uint())
+}
+
+/// Puts `ped` in `group`; whether the call ran.
+pub(crate) fn set_group(m: &Mod, ped: Guid, group: u32) -> bool {
+    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(group)).is_some()
+}
+
 /// `CPedConfigFlags` cleared/set for friendly remote drivers so non-story ped
 /// models are never treated as hostile targets to carjack.
 const FLAG_IS_ENEMY: i32 = 183;
@@ -482,10 +510,34 @@ const FLAG_HOSTILE_464: i32 = 464;
 /// seat in a vehicle `ped` drives instead of carjacking seat -1, even when
 /// `ped` uses a non-story NPC model.
 pub fn make_liked(m: &Mod, ped: Guid) {
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_IS_ENEMY).bool(false));
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(true));
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_HOSTILE_464).bool(false));
-    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(REL_GROUP_FRIEND));
+    set_occupant(m, ped, OccupantRelation::Entry);
+}
+
+/// Both profiles are local to the already-owned replica; never change a
+/// relationship table or the local player's group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OccupantRelation {
+    #[default]
+    Entry,
+    Shootable,
+}
+
+impl OccupantRelation {
+    fn values(self) -> [u32; 4] {
+        match self {
+            Self::Entry => [REL_GROUP_FRIEND, 0, 1, 0],
+            Self::Shootable => [CRIMINAL, 0, 0, 0],
+        }
+    }
+}
+
+pub(crate) fn set_occupant(m: &Mod, ped: Guid, relation: OccupantRelation) -> bool {
+    let want = relation.values();
+    let mut ok = true;
+    for (id, value) in FRIEND_FLAGS.into_iter().zip(want[1..].iter().copied()) {
+        ok &= m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(id).bool(value != 0)).is_some();
+    }
+    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(want[0])).is_some() && ok
 }
 
 const FRIEND_FLAGS: [i32; 3] = [FLAG_IS_ENEMY, FLAG_COMPANION_FRIENDLY, FLAG_HOSTILE_464];
@@ -498,8 +550,8 @@ pub(crate) fn friend_state(m: &Mod, ped: Guid) -> [Option<u32>; 4] {
 }
 
 /// Only write known mismatches, and only count confirmed repairs.
-pub(crate) fn repair_friend(m: &Mod, ped: Guid) -> u8 {
-    let want = [REL_GROUP_FRIEND, 0, 1, 0];
+pub(crate) fn repair_friend(m: &Mod, ped: Guid, relation: OccupantRelation) -> u8 {
+    let want = relation.values();
     let before = friend_state(m, ped);
     let mut changed = 0u8;
     for i in [1usize, 2, 3, 0] {
@@ -703,9 +755,23 @@ pub(crate) fn try_delete(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
 /// Asks for an object of ours to go; DELETE_OBJECT takes the id's address.
 /// It clears the id even when it refuses, so that says nothing.
 pub(crate) fn delete_object(m: &Mod, entity: Guid) {
-    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) { return; }
+    let _ = request_object_delete(m, entity);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ObjectDeleteRequest { Sent, AwaitingPrior, NoReply }
+
+/// Dispatch only. A return from the native is not proof that the object is gone.
+pub(crate) fn request_object_delete(m: &Mod, entity: Guid) -> ObjectDeleteRequest {
+    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) {
+        return ObjectDeleteRequest::AwaitingPrior;
+    }
     let mut var = entity;
-    m.call(n::DELETE_OBJECT, &Args::new().ptr(&raw mut var));
+    if m.call(n::DELETE_OBJECT, &Args::new().ptr(&raw mut var)).is_some() {
+        ObjectDeleteRequest::Sent
+    } else {
+        ObjectDeleteRequest::NoReply
+    }
 }
 
 /// Every delete sixm asks the game for, lately. The game removes an entity
@@ -793,8 +859,67 @@ pub fn velocity_read(m: &Mod, entity: Guid) -> Option<Vector3> {
     m.call(n::GET_ENTITY_VELOCITY, &Args::new().guid(entity).int(0)).map(|r| r.vector()).filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
 }
 
+thread_local! {
+    /// The one thing whose writes are counted ([`watch`]): `car_tune`'s grip
+    /// trim follows the car the player drives. Every other write (the puppets
+    /// move every remote car and person each frame) costs one compare.
+    static WATCHED: std::cell::Cell<Option<Guid>> = const { std::cell::Cell::new(None) };
+    /// How many times SixM moved the watched thing or set its velocity; it only
+    /// ever goes up, also across a change of what is watched.
+    static WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count SixM's writes to `entity` from now on, and to nothing else (none:
+/// count nothing). Writes are counted on the thread that makes them, the
+/// game's tick, where the trim reads them too.
+pub fn watch(entity: Option<Guid>) {
+    WATCHED.set(entity);
+}
+
+fn note_write(entity: Guid) {
+    if WATCHED.get() == Some(entity) {
+        WRITES.set(WRITES.get() + 1);
+    }
+}
+
+/// A stamp of SixM's writes to `entity`, the thing [`watch`]ed (0 for anything
+/// else): one that differs from the one read before says SixM moved it or set
+/// its velocity since (`car_tune`'s grip trim drops its reading of a car then,
+/// since the velocity jumped by SixM's hand).
+pub fn write_stamp(entity: Guid) -> u64 {
+    if WATCHED.get() == Some(entity) { WRITES.get() } else { 0 }
+}
+
+#[test]
+fn only_the_watched_thing_has_its_writes_counted() {
+    let (a, b) = (Guid { low: 1, high: 7 }, Guid { low: 2, high: 7 });
+    watch(None);
+    note_write(a);
+    assert_eq!(write_stamp(a), 0, "nothing watched");
+    watch(Some(a));
+    let first = write_stamp(a);
+    note_write(b);
+    assert_eq!(write_stamp(a), first, "another thing's write");
+    assert_eq!(write_stamp(b), 0);
+    note_write(a);
+    assert_ne!(write_stamp(a), first, "its own write");
+    // However many other things are written, the watched one keeps its stamp.
+    let now = write_stamp(a);
+    for low in 0..1000 {
+        note_write(Guid { low: 100 + low, high: 7 });
+    }
+    assert_eq!(write_stamp(a), now);
+    // Watching another starts no lower: an old stamp never comes back.
+    watch(Some(b));
+    note_write(b);
+    assert!(write_stamp(b) > now);
+    watch(None);
+    assert_eq!(write_stamp(b), 0);
+}
+
 /// True means the native dispatch ran, not that the physics body moved.
 pub fn set_velocity(m: &Mod, entity: Guid, v: Vector3) -> bool {
+    note_write(entity);
     m.call(n::SET_ENTITY_VELOCITY, &Args::new().guid(entity).vector(v)).is_some()
 }
 
@@ -1009,6 +1134,66 @@ pub fn weapon(m: &Mod, ped: Guid) -> u64 {
     m.call(n::_GET_PED_CURRENT_HELD_WEAPON, &Args::new().guid(ped)).map_or(0, |r| u64::from(r.uint()))
 }
 
+/// The places a ped carries a weapon that are looked at. A drawn one was at
+/// 0 and a stowed rifle at 9 (live 2026-12-16); none was seen past that.
+const CARRIED_AT: std::ops::Range<i32> = 0..25;
+
+/// Where `weapon` is carried, given what each place holds.
+fn carried_at(weapon: u64, holds: impl Fn(i32) -> Option<u64>) -> Option<i32> {
+    CARRIED_AT.into_iter().find(|&at| holds(at) == Some(weapon))
+}
+
+#[test]
+fn a_weapon_is_found_in_the_hand_or_stowed() {
+    let holds = |at| match at { 0 => Some(0x29e4_8687), 2 => Some(0x6370_1876), 9 => Some(0x13a8_dc79), _ => None };
+    assert_eq!(carried_at(0x29e4_8687, holds), Some(0));
+    assert_eq!(carried_at(0x13a8_dc79, holds), Some(9));
+    assert_eq!(carried_at(0x362c_337e, holds), None);
+}
+
+/// Off with `SIXM_NO_CARRIED_WEAPONS=1`: ours aren't sent and copies keep
+/// whatever they were handed, as before carried weapons were shared.
+pub fn carried_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("SIXM_NO_CARRIED_WEAPONS").as_deref() == Ok("1"))
+}
+
+/// Every weapon `ped` carries, in the hand or stowed, as the game says at
+/// each carry place: 32-bit hashes, without unarmed. None when the game
+/// answered at no place (no ped, or not now).
+pub fn carried(m: &Mod, ped: Guid) -> Option<Vec<u32>> {
+    let mut answered = false;
+    let mut out = Vec::new();
+    for at in CARRIED_AT {
+        let mut hash = 0u64;
+        let r = m.call(n::GET_CURRENT_PED_WEAPON, &Args::new().guid(ped).ptr(&raw mut hash).int(at).bool(false));
+        answered |= r.is_some();
+        if r.is_some_and(|r| r.bool()) {
+            let w = (hash & 0xffff_ffff) as u32;
+            if w != 0 && u64::from(w) != UNARMED { out.push(w); }
+        }
+    }
+    answered.then(|| larp_net::proto::carried_list(out))
+}
+
+/// Takes `weapon` from `ped`, in the hand or stowed. None: it carries none
+/// that could be found; false: the game would not say which one it is.
+/// `_REMOVE_WEAPON_FROM_PED_BY_GUID(ped, &guid, 0)`, checked live.
+pub fn remove_weapon(m: &Mod, ped: Guid, weapon: u64) -> Option<bool> {
+    let at = carried_at(weapon, |at| {
+        let mut hash = 0u64;
+        m.call(n::GET_CURRENT_PED_WEAPON, &Args::new().guid(ped).ptr(&raw mut hash).int(at).bool(false))
+            .is_some_and(|r| r.bool())
+            .then_some(hash & 0xffff_ffff)
+    })?;
+    // The item's guid: two words were seen written, room is left for more.
+    let mut guid = [0u64; 8];
+    let known = m
+        .call(n::GET_PED_WEAPON_GUID_AT_ATTACH_POINT, &Args::new().guid(ped).ptr(guid.as_mut_ptr()).int(at).int(0))
+        .is_some_and(|r| r.bool());
+    Some(known && m.call(n::_REMOVE_WEAPON_FROM_PED_BY_GUID, &Args::new().guid(ped).ptr(guid.as_mut_ptr()).int(0)).is_some())
+}
+
 /// Puts `weapon` in `ped`'s hand; false while the ped does not have it yet,
 /// having asked for it (it arrives some frames later: call again). Checked live.
 pub fn set_weapon(m: &Mod, ped: Guid, weapon: u64) -> bool {
@@ -1032,8 +1217,71 @@ pub(crate) fn equip(m: &Mod, ped: Guid, weapon: u64, request: bool) -> bool {
 /// Checked live: 119 of the 168 weapons arrive this way; asking for ammo
 /// refuses those that take none.
 pub fn give_weapon(m: &Mod, ped: Guid, weapon: u32) {
-    let args = Args::new().guid(ped).u64(0).u64(0).u64(weapon.into()).u64(0).u64(0).u64(0).u64(0).int(0);
-    m.call(n::_GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &args);
+    m.call(n::_GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &give_args(ped, weapon));
+}
+
+/// The last slot is the type of the result object the native makes, as on
+/// the create natives ([`ID_BOX`]). Left 0, the title's sweep of script memory
+/// steps by too small a size and lands inside the object; where the word there
+/// isn't zero it reads it as a header and faults. The PS5 port's author caught
+/// it there (game+0x2c070e4, garbage collector, 2026-12-18): 0 crashed, ID_BOX
+/// held through 256 checked gives. Not seen on PC yet, but the same call.
+fn give_args(ped: Guid, weapon: u32) -> Args {
+    Args::new().guid(ped).u64(0).u64(0).u64(weapon.into()).u64(0).u64(0).u64(0).u64(0).u64(ID_BOX)
+}
+
+#[cfg(test)]
+mod give_weapon_tests {
+    use super::*;
+    #[test]
+    fn a_weapon_is_given_with_the_id_box_as_its_result_type() {
+        let args = give_args(Guid::default(), 0x1b06d571);
+        let s = args.slots();
+        assert_eq!(s.last().copied(), Some(ID_BOX));
+        assert!(s.contains(&0x1b06d571));
+    }
+}
+
+/// The ammo type of `weapon` as `ped` has it; none for one that takes no
+/// ammo, or that they don't carry.
+fn ammo_kind(m: &Mod, ped: Guid, weapon: u32) -> Option<u32> {
+    m.call(n::GET_PED_AMMO_TYPE_FROM_WEAPON, &Args::new().guid(ped).uint(weapon)).map(|r| r.uint()).filter(|kind| *kind != 0)
+}
+
+/// The most ammo `ped` may carry for `weapon`, when the game says it.
+fn most_ammo(m: &Mod, ped: Guid, weapon: u32) -> Option<i32> {
+    let mut most = 0i32;
+    m.call(n::GET_MAX_AMMO, &Args::new().guid(ped).ptr(&raw mut most).uint(weapon));
+    (most > 0).then_some(most)
+}
+
+/// How much ammo `ped` has for `weapon`, the magazine included, and the most
+/// they may carry.
+pub fn ammo_of(m: &Mod, ped: Guid, weapon: u32) -> Option<(i32, Option<i32>)> {
+    let kind = ammo_kind(m, ped, weapon)?;
+    let count = m.call(n::GET_PED_AMMO_BY_TYPE, &Args::new().guid(ped).uint(kind))?.int();
+    (count >= 0).then(|| (count, most_ammo(m, ped, weapon)))
+}
+
+/// Raises the ammo for `weapon`'s ammo type to `amount`, or with none to the
+/// most the ped may carry (the game never lowers it this way). From Kerosene's `fillAmmo` (docs/CREDITS.md):
+/// 9999, which the game cuts to its own limit, when that can't be read.
+/// False for a weapon that takes no ammo (a knife, a bat), and when the count
+/// didn't change (it already had that much or more).
+pub fn fill_ammo(m: &Mod, ped: Guid, weapon: u32, amount: Option<i32>) -> bool {
+    let Some(kind) = ammo_kind(m, ped, weapon) else { return false };
+    let amount = amount.unwrap_or_else(|| most_ammo(m, ped, weapon).unwrap_or(9999));
+    // The game only ever raises the count this way (80 stays 80 when 5 is asked), so
+    // true means it changed: read before and after where the count can be read.
+    let count = || m.call(n::GET_PED_AMMO_BY_TYPE, &Args::new().guid(ped).uint(kind)).map(|r| r.int());
+    let before = count();
+    if m.call(n::SET_PED_AMMO_BY_TYPE, &Args::new().guid(ped).uint(kind).int(amount).int(0)).is_none() {
+        return false;
+    }
+    match (before, count()) {
+        (Some(was), Some(now)) => now != was,
+        _ => true,
+    }
 }
 
 /// How far along the camera's view the aim point is taken to be (m).
@@ -1056,16 +1304,37 @@ pub fn aim_state(m: &Mod, ped: Guid, shot: bool) -> (u16, [f32; 3]) {
     if bits & (f::AIMING | f::SHOOTING) == 0 {
         return (bits, [0.0; 3]);
     }
-    let (Some(from), Some(rot)) = (
-        m.call(n::GET_FINAL_RENDERED_CAM_COORD, &Args::new()).map(|r| r.vector()),
-        m.call(n::GET_FINAL_RENDERED_CAM_ROT, &Args::new().int(2)).map(|r| r.vector()),
-    ) else {
-        return (bits, [0.0; 3]);
-    };
-    // Rotations are radians in this build (x pitch, z heading).
-    let (pitch, heading) = (rot.x, rot.z);
-    let reach = AIM_REACH * pitch.cos();
-    (bits, [from.x - heading.sin() * reach, from.y + heading.cos() * reach, from.z + AIM_REACH * pitch.sin()])
+    let Some((from, pitch, heading)) = view(m) else { return (bits, [0.0; 3]) };
+    let ahead = forward(pitch, heading);
+    (bits, [from.x + ahead[0] * AIM_REACH, from.y + ahead[1] * AIM_REACH, from.z + ahead[2] * AIM_REACH])
+}
+
+/// Where the rendered camera is and which way it looks: radians (x pitch, z
+/// heading, as the game gives them), and the field of view in degrees.
+pub struct Camera {
+    pub at: Vector3,
+    pub pitch: f32,
+    pub heading: f32,
+    pub fov: f32,
+}
+
+/// The rendered camera's place, pitch and heading (radians), or None before the game answers.
+fn view(m: &Mod) -> Option<(Vector3, f32, f32)> {
+    let at = m.call(n::GET_FINAL_RENDERED_CAM_COORD, &Args::new())?.vector();
+    let rot = m.call(n::GET_FINAL_RENDERED_CAM_ROT, &Args::new().int(2))?.vector();
+    Some((at, rot.x, rot.z))
+}
+
+/// The rendered camera ([`Camera`]), or None before the game answers.
+pub fn camera(m: &Mod) -> Option<Camera> {
+    let (at, pitch, heading) = view(m)?;
+    let fov = m.call(n::GET_FINAL_RENDERED_CAM_FOV, &Args::new())?.float();
+    Some(Camera { at, pitch, heading, fov })
+}
+
+/// The unit vector a camera with this pitch and heading (radians) looks along.
+pub fn forward(pitch: f32, heading: f32) -> [f32; 3] {
+    [-heading.sin() * pitch.cos(), heading.cos() * pitch.cos(), pitch.sin()]
 }
 
 /// Whether `ped` fires this frame (true only on the frames a shot leaves).
@@ -1078,9 +1347,51 @@ pub fn shooting(m: &Mod, ped: Guid) -> bool {
 pub(crate) const UNARMED: u64 = 0x5595_784f;
 const PISTOL: u64 = 0x362c_337e;
 
+/// The weapon groups whose shots are bullets, as `GET_WEAPONTYPE_GROUP`
+/// answers them (hashes of the groups' names): pistols, revolvers, SMGs,
+/// machine guns, rifles, shotguns and snipers. Melee, thrown, launchers, the
+/// stun gun and anything not known are not fired as a bullet.
+const GUN_GROUPS: [u32; 7] = [0x18d5_fa97, 0xbe5b_8969, 0xc6e9_a5c5, 0x451b_04bc, 0x39d5_c192, 0x3343_1399, 0xb7bb_d827];
+
+/// Whether a weapon of `group` fires bullets.
+pub(crate) fn fires_bullets(group: u32) -> bool {
+    GUN_GROUPS.contains(&group)
+}
+
+/// The most weapons whose group is kept (the game has about 170).
+const GROUPS_KEPT: usize = 256;
+
+/// Each weapon's group, asked once (the answer never changes).
+static GROUPS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
+
+/// Whether `weapon` fires bullets, by its group; false when the game gives none.
+fn is_gun(m: &Mod, weapon: u32) -> bool {
+    let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let groups = groups.get_or_insert_with(std::collections::HashMap::new);
+    let group = match groups.get(&weapon) {
+        Some(&g) => g,
+        None => {
+            let Some(r) = m.call(n::GET_WEAPONTYPE_GROUP, &Args::new().int(weapon as i32)) else { return false };
+            let g = r.int() as u32;
+            // 0 (no group: not a weapon, or one still loading) is asked again.
+            // Weapon ids come from other players: at most GROUPS_KEPT are kept.
+            if g != 0 && groups.len() < GROUPS_KEPT {
+                groups.insert(weapon, g);
+            }
+            g
+        }
+    };
+    fires_bullets(group)
+}
+
 /// A shot that is only seen and heard: from `ped`'s chest to `at`, with no
-/// damage (the shooter's game decides what it hit).
+/// damage (the shooter's game decides what it hit). Only guns' shots are
+/// shown: a melee, thrown, launcher or unknown weapon fired as a bullet is no
+/// shot of that weapon, and the PS5 port's games crashed within minutes on a
+/// busy server while every weapon was (none did with guns only).
 pub fn shoot(m: &Mod, ped: Guid, at: Vector3, weapon: u64) {
+    let weapon = if weapon == 0 || weapon == UNARMED { PISTOL } else { weapon };
+    if !is_gun(m, weapon as u32) { return }
     let Some(p) = game::coords(m, ped) else { return };
     let (dx, dy) = (at.x - p.x, at.y - p.y);
     let flat = dx.hypot(dy).max(0.001);
@@ -1089,6 +1400,36 @@ pub fn shoot(m: &Mod, ped: Guid, at: Vector3, weapon: u64) {
         n::SHOOT_SINGLE_BULLET_BETWEEN_COORDS,
         &Args::new().vector(from).vector(at).int(0).bool(true).int(if weapon == 0 || weapon == UNARMED { PISTOL } else { weapon } as i32).guid(ped).bool(true).float(-1.0).bool(false),
     );
+}
+
+#[cfg(test)]
+mod shot_weapon_tests {
+    use super::fires_bullets;
+
+    /// The 32 weapons players held on a busy server, with the groups the
+    /// game gave them (measured 2026-12-17), plus bare hands: 24 guns, 9 not.
+    const SEEN: [(u32, u32); 33] = [
+        (0x01b4_2dd9, 0x39d5_c192), (0x13a8_dc79, 0xb7bb_d827), (0x1fef_3cbd, 0x9928_27f7), (0x25ea_e03c, 0x5c4c_5883),
+        (0x298d_4e30, 0x39d5_c192), (0x29e4_8687, 0xd493_21d4), (0x29eb_8ae0, 0x18d5_fa97), (0x2e40_179c, 0x3343_1399),
+        (0x362c_337e, 0x18d5_fa97), (0x3a7f_4de1, 0x3343_1399), (0x3b20_9582, 0xc6e9_a5c5), (0x3db0_3763, 0xb7bb_d827),
+        (0x40c2_bfb8, 0xbe5b_8969), (0x5875_b5dc, 0x18d5_fa97), (0x58a6_daa2, 0x18d5_fa97), (0x5dd5_e66d, 0x39d5_c192),
+        (0x5ddf_8e20, 0x9928_27f7), (0x5ea6_e528, 0xc6e9_a5c5), (0x6370_1876, 0x18d5_fa97), (0x6390_0e61, 0xbe5b_8969),
+        (0x78f7_8bad, 0xc6e9_a5c5), (0x817f_229b, 0xc6e9_a5c5), (0xa120_af7b, 0xc715_f939), (0xa13b_cf8e, 0x39d5_c192),
+        (0xa856_495a, 0xd493_21d4), (0xb371_b958, 0x39d5_c192), (0xc24e_18bf, 0x5c4c_5883), (0xc4e9_d4ed, 0xb7bb_d827),
+        (0xcf33_9c0d, 0x39d5_c192), (0xedda_1bf8, 0xc6e9_a5c5), (0xf238_661c, 0x3343_1399), (0xf591_e1d5, 0x2926_8262),
+        (0x5595_784f, 0xa00f_c1e4),
+    ];
+
+    #[test]
+    fn only_guns_fire_bullets() {
+        let guns: Vec<u32> = SEEN.iter().filter(|(_, g)| fires_bullets(*g)).map(|(w, _)| *w).collect();
+        assert_eq!(guns.len(), 24);
+        // Bats, sticky bomb, grenade, launchers, stun gun, the unknown group, bare hands.
+        for w in [0x29e4_8687, 0xa856_495a, 0x25ea_e03c, 0xc24e_18bf, 0x1fef_3cbd, 0x5ddf_8e20, 0xf591_e1d5, 0xa120_af7b, 0x5595_784f] {
+            assert!(!guns.contains(&w), "{w:x}");
+        }
+        assert!(guns.contains(&super::PISTOL.try_into().unwrap()));
+    }
 }
 
 /// `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD` (title+0x44C5F80): the ped
@@ -1420,6 +1761,27 @@ pub fn is_ragdoll(m: &Mod, ped: Guid) -> bool {
     m.call(n::IS_PED_RAGDOLL, &Args::new().guid(ped)).is_some_and(|r| r.bool())
 }
 
+/// Whether `ped` is getting up from the ground (`IS_PED_GETTING_UP`).
+pub fn getting_up(m: &Mod, ped: Guid) -> bool {
+    m.call(n::IS_PED_GETTING_UP, &Args::new().guid(ped)).is_some_and(|r| r.bool())
+}
+
+/// How `ped`'s body is, for the fight log: `dead`, `rag` (ragdolled), `up`
+/// (getting up), `fall`, or `ok`.
+pub fn body(m: &Mod, ped: Guid) -> &'static str {
+    if is_dead(m, ped) {
+        "dead"
+    } else if is_ragdoll(m, ped) {
+        "rag"
+    } else if getting_up(m, ped) {
+        "up"
+    } else if is_falling(m, ped) {
+        "fall"
+    } else {
+        "ok"
+    }
+}
+
 /// Triggers Euphoria ragdoll (`CTaskNMRelax`) on `ped` via `GIVE_PED_NM_MESSAGE`
 /// (title+0x04BE4600), after verifying its 16-byte entry signature and ensuring
 /// `SET_PED_CAN_RAGDOLL(ped, 1)`.
@@ -1465,5 +1827,141 @@ pub fn block_events(m: &Mod, ped: Guid, block: bool) {
 }
 
 #[cfg(test)]
+mod camera_tests {
+    use super::forward;
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    #[test]
+    fn the_camera_looks_along_its_heading_and_pitch() {
+        // Heading 0 looks north (+y), 90 degrees to the west (-x); pitch tips it up.
+        assert!(close(forward(0.0, 0.0), [0.0, 1.0, 0.0]));
+        assert!(close(forward(0.0, 90f32.to_radians()), [-1.0, 0.0, 0.0]));
+        assert!(close(forward(90f32.to_radians(), 0.0), [0.0, 0.0, 1.0]));
+        assert!(close(forward(-30f32.to_radians(), 180f32.to_radians()), [0.0, -0.866_025_4, -0.5]));
+    }
+}
+
+#[cfg(test)]
 #[path = "world_retirement_tests.rs"]
 mod retirement_tests;
+/// The local player's current wanted level (`GET_PLAYER_WANTED_LEVEL`),
+/// clamped to `0..=larp_net::MAX_WANTED_LEVEL`. The game (1.0.2.1) takes the
+/// 128-bit player ped [`Guid`] (`q q -> q`), not a 1-slot player index.
+pub fn wanted_level(m: &Mod, ped: Guid) -> Option<u8> {
+    larp_mod_api::script::player::get_player_wanted_level(m, ped)
+        .map(|n| n.clamp(0, i32::from(larp_net::MAX_WANTED_LEVEL)) as u8)
+}
+
+/// Clears the local player's wanted level (`CLEAR_PLAYER_WANTED_LEVEL`,
+/// `q q -> void`).
+pub fn clear_wanted(m: &Mod, ped: Guid) -> bool {
+    larp_mod_api::script::player::clear_player_wanted_level(m, ped).is_some()
+}
+
+/// Raises the local player's wanted level to `level` (`1..=MAX_WANTED_LEVEL`)
+/// via Build 193's tested `LAW::_RAISE_PLAYER_WANTED_LEVEL` (`q q i -> void`).
+///
+/// Lowering from a higher level must clear on a prior frame before raising,
+/// because calling `CLEAR_PLAYER_WANTED_LEVEL` and `_RAISE_PLAYER_WANTED_LEVEL`
+/// in the same tick lets the pending clear wipe the raise back to `0`.
+pub fn raise_wanted(m: &Mod, ped: Guid, level: u8) -> bool {
+    let clamped = i32::from(level.min(larp_net::MAX_WANTED_LEVEL));
+    if clamped <= 0 {
+        return false;
+    }
+    larp_mod_api::script::law::raise_player_wanted_level(m, ped, clamped).is_some()
+}
+
+/// Whether the local player is currently being arrested
+/// (`IS_PLAYER_BEING_ARRESTED(ped, false)`, `q q i -> q`).
+pub fn being_arrested(m: &Mod, ped: Guid) -> bool {
+    m.call(
+        n::IS_PLAYER_BEING_ARRESTED,
+        &Args::new().guid(ped).bool(false),
+    )
+    .is_some_and(|r| r.bool())
+}
+
+/// Resets the local player's arrest state (`RESET_PLAYER_ARREST_STATE`,
+/// `q q -> void`) so the single-player busted sequence does not trigger.
+pub fn reset_arrest_state(m: &Mod, ped: Guid) -> bool {
+    m.call(n::RESET_PLAYER_ARREST_STATE, &Args::new().guid(ped))
+        .is_some()
+}
+
+/// The entity that killed `ped` (`GET_PED_SOURCE_OF_DEATH`, `v -> v`), or
+/// `None` if unknown or `Guid::NONE`.
+pub fn ped_source_of_death(m: &Mod, ped: Guid) -> Option<Guid> {
+    m.call(n::GET_PED_SOURCE_OF_DEATH, &Args::new().guid(ped))
+        .map(|r| r.guid())
+        .filter(|g| g.is_some())
+}
+
+/// The weapon or damage hash that killed `ped` (`GET_PED_CAUSE_OF_DEATH`,
+/// `v -> q`).
+pub fn ped_cause_of_death(m: &Mod, ped: Guid) -> Option<u64> {
+    m.call(n::GET_PED_CAUSE_OF_DEATH, &Args::new().guid(ped))
+        .map(|r| r.0[0])
+}
+
+/// `ped`'s default relationship group hash
+/// (`GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH`, `v -> q`).
+pub fn rel_group_default(m: &Mod, ped: Guid) -> Option<u32> {
+    m.call(
+        n::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH,
+        &Args::new().guid(ped),
+    )
+    .map(|r| r.uint())
+}
+
+/// Compile-time ASCII-lowercasing Jenkins one-at-a-time hash matching the
+/// title's name hashes (`crate::script_markers::joaat`).
+const fn joaat(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = h.wrapping_add(bytes[i].to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+const REL_GROUP_COP: u32 = joaat("COP");
+const REL_GROUP_ARMY: u32 = joaat("ARMY");
+const REL_GROUP_SECURITY_GUARD: u32 = joaat("SECURITY_GUARD");
+const REL_GROUP_LAW: u32 = joaat("LAW");
+
+/// Whether `hash` is one of the title's law-enforcement relationship groups.
+pub fn is_law_rel_group(hash: u32) -> bool {
+    matches!(
+        hash,
+        REL_GROUP_COP | REL_GROUP_ARMY | REL_GROUP_SECURITY_GUARD | REL_GROUP_LAW
+    )
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::*;
+
+    #[test]
+    fn law_relationship_groups_match_title_joaat() {
+        for name in ["COP", "ARMY", "SECURITY_GUARD", "LAW"] {
+            assert!(
+                is_law_rel_group(crate::script_markers::joaat(name)),
+                "{name}"
+            );
+        }
+        assert_eq!(joaat("CRIMINAL"), CRIMINAL);
+        assert!(!is_law_rel_group(0));
+        assert!(!is_law_rel_group(CRIMINAL));
+        assert!(!is_law_rel_group(REL_GROUP_FRIEND));
+    }
+}

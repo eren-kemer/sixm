@@ -13,7 +13,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'release-out')
 TARGET = os.path.join(os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target'), 'release')
 NOTES = os.path.join(ROOT, '.github', 'release-notes.md')
-REPO = os.environ.get('GITHUB_REPOSITORY', 'traidy2222/sixm')
+# Where the release page's notes start, after the download guide (release.yml writes it).
+NOTES_MARK = '<!-- release notes -->'
+REPO = os.environ.get('GITHUB_REPOSITORY', 'traidy2222/FasterMP')
 FILES = ['sixm.dll', 'sixm_host.dll', 'sixm-server.exe', 'sixm-mod-p11.zip', 'sixm-server-p11.zip',
          'sixm-voice-resource.zip', 'SixM-Windows-Launcher.zip', 'update.json', 'update.sig']
 # What the host is built from: unchanged since the release that first shipped it means that release's file is reused.
@@ -69,6 +71,10 @@ def plan(server_only, dry):
     if len(notes) < 80:
         stop('Write the release notes in .github/release-notes.md (in a pull request) first.')
     last_notes = run('gh', 'release', 'view', last['tagName'], '--repo', REPO, '--json', 'body', '--jq', '.body')
+    # The published page is the download guide, NOTES_MARK, then the notes: compare the notes only,
+    # whatever the guide said then.
+    if NOTES_MARK in last_notes:
+        last_notes = last_notes.split(NOTES_MARK, 1)[1]
     if notes == last_notes.strip():
         stop(f'.github/release-notes.md still holds the notes of {last["tagName"]}. Write the new ones first.')
     output('tag', tag)
@@ -117,6 +123,20 @@ def check(tag, build):
     pin = open(os.path.join(ROOT, 'apps/sixm-launcher/host.sha256'), encoding='ascii').read().strip()
     ok('the host is the pinned one', sha(data['sixm_host.dll']) == pin)
     ok('the manifest covers this helper', manifest.get('host_sha256') == pin)
+    elf = os.path.join(OUT, 'sixm-bridge-ps5.elf')
+    if os.path.exists(elf):
+        # A PS5 bridge updates itself only to a bridge whose hash the release key signed.
+        ok('the manifest covers the PS5 bridge',
+           manifest.get('servers', {}).get('sixm-bridge-ps5.elf') == sha(open(elf, 'rb').read()), 'sign with the bridge')
+    else:
+        print('note  no PS5 bridge in this release (its build failed or was skipped)')
+    linux_exe = os.path.join(OUT, 'sixm-server-linux-x86_64')
+    if os.path.exists(linux_exe):
+        # A Linux host's `restart` updates only to a server whose hash the release key signed.
+        ok('the manifest covers the Linux server',
+           manifest.get('servers', {}).get('sixm-server-linux-x86_64') == sha(open(linux_exe, 'rb').read()), 'sign with the Linux server')
+    else:
+        print('note  no Linux server in this release (its build failed or was skipped)')
 
     def packed(zipname, end):
         z = zipfile.ZipFile(io.BytesIO(data[zipname]))
@@ -137,7 +157,15 @@ def check(tag, build):
     sums_path = os.path.join(OUT, 'SHA256SUMS.txt')
     sums = dict(reversed(line.split(' *')) for line in open(sums_path, encoding='ascii').read().splitlines() if ' *' in line) \
         if os.path.exists(sums_path) else {}
-    ok('the checksum list is right', sums == {f: sha(b) for f, b in data.items()})
+    # The PS5 bridge is in the list too when this release has one.
+    want = {f: sha(b) for f, b in data.items()}
+    if os.path.exists(elf):
+        want['sixm-bridge-ps5.elf'] = sha(open(elf, 'rb').read())
+    # And the Linux server, when it was built.
+    for name in ('sixm-server-linux-x64.tar.gz', 'sixm-server-linux-x86_64'):
+        if os.path.exists(os.path.join(OUT, name)):
+            want[name] = sha(open(os.path.join(OUT, name), 'rb').read())
+    ok('the checksum list is right', sums == want, ', '.join(sorted(set(sums) ^ set(want))) or 'a hash differs')
     if bad:
         fail(f'NOT READY: {len(bad)} wrong')
     print(f'PASS: ready to publish as {tag}')

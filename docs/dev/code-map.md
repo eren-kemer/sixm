@@ -15,13 +15,18 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `sixm-launcher/`: Build script, host pin, packaging script and launch shortcuts.
 - `sixm-launcher/src/main.rs`: Launcher installation, update and startup flow.
 - `sixm-launcher/src/portable_host.rs`: Embedded host handling.
-- `sixm-list/`: Node app outside Cargo; local entry point in dev.js.
-- `sixm-list/api/`: Heartbeat and listing HTTP handlers.
+- `sixm-list/`: Next.js site outside Cargo; local entry point in dev.js.
+- `sixm-list/app/`: Landing page, server browser, docs and the API routes.
+- `sixm-list/routes/`: Heartbeat, listing, news and sign-in HTTP handlers.
+- `sixm-list/news.js`: The news the F8 browser shows.
 - `sixm-list/lib/`: Listing logic and request limits.
 - `sixm-list/lib/store.js`: Storage backend implementations.
-- `sixm-list/public/`: Browser landing page.
+- `sixm-list/lib/icons.js`, `sixm-list/routes/icon.js`: Server icons: checks, `/api/icon`.
+- `sixm-list/lib/moderation.js`: Checks and applies moderation.json.
+- `sixm-list/moderation.json`: Maintainers' blocked addresses and listing rules.
 - `sixm-list/test/`: Node API and backend tests.
 - `sixm-list/test/limits.test.js`: Limit tests.
+- `sixm-list/test/moderation.test.js`: Blocking and listing-rule tests.
 - `sixm-list/test/upstash.test.js`: Redis HTTP integration tests.
 - `sixm-server/docker/`: Image, entrypoint and Compose configuration.
 - `sixm-server/src/main.rs`: Server loop, console, listing and headless bot.
@@ -47,7 +52,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `race/`: Car races ([design](races.md)).
 - `roster/`: Player list scripts.
 - `roster/ui/`: Roster page and assets.
-- `save/`: Player save scripts.
+- `save/`: Free-roam position, model, preset and clothing restore.
 - `stats/`: Client statistics receiver.
 - `traffic/`: Traffic event on mode announcement.
 - `voice/`: Voice resource scripts.
@@ -76,6 +81,8 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `larp-net/src/lib.rs`: Network exports, shared build and tests.
 - `larp-net/src/client.rs`: Connection tasks, state view and history.
 - `larp-net/src/meet.rs`: Introducer and connection coordination.
+- `larp-net/src/list.rs`, `larp-net/src/list/icon.rs`: The server list: heartbeats, the list, server icons.
+- `larp-net/src/ping.rs`: The F8 browser's ping: a QUIC handshake, closed before any hello.
 - `larp-net/src/proto.rs`: Message schema and datagram codecs.
 - `larp-net/src/server.rs`: Admission, zones, authority and relaying.
 - `larp-net/tests/`: Network simulations and timing tests.
@@ -112,18 +119,21 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `lib.rs`: Lifecycle, tick dispatch and commands.
 - `anim.rs`: Animation clip synchronisation.
 - `carinput.rs`: Vehicle control input.
+- `car_tune.rs`: `car.tune`: the power, top speed and grip of the car you drive. Power and top speed (road cars and motorbikes only) are put on while you drive and taken off when you leave it; grip (road cars only) is not tyre grip but a per-frame correction of the car's path (the slide trim), with one pure function per rule.
 - `combat.rs`: Combat and shared world events.
 - `console.rs`: In-game console logic.
 - `console_ui/`: HTML console assets.
 - `crash_place.rs`: Crash location reports.
 - `crashfix.rs`: Title fault guards.
 - `direct_car.rs`: Vehicle creation queue.
-- `directory/`: Browser, menu kit, rebinding assets and tests.
+- `directory/`: The F8 browser page, menu kit, rebinding assets and tests.
 - `drive.rs`: Driver controls for remote cars.
 - `fatal.rs`: Opt-in terminal fault reports.
 - `fivem.rs`: Compatibility script queries.
 - `game_input.rs`: Game input capture.
 - `keys.rs`: Local binding storage and handling.
+- `map_numbers.rs`: `map.numbers`: numbers as icons on the game's own map, fewer the further it is zoomed out.
+- `map_zoom.rs`: How far the game's big map is zoomed.
 - `menu.rs`: Welcome and server browser logic.
 - `model_swap.rs`: Remote character model transitions.
 - `native_guards.rs`: Build-specific native guards.
@@ -151,7 +161,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `tp.rs`: Teleport staging and visible state.
 - `ui.rs`: egui frame coordination.
 - `ui/`: Console, settings and panel views.
-- `ui/browser.rs`: Browser and name prompt rendering.
+- `ui/browser.rs`: The classic (egui) browser and name prompt.
 - `update.rs`: Client update scheduling and installation.
 - `update_server.rs`: Changing to the build a server asks for, and staying on it.
 - `vehicle_lights.rs`: Vehicle indicators, lights, horn and sirens.

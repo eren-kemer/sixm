@@ -1,7 +1,7 @@
 # Replication: design
 
 The game has no netcode we can use (its network natives are stubs), so
-sixm's replication is ours from the ground up. This is its model; every
+FasterMP's replication is ours from the ground up. This is its model; every
 feature (fights, cars, NPCs) is built on it, not beside it.
 
 ## The rules
@@ -28,9 +28,9 @@ feature (fights, cars, NPCs) is built on it, not beside it.
    the nearest player when its owner leaves or goes far, or to a player who
    asks (getting into it).
 
-This is the model FiveM's OneSync uses on GTA V, minus what that game's own
+This is the model FiveM's OneSync uses, minus what that game's own
 netcode did for it: here the clones, the events and their application are
-sixm's.
+FasterMP's.
 
 ## What travels
 
@@ -56,7 +56,7 @@ to the owner):
 
 ## The game's side
 
-The game already detects every hit and decides every reaction; sixm only
+The game already detects every hit and decides every reaction; FasterMP only
 carries the game's own decision across.
 
 **Clones** (every entity of someone else's), each tick:

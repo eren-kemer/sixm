@@ -23,8 +23,6 @@ pub(crate) fn people_short() -> bool { drawable_health::people_short() }
 pub(super) fn movement_sample() -> Result<String, String> { drawable_health::movement_sample() }
 pub(super) fn drawable_sample() -> Result<String, String> { drawable_health::sample() }
 
-/// The title's image: the same name for every copy of this build.
-const IMAGE: &[u8] = b"larp-image-b99f876b74d4a77f.dll\0";
 /// `mov rax,[rdi+10h]; mov r12,0FFFFFFFF00000000h; cmp byte [rax+28h],0; js`
 const AT: usize = 0x1EC_8C2F;
 const EXPECT: [u8; 20] = [0x48, 0x8B, 0x47, 0x10, 0x49, 0xBC, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x78, 0x28, 0x00, 0x0F, 0x88];
@@ -59,12 +57,48 @@ const PLACE_EXPECT: [u8; 15] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 
 const GET_AT: usize = 0x4E3_FA80;
 const GET_EXPECT: [u8; 16] = [0x48, 0x8B, 0x41, 0x68, 0xC5, 0xFA, 0x10, 0x40, 0x40, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
 
+/// A per-frame flip of two buffers resets the one it moves to, and deletes that buffer's object
+/// at +18h through its vtable (`mov rcx,[rsi+18h]; test; jz; mov rax,[rcx]; mov edx,1; call
+/// [rax]`). Sometimes the object is already torn down: its vtable is then an abstract base's,
+/// whose first entry is the title's stop (`ud2` at title+0x21B9C40), and the game ends (in a
+/// tour of fast teleports, 2026-12-18; the same stop as the teleport fault of build 187).
+const FLIP_AT: usize = 0x9B_2AF4;
+/// Up to the delete's `call [rax]` (at +11h), which stays the title's own: the stub never calls,
+/// so nothing of ours is ever on the stack under the destructor.
+const FLIP_BYTES: [u8; 17] = [0x48, 0x8B, 0x4E, 0x18, 0x48, 0x85, 0xC9, 0x74, 0x0A, 0x48, 0x8B, 0x01, 0xBA, 0x01, 0x00, 0x00, 0x00];
+/// The title's `call [rax]` right after them, and what follows it (the slot is cleared there).
+const FLIP_CALL: [u8; 2] = [0xFF, 0x10];
+/// The title's stop, and its bytes (`ud2`).
+const STOP_AT: usize = 0x21B_9C40;
+const STOP_BYTES: [u8; 2] = [0x0F, 0x0B];
+
+/// The flip's delete, skipped for an object whose first vtable entry is the stop (it is gone
+/// already, or going; the slot is cleared after as before). Otherwise it goes back to the title's
+/// own call (`call_at`) with the same registers; `after`: right after that call.
+fn flip(call_at: usize, after: usize, stop: usize) -> Vec<u8> {
+    let mut v = vec![
+        0x48, 0x8B, 0x4E, 0x18, // mov rcx, [rsi+18h]
+        0x48, 0x85, 0xC9, // test rcx, rcx
+        0x74, 0x25, // jz skip
+        0x48, 0x8B, 0x01, // mov rax, [rcx]
+        0x49, 0xB8, // mov r8, stop
+    ];
+    v.extend_from_slice(&(stop as u64).to_le_bytes());
+    v.extend_from_slice(&[
+        0x4C, 0x39, 0x00, // cmp [rax], r8
+        0x74, 0x13, // je skip
+        0xBA, 0x01, 0x00, 0x00, 0x00, // mov edx, 1
+    ]);
+    v.extend_from_slice(&jump(call_at)); // to the title's call [rax]
+    v.extend_from_slice(&jump(after)); // skip:
+    v
+}
+
 const EXECUTE_READWRITE: u32 = 0x40;
 const COMMIT_RESERVE: u32 = 0x3000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetModuleHandleA(name: *const u8) -> usize;
     fn Sleep(ms: u32);
     fn VirtualAlloc(at: *const c_void, len: usize, kind: u32, protect: u32) -> *mut u8;
     fn VirtualProtect(at: *const u8, len: usize, protect: u32, old: *mut u32) -> i32;
@@ -80,11 +114,11 @@ pub(crate) fn jump(to: usize) -> [u8; 14] {
 }
 
 pub fn apply(m: &Mod) {
-    // SAFETY: a lookup of a loaded module by a NUL-terminated name.
-    let base = unsafe { GetModuleHandleA(IMAGE.as_ptr()) };
-    if base == 0 {
+    // Whatever its loader calls the image: each guard goes only over the
+    // exact bytes it expects.
+    let Some(base) = crate::pool::title_if_there() else {
         return m.log("crashfix: another build of the title; no guards");
-    }
+    };
     let mut entry = vec![
         0x49, 0xBC, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, // mov r12, 0FFFFFFFF00000000h
         0x48, 0x8B, 0x47, 0x10, // mov rax, [rdi+10h]
@@ -132,7 +166,7 @@ pub fn apply(m: &Mod) {
         &guards::array_scan(base + guards::ARRAY_SCAN_AT + guards::ARRAY_SCAN_BYTES.len(), base + 0x153_74E7));
     // The early exit also depends on the original completed stack prologue,
     // not just the displaced call instructions. Refuse a modified frame.
-    let boundary_frame=unsafe {std::slice::from_raw_parts((base+guards::BOUNDARY_PROLOGUE_AT) as *const u8,guards::BOUNDARY_PROLOGUE.len())};
+    let boundary_frame=code(base+guards::BOUNDARY_PROLOGUE_AT, guards::BOUNDARY_PROLOGUE.len());
     if boundary_frame==guards::BOUNDARY_PROLOGUE {
         patch(m, "vehicle update boundary", base + guards::BOUNDARY_AT, &guards::BOUNDARY_BYTES, guards::BOUNDARY_BYTES.len(),
             &guards::boundary(base + guards::BOUNDARY_AT + guards::BOUNDARY_BYTES.len(), base + 0x4DA_0DF0, base + 0x4FC_FF50, base + 0x4E4_F2E0));
@@ -149,22 +183,22 @@ pub fn apply(m: &Mod) {
         &guards::parts(base + guards::PARTS_AT + guards::PARTS_BYTES.len()));
     patch(m, "vehicle collision target", base + guards::COLLISION_AT, &guards::COLLISION_BYTES, guards::COLLISION_BYTES.len(),
         &guards::collision(base + guards::COLLISION_AT + guards::COLLISION_BYTES.len(), base + 0x505_AC46, base + 0x4DA_0DF0));
-    let steer_entry = unsafe { std::slice::from_raw_parts((base + guards::STEER_ENTRY_AT) as *const u8, guards::STEER_ENTRY.len()) };
-    let steer_exit = unsafe { std::slice::from_raw_parts((base + guards::STEER_EXIT_AT) as *const u8, guards::STEER_EXIT.len()) };
+    let steer_entry = code(base + guards::STEER_ENTRY_AT, guards::STEER_ENTRY.len());
+    let steer_exit = code(base + guards::STEER_EXIT_AT, guards::STEER_EXIT.len());
     if steer_entry == guards::STEER_ENTRY && steer_exit == guards::STEER_EXIT {
         patch(m, "vehicle part physics", base + guards::STEER_AT, &guards::STEER_BYTES, guards::STEER_BYTES.len(),
             &guards::steer(base + guards::STEER_AT + guards::STEER_BYTES.len(), base + guards::STEER_EXIT_AT));
     } else {
         m.log("crashfix: vehicle part physics: frame changed; no guard");
     }
-    let link_gone = unsafe { std::slice::from_raw_parts((base + guards::LINK_GONE) as *const u8, guards::LINK_GONE_BYTES.len()) };
+    let link_gone = code(base + guards::LINK_GONE, guards::LINK_GONE_BYTES.len());
     if link_gone == guards::LINK_GONE_BYTES {
         patch(m, "linked object", base + guards::LINK_AT, &guards::LINK_BYTES, guards::LINK_BYTES.len(),
             &guards::link(base + guards::LINK_AT + guards::LINK_BYTES.len(), base + guards::LINK_GONE));
     } else {
         m.log("crashfix: linked object: the way out changed; no guard");
     }
-    let no_ground = unsafe { std::slice::from_raw_parts((base + guards::GROUND_NONE) as *const u8, guards::GROUND_NONE_BYTES.len()) };
+    let no_ground = code(base + guards::GROUND_NONE, guards::GROUND_NONE_BYTES.len());
     if no_ground == guards::GROUND_NONE_BYTES {
         patch(m, "ground check", base + guards::GROUND_AT, &guards::GROUND_BYTES, guards::GROUND_BYTES.len(),
             &guards::ground(base + guards::GROUND_AT + guards::GROUND_BYTES.len(), base + guards::GROUND_NONE));
@@ -176,12 +210,9 @@ pub fn apply(m: &Mod) {
     later_guards(base, &|what, at, bytes, stub| patch(m, what, at, bytes, bytes.len(), stub));
     // Keep the original missing-contact continuation: it writes the loop's
     // zero vector, then runs the normal per-part cleanup and next iteration.
-    let empty_contact = unsafe { std::slice::from_raw_parts(
-        (base + guards::CONTACT_EMPTY) as *const u8, guards::CONTACT_EMPTY_BYTES.len()) };
-    let contact_args = unsafe { std::slice::from_raw_parts(
-        (base + guards::CONTACT_ARGS_AT) as *const u8, guards::CONTACT_ARGS.len()) };
-    let contact_zero = unsafe { std::slice::from_raw_parts(
-        (base + guards::CONTACT_ZERO_AT) as *const u8, guards::CONTACT_ZERO.len()) };
+    let empty_contact = code(base + guards::CONTACT_EMPTY, guards::CONTACT_EMPTY_BYTES.len());
+    let contact_args = code(base + guards::CONTACT_ARGS_AT, guards::CONTACT_ARGS.len());
+    let contact_zero = code(base + guards::CONTACT_ZERO_AT, guards::CONTACT_ZERO.len());
     if empty_contact == guards::CONTACT_EMPTY_BYTES
         && contact_args == guards::CONTACT_ARGS && contact_zero == guards::CONTACT_ZERO {
         patch(m, "vehicle contact surface", base + guards::CONTACT_AT,
@@ -263,6 +294,16 @@ fn later_guards(base: usize, put: &dyn Fn(&str, usize, &[u8], &[u8])) {
         &guards::nothing(&guards::CONTROL_BYTES, after(guards::CONTROL_AT, &guards::CONTROL_BYTES)));
     put("blip lookup", base + guards::BLIP_AT, &guards::BLIP_BYTES,
         &guards::nothing(&guards::BLIP_BYTES, after(guards::BLIP_AT, &guards::BLIP_BYTES)));
+    let call_at = after(FLIP_AT, &FLIP_BYTES);
+    if code(base + STOP_AT, STOP_BYTES.len()) == STOP_BYTES && code(call_at, FLIP_CALL.len()) == FLIP_CALL {
+        put("frame flip", base + FLIP_AT, &FLIP_BYTES, &flip(call_at, call_at + FLIP_CALL.len(), base + STOP_AT));
+    }
+    let none = code(base + guards::MODEL_FLAGS_NONE, guards::MODEL_FLAGS_NONE_BYTES.len());
+    if none == guards::MODEL_FLAGS_NONE_BYTES {
+        put("missing model info", base + guards::MODEL_FLAGS_AT, &guards::MODEL_FLAGS_BYTES,
+            &guards::model_flags(after(guards::MODEL_FLAGS_AT, &guards::MODEL_FLAGS_BYTES),
+                base + guards::MODEL_FLAGS_NONE, base + guards::MODEL_INFO));
+    }
 }
 
 /// A stub for a function at `at` that returns 0 when its part has no pointer
@@ -298,6 +339,13 @@ pub(crate) fn control_guarded(base: usize) -> bool {
     leads_to(at, &guards::nothing(&guards::CONTROL_BYTES, at + guards::CONTROL_BYTES.len()))
 }
 
+/// The `len` bytes at `at`, or none if they can't all be read: the title was
+/// known by a few of its functions, and another mapping may stop short.
+fn code(at: usize, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    if crate::pool::copy(at, &mut bytes) { bytes } else { Vec::new() }
+}
+
 /// Puts a jump to `stub` over the `len` bytes at `at`, which start `expect`.
 fn patch(m: &Mod, what: &str, at: usize, expect: &[u8], len: usize, stub: &[u8]) {
     m.log(&format!("crashfix: {what}: {}", install(what, at, expect, len, stub)));
@@ -305,9 +353,25 @@ fn patch(m: &Mod, what: &str, at: usize, expect: &[u8], len: usize, stub: &[u8])
 
 /// The same; what came of it.
 pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[u8]) -> String {
+    install_with(what, at, expect, len, stub, &mut |_, _| true)
+}
+
+/// [`install`], with `ready(stub, true)` called once the stub is in place and before the jump to it
+/// is written: `false` stops there and nothing is published. If the jump then isn't written after
+/// all, `ready(stub, false)` undoes what the first call did, and the stub's memory is freed.
+pub(crate) fn install_with(
+    what: &str,
+    at: usize,
+    expect: &[u8],
+    len: usize,
+    stub: &[u8],
+    ready: &mut dyn FnMut(usize, bool) -> bool,
+) -> String {
+    let now = code(at, len);
+    if now.is_empty() {
+        return "the code can't be read; no guard".into();
+    }
     let at = at as *mut u8;
-    // SAFETY: inside the title's code, which is mapped and readable.
-    let now = unsafe { std::slice::from_raw_parts(at, len) };
     if now[..2] == [0xFF, 0x25] {
         return "the guard is already in".into();
     }
@@ -334,7 +398,11 @@ pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[
             VirtualFree(mem,0,0x8000);
             return "could not protect the stub; no guard".into();
         }
-        // From here on the allocation lives for the process, even on error.
+        if !ready(mem as usize, true) {
+            VirtualFree(mem,0,0x8000);
+            return "refused before it was published; no guard".into();
+        }
+        // From here on the allocation lives for the process once the jump is in.
         // Already-patched entries may belong to someone else. Never follow
         // those jumps or infer their extent from the current build.
         let tag = match what {
@@ -369,16 +437,26 @@ pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[
             "handbrake" => "guard_brake",
             "vehicle controls" => "guard_control",
             "blip lookup" => "guard_blip",
+            "missing model info" => "guard_modelinfo",
             "pause" => "guard_pause",
             "crash camera" => "guard_crashcam",
+            "own models" => "guard_models",
+            "frame flip" => "guard_flip",
             _ => "guard",
         };
-        crate::crash_place::register_code(tag, mem as usize, stub.len());
-        if let Err(reason)=crate::code_patch::replace(at,&original,&over) {
-            // It may have installed before a final protection/cache failure.
-            // Keep the process-lifetime stub alive in either case.
-            return reason.into();
+        if let Err(fault)=crate::code_patch::replace(at,&original,&over) {
+            // The patcher says whether it wrote, never a read back: an unreadable site would read
+            // as "not ours" and free a stub that the jump still reaches.
+            if !fault.written {
+                ready(mem as usize, false);
+                VirtualFree(mem,0,0x8000);
+                return format!("{}; nothing published", fault.reason);
+            }
+            // Written before a final protection/cache failure: the stub stays for the process.
+            crate::crash_place::register_code(tag, mem as usize, stub.len());
+            return fault.reason.into();
         }
+        crate::crash_place::register_code(tag, mem as usize, stub.len());
     }
     "the guard is in".into()
 }
@@ -386,6 +464,43 @@ pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flip_skips_a_torn_down_object_and_otherwise_uses_the_titles_own_call() {
+        let (call, after) = (0x1111_2222_3333_4444, 0x1111_2222_3333_4446);
+        let v = flip(call, after, 0xAAAA_BBBB_CCCC_DDDD);
+        let skip = v.len() - 14;
+        // Both skips land on the jump past the call.
+        assert_eq!((v[7], 9 + v[8] as usize), (0x74, skip));
+        assert_eq!(&v[22..25], &[0x4C, 0x39, 0x00]);
+        assert_eq!((v[25], 27 + v[26] as usize), (0x74, skip));
+        assert_eq!(&v[14..22], &0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes());
+        assert_eq!(&v[skip..], &jump(after));
+        // Else the title's own call, with edx set as the replaced bytes did; the stub has no call.
+        assert_eq!(&v[27..32], &FLIP_BYTES[12..]);
+        assert_eq!(&v[32..skip], &jump(call));
+        assert!(!v.windows(2).any(|w| w == FLIP_CALL), "no call in the stub");
+        assert_eq!(&v[..4], &FLIP_BYTES[..4]);
+        assert!(FLIP_BYTES.len() >= 14, "room for the jump");
+    }
+
+    #[test]
+    fn a_site_that_cannot_be_read_gets_no_guard() {
+        // Two pages kept, one of them there: a mapping that stops short.
+        // SAFETY: new memory of our own.
+        let page = unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 0x2000, 0x2000, 1);
+            assert!(!at.is_null() && !VirtualAlloc(at.cast(), 0x1000, 0x1000, 4).is_null());
+            at as usize
+        };
+        assert_eq!(code(page, 16), [0; 16]);
+        assert!(code(page + 0x1000 - 8, 16).is_empty(), "the end of it isn't there");
+        assert_eq!(install("test", page + 0x1000 - 8, &[0; 16], 16, &[0xC3]), "the code can't be read; no guard");
+        assert_eq!(install("test", page + 0x1800, &[0; 16], 16, &[0xC3]), "the code can't be read; no guard");
+        assert_eq!(install("test", page, &[1; 16], 16, &[0xC3]), "the code is not as expected; no guard");
+        // SAFETY: what was reserved above.
+        assert_ne!(unsafe { VirtualFree(page as *mut u8, 0, 0x8000) }, 0);
+    }
 
     #[test]
     fn our_own_guard_is_told_from_another_jump() {

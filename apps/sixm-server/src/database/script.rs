@@ -188,16 +188,18 @@ impl Session {
         self.queue.borrow_mut().clear();
         self.lease.borrow_mut().take();
     }
-    pub fn pump_until(&self, vm: &Vm, until: Instant) -> DatabaseResult<()> {
+    /// Runs the callbacks of answers that came, eight at most and until
+    /// `until`. Whether that ended it, so that more may be ready.
+    pub fn pump_until(&self, vm: &Vm, until: Instant) -> DatabaseResult<bool> {
         for _ in 0..8 {
             if Instant::now() >= until {
                 break;
             }
             if !self.pump(vm)? {
-                break;
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     }
     fn pump(&self, vm: &Vm) -> DatabaseResult<bool> {
         let (batch, mysql, cb, result) = {
@@ -268,6 +270,10 @@ impl Engine {
         };
         vm.api("db")
             .raw_set("NULL", Value::NULL)
+            .map_err(|e| e.to_string())?;
+        let dialect = if self.settings.url.is_some() { "postgres" } else { "sqlite" };
+        vm.api("db")
+            .raw_set("dialect", dialect)
             .map_err(|e| e.to_string())?;
         for key in [
             "run",

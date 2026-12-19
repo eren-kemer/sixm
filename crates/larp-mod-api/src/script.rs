@@ -1575,6 +1575,8 @@ pub mod fire {
         m.call(crate::natives::fire::ADD_EXPLOSION_WITH_USER_VFX, &Args::new().vector(p0).int(p1).int(p2).float(p3).int(p4).bool(p5).float(p6)).map(|_| ())
     }
     /// `void ADD_EXPLOSION(Vector3 p0, int p1, float p2, bool p3, bool p4, float p5)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn add_explosion(m: &Mod, p0: Vector3, p1: i32, p2: f32, p3: bool, p4: bool, p5: f32) -> Option<()> {
         m.call(crate::natives::fire::ADD_EXPLOSION, &Args::new().vector(p0).int(p1).float(p2).bool(p3).bool(p4).float(p5)).map(|_| ())
     }
@@ -2777,6 +2779,12 @@ pub mod map {
     pub fn trigger_sonar_blip_on_entity(m: &Mod, p0: u64, p1: Guid, p2: u64) -> Option<()> {
         m.call(crate::natives::map::_TRIGGER_SONAR_BLIP_ON_ENTITY, &Args::new().u64(p0).guid(p1).u64(p2)).map(|_| ())
     }
+    /// `void _SET_NEW_WAYPOINT_AT_COORD(float x, float y, float z, int flags)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_new_waypoint_at_coord(m: &Mod, x: f32, y: f32, z: f32, flags: i32) -> Option<()> {
+        m.call(crate::natives::map::_SET_NEW_WAYPOINT_AT_COORD, &Args::new().float(x).float(y).float(z).int(flags)).map(|_| ())
+    }
 }
 
 /// The `MISC` namespace.
@@ -3377,9 +3385,11 @@ pub mod pad {
     pub fn disable_all_control_actions(m: &Mod, control: i32) -> Option<()> {
         m.call(crate::natives::pad::DISABLE_ALL_CONTROL_ACTIONS, &Args::new().int(control)).map(|_| ())
     }
-    /// `void DISABLE_CONTROL_ACTION(int p0, int p1, bool p2)`
-    pub fn disable_control_action(m: &Mod, p0: i32, p1: i32, p2: bool) -> Option<()> {
-        m.call(crate::natives::pad::DISABLE_CONTROL_ACTION, &Args::new().int(p0).int(p1).bool(p2)).map(|_| ())
+    /// `void DISABLE_CONTROL_ACTION(int control, int action, bool disableRelatedActions)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn disable_control_action(m: &Mod, control: i32, action: i32, disablerelatedactions: bool) -> Option<()> {
+        m.call(crate::natives::pad::DISABLE_CONTROL_ACTION, &Args::new().int(control).int(action).bool(disablerelatedactions)).map(|_| ())
     }
     /// `void ENABLE_CONTROL_ACTION(int p0, int p1, Any p2)`
     pub fn enable_control_action(m: &Mod, p0: i32, p1: i32, p2: u64) -> Option<()> {
@@ -3759,9 +3769,11 @@ pub mod ped {
     pub fn get_ped_bone_index(m: &Mod, ped: Guid, bonetag: i32) -> Option<i32> {
         m.call(crate::natives::ped::GET_PED_BONE_INDEX, &Args::new().guid(ped).int(bonetag)).map(|r| r.int())
     }
-    /// `Any GET_PED_CAUSE_OF_DEATH(Ped p0)`
-    pub fn get_ped_cause_of_death(m: &Mod, p0: Guid) -> Option<u64> {
-        m.call(crate::natives::ped::GET_PED_CAUSE_OF_DEATH, &Args::new().guid(p0)).map(|r| r.0[0])
+    /// `Any GET_PED_CAUSE_OF_DEATH(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_ped_cause_of_death(m: &Mod, ped: Guid) -> Option<u64> {
+        m.call(crate::natives::ped::GET_PED_CAUSE_OF_DEATH, &Args::new().guid(ped)).map(|r| r.0[0])
     }
     /// `int GET_PED_COMBAT_MOVEMENT(Ped p0)`
     pub fn get_ped_combat_movement(m: &Mod, p0: Guid) -> Option<i32> {
@@ -3826,17 +3838,21 @@ pub mod ped {
     pub fn get_ped_parachute_state(m: &Mod, p0: Guid) -> Option<i32> {
         m.call(crate::natives::ped::GET_PED_PARACHUTE_STATE, &Args::new().guid(p0)).map(|r| r.int())
     }
-    /// `int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped p0)`
-    pub fn get_ped_relationship_group_default_hash(m: &Mod, p0: Guid) -> Option<i32> {
-        m.call(crate::natives::ped::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &Args::new().guid(p0)).map(|r| r.int())
+    /// `int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_ped_relationship_group_default_hash(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::ped::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &Args::new().guid(ped)).map(|r| r.int())
     }
     /// `int GET_PED_RELATIONSHIP_GROUP_HASH(Ped p0)`
     pub fn get_ped_relationship_group_hash(m: &Mod, p0: Guid) -> Option<i32> {
         m.call(crate::natives::ped::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(p0)).map(|r| r.int())
     }
-    /// `Ped GET_PED_SOURCE_OF_DEATH(Ped p0)`
-    pub fn get_ped_source_of_death(m: &Mod, p0: Guid) -> Option<Guid> {
-        m.call(crate::natives::ped::GET_PED_SOURCE_OF_DEATH, &Args::new().guid(p0)).map(|r| r.guid())
+    /// `Entity GET_PED_SOURCE_OF_DEATH(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_ped_source_of_death(m: &Mod, ped: Guid) -> Option<Guid> {
+        m.call(crate::natives::ped::GET_PED_SOURCE_OF_DEATH, &Args::new().guid(ped)).map(|r| r.guid())
     }
     /// `Any GET_PED_TIME_OF_DEATH(Ped p0)`
     pub fn get_ped_time_of_death(m: &Mod, p0: Guid) -> Option<u64> {
@@ -5175,9 +5191,11 @@ pub mod player {
     pub fn get_wanted_level_threshold(m: &Mod, p0: i32) -> Option<i32> {
         m.call(crate::natives::player::GET_WANTED_LEVEL_THRESHOLD, &Args::new().int(p0)).map(|r| r.int())
     }
-    /// `bool IS_PLAYER_BEING_ARRESTED(Entity p0, int p1)`
-    pub fn is_player_being_arrested(m: &Mod, p0: Guid, p1: i32) -> Option<bool> {
-        m.call(crate::natives::player::IS_PLAYER_BEING_ARRESTED, &Args::new().guid(p0).int(p1)).map(|r| r.bool())
+    /// `bool IS_PLAYER_BEING_ARRESTED(Ped ped, bool p1)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn is_player_being_arrested(m: &Mod, ped: Guid, p1: bool) -> Option<bool> {
+        m.call(crate::natives::player::IS_PLAYER_BEING_ARRESTED, &Args::new().guid(ped).bool(p1)).map(|r| r.bool())
     }
     /// `bool IS_PLAYER_DEAD(bool p0)`
     pub fn is_player_dead(m: &Mod, p0: bool) -> Option<bool> {
@@ -5219,9 +5237,11 @@ pub mod player {
     pub fn report_police_spotted_player(m: &Mod, p0: Guid, p1: i32) -> Option<()> {
         m.call(crate::natives::player::REPORT_POLICE_SPOTTED_PLAYER, &Args::new().guid(p0).int(p1)).map(|_| ())
     }
-    /// `void RESET_PLAYER_ARREST_STATE(Entity p0)`
-    pub fn reset_player_arrest_state(m: &Mod, p0: Guid) -> Option<()> {
-        m.call(crate::natives::player::RESET_PLAYER_ARREST_STATE, &Args::new().guid(p0)).map(|_| ())
+    /// `void RESET_PLAYER_ARREST_STATE(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn reset_player_arrest_state(m: &Mod, ped: Guid) -> Option<()> {
+        m.call(crate::natives::player::RESET_PLAYER_ARREST_STATE, &Args::new().guid(ped)).map(|_| ())
     }
     /// `void RESET_PLAYER_INPUT_GAIT(bool p0)`
     pub fn reset_player_input_gait(m: &Mod, p0: bool) -> Option<()> {
@@ -5331,9 +5351,11 @@ pub mod player {
     pub fn set_ai_player_defense_modifier_against_ai(m: &Mod, p0: bool, p1: f32) -> Option<()> {
         m.call(crate::natives::player::_SET_AI_PLAYER_DEFENSE_MODIFIER_AGAINST_AI, &Args::new().bool(p0).float(p1)).map(|_| ())
     }
-    /// `void _SET_DISABLE_PLAYER_WANTED_LEVEL(Entity p0, int p1)`
-    pub fn set_disable_player_wanted_level(m: &Mod, p0: Guid, p1: i32) -> Option<()> {
-        m.call(crate::natives::player::_SET_DISABLE_PLAYER_WANTED_LEVEL, &Args::new().guid(p0).int(p1)).map(|_| ())
+    /// `void _SET_DISABLE_PLAYER_WANTED_LEVEL(Ped ped, int disable)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_disable_player_wanted_level(m: &Mod, ped: Guid, disable: i32) -> Option<()> {
+        m.call(crate::natives::player::_SET_DISABLE_PLAYER_WANTED_LEVEL, &Args::new().guid(ped).int(disable)).map(|_| ())
     }
     /// `void _SET_MAX_WANTED_LEVEL_2(int p0)`
     pub fn set_max_wanted_level_2(m: &Mod, p0: i32) -> Option<()> {
@@ -6904,9 +6926,9 @@ pub mod vehicle {
     pub fn is_vehicle_window_intact(m: &Mod, p0: Guid, p1: i32) -> Option<bool> {
         m.call(crate::natives::vehicle::IS_VEHICLE_WINDOW_INTACT, &Args::new().guid(p0).int(p1)).map(|r| r.bool())
     }
-    /// `void MODIFY_VEHICLE_TOP_SPEED(Vehicle p0, float p1)`
-    pub fn modify_vehicle_top_speed(m: &Mod, p0: Guid, p1: f32) -> Option<()> {
-        m.call(crate::natives::vehicle::MODIFY_VEHICLE_TOP_SPEED, &Args::new().guid(p0).float(p1)).map(|_| ())
+    /// `void MODIFY_VEHICLE_TOP_SPEED(Vehicle vehicle, float percent)`
+    pub fn modify_vehicle_top_speed(m: &Mod, vehicle: Guid, percent: f32) -> Option<()> {
+        m.call(crate::natives::vehicle::MODIFY_VEHICLE_TOP_SPEED, &Args::new().guid(vehicle).float(percent)).map(|_| ())
     }
     /// `void REMOVE_VEHICLE_ASSET(Any p0)`
     pub fn remove_vehicle_asset(m: &Mod, p0: u64) -> Option<()> {
@@ -7339,8 +7361,6 @@ pub mod vehicle {
         m.call(crate::natives::vehicle::CLEAR_VEHICLE_EXCLUSIVE_DRIVERS, &Args::new().guid(vehicle)).map(|_| ())
     }
     /// `void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn apply_vehicle_preset_by_hash(m: &Mod, vehicle: Guid, preset: u32) -> Option<()> {
         m.call(crate::natives::vehicle::_APPLY_VEHICLE_PRESET_BY_HASH, &Args::new().guid(vehicle).uint(preset)).map(|_| ())
     }
@@ -7355,22 +7375,50 @@ pub mod vehicle {
         m.call(crate::natives::vehicle::_REMOVE_MOD_ITEM_FROM_VEHICLE, &Args::new().guid(vehicle).uint(item)).map(|_| ())
     }
     /// `bool IS_VEHICLE_SIREN_ON(Vehicle vehicle)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn is_vehicle_siren_on(m: &Mod, vehicle: Guid) -> Option<bool> {
         m.call(crate::natives::vehicle::IS_VEHICLE_SIREN_ON, &Args::new().guid(vehicle)).map(|r| r.bool())
     }
-    /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
+    /// `bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle)`
     ///
     /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn is_vehicle_siren_audio_on(m: &Mod, vehicle: Guid) -> Option<bool> {
+        m.call(crate::natives::vehicle::IS_VEHICLE_SIREN_AUDIO_ON, &Args::new().guid(vehicle)).map(|r| r.bool())
+    }
+    /// `void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool muted)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_vehicle_has_muted_sirens(m: &Mod, vehicle: Guid, muted: bool) -> Option<()> {
+        m.call(crate::natives::vehicle::SET_VEHICLE_HAS_MUTED_SIRENS, &Args::new().guid(vehicle).bool(muted)).map(|_| ())
+    }
+    /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
     pub fn set_vehicle_siren(m: &Mod, vehicle: Guid, toggle: bool) -> Option<()> {
         m.call(crate::natives::vehicle::SET_VEHICLE_SIREN, &Args::new().guid(vehicle).bool(toggle)).map(|_| ())
     }
     /// `void _SET_EMERGENCY_VEHICLE_SIREN_STATE(Vehicle vehicle, int state, int p2, int p3)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn set_emergency_vehicle_siren_state(m: &Mod, vehicle: Guid, state: i32, p2: i32, p3: i32) -> Option<()> {
         m.call(crate::natives::vehicle::_SET_EMERGENCY_VEHICLE_SIREN_STATE, &Args::new().guid(vehicle).int(state).int(p2).int(p3)).map(|_| ())
+    }
+    /// `void SET_VEHICLE_CHEAT_POWER_INCREASE(Vehicle vehicle, float value)`
+    pub fn set_vehicle_cheat_power_increase(m: &Mod, vehicle: Guid, value: f32) -> Option<()> {
+        m.call(crate::natives::vehicle::SET_VEHICLE_CHEAT_POWER_INCREASE, &Args::new().guid(vehicle).float(value)).map(|_| ())
+    }
+    /// `bool _VEHICLE_IS_KEY_LOCKED(Vehicle vehicle)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn vehicle_is_key_locked(m: &Mod, vehicle: Guid) -> Option<bool> {
+        m.call(crate::natives::vehicle::_VEHICLE_IS_KEY_LOCKED, &Args::new().guid(vehicle)).map(|r| r.bool())
+    }
+    /// `void _SET_VEHICLE_NEEDS_KEYS(Vehicle vehicle, bool toggle)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_vehicle_needs_keys(m: &Mod, vehicle: Guid, toggle: bool) -> Option<()> {
+        m.call(crate::natives::vehicle::_SET_VEHICLE_NEEDS_KEYS, &Args::new().guid(vehicle).bool(toggle)).map(|_| ())
+    }
+    /// `void _SET_VEHICLE_NEVER_UNLOCKS(Vehicle vehicle, bool toggle)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_vehicle_never_unlocks(m: &Mod, vehicle: Guid, toggle: bool) -> Option<()> {
+        m.call(crate::natives::vehicle::_SET_VEHICLE_NEVER_UNLOCKS, &Args::new().guid(vehicle).bool(toggle)).map(|_| ())
     }
 }
 
@@ -7808,6 +7856,8 @@ pub mod draw {
         m.call(crate::natives::draw::DISABLE_ALL_CONTROL_ACTIONS, &Args::new().int(control)).map(|_| ())
     }
     /// `void DISABLE_CONTROL_ACTION(int control, int action, bool disableRelatedActions)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn disable_control_action(m: &Mod, control: i32, action: i32, disablerelatedactions: bool) -> Option<()> {
         m.call(crate::natives::draw::DISABLE_CONTROL_ACTION, &Args::new().int(control).int(action).bool(disablerelatedactions)).map(|_| ())
     }
@@ -7818,6 +7868,107 @@ pub mod draw {
     /// `bool IS_CONTROL_PRESSED(int control, int action)`
     pub fn is_control_pressed(m: &Mod, control: i32, action: i32) -> Option<bool> {
         m.call(crate::natives::draw::IS_CONTROL_PRESSED, &Args::new().int(control).int(action)).map(|r| r.bool())
+    }
+}
+
+/// The `MOBILE` namespace.
+pub mod mobile {
+    use crate::{Args, Guid, Mod, Vector3};
+    /// `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)`
+    pub fn get_mobile_phone_state_for_ped(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_MOBILE_PHONE_STATE_FOR_PED, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)`
+    pub fn set_mobile_phone_state_for_ped(m: &Mod, ped: Guid, state: i32) -> Option<()> {
+        m.call(crate::natives::mobile::_SET_MOBILE_PHONE_STATE_FOR_PED, &Args::new().guid(ped).int(state)).map(|_| ())
+    }
+    /// `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)`
+    pub fn is_ped_mobile_phone_active(m: &Mod, ped: Guid) -> Option<bool> {
+        m.call(crate::natives::mobile::_IS_PED_MOBILE_PHONE_ACTIVE, &Args::new().guid(ped)).map(|r| r.bool())
+    }
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)`
+    pub fn create_mobile_phone_for_ped(m: &Mod, ped: Guid, unused: u64, state: i32, p3: f32, p4: bool, model: u64, p6: bool) -> Option<()> {
+        m.call(crate::natives::mobile::_CREATE_MOBILE_PHONE_FOR_PED, &Args::new().guid(ped).u64(unused).int(state).float(p3).bool(p4).u64(model).bool(p6)).map(|_| ())
+    }
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS(Ped ped, Any params)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn create_mobile_phone_for_ped_with_params(m: &Mod, ped: Guid, params: u64) -> Option<()> {
+        m.call(crate::natives::mobile::_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS, &Args::new().guid(ped).u64(params)).map(|_| ())
+    }
+    /// `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)`
+    pub fn destroy_mobile_phone_for_ped(m: &Mod, ped: Guid, p1: bool, p2: bool) -> Option<()> {
+        m.call(crate::natives::mobile::_DESTROY_MOBILE_PHONE_FOR_PED, &Args::new().guid(ped).bool(p1).bool(p2)).map(|_| ())
+    }
+    /// `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)`
+    pub fn set_mobile_phone_task_state_for_ped(m: &Mod, ped: Guid, state: i32, p2: bool, p3: f32) -> Option<()> {
+        m.call(crate::natives::mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED, &Args::new().guid(ped).int(state).bool(p2).float(p3)).map(|_| ())
+    }
+    /// `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)`
+    pub fn get_player_mobile_phone_mode(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_PLAYER_MOBILE_PHONE_MODE, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `void _SET_PLAYER_MOBILE_PHONE_MODE(Ped ped, int mode)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_player_mobile_phone_mode(m: &Mod, ped: Guid, mode: i32) -> Option<()> {
+        m.call(crate::natives::mobile::_SET_PLAYER_MOBILE_PHONE_MODE, &Args::new().guid(ped).int(mode)).map(|_| ())
+    }
+    /// `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)`
+    pub fn get_mobile_phone_model_for_ped(m: &Mod, ped: Guid) -> Option<u64> {
+        m.call(crate::natives::mobile::_GET_MOBILE_PHONE_MODEL_FOR_PED, &Args::new().guid(ped)).map(|r| r.0[0])
+    }
+    /// `Any _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE(Ped ped, int state)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_mobile_phone_item_interaction_for_state(m: &Mod, ped: Guid, state: i32) -> Option<u64> {
+        m.call(crate::natives::mobile::_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE, &Args::new().guid(ped).int(state)).map(|r| r.0[0])
+    }
+    /// `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)`
+    pub fn can_ped_use_mobile_phone(m: &Mod, ped: Guid) -> Option<bool> {
+        m.call(crate::natives::mobile::_CAN_PED_USE_MOBILE_PHONE, &Args::new().guid(ped)).map(|r| r.bool())
+    }
+    /// `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)`
+    pub fn can_ped_use_phone_camera(m: &Mod, ped: Guid) -> Option<bool> {
+        m.call(crate::natives::mobile::_CAN_PED_USE_PHONE_CAMERA, &Args::new().guid(ped)).map(|r| r.bool())
+    }
+    /// `bool _CAN_PED_ENTER_MOBILE_PHONE_STATE(Ped ped, int state, bool p2)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn can_ped_enter_mobile_phone_state(m: &Mod, ped: Guid, state: i32, p2: bool) -> Option<bool> {
+        m.call(crate::natives::mobile::_CAN_PED_ENTER_MOBILE_PHONE_STATE, &Args::new().guid(ped).int(state).bool(p2)).map(|r| r.bool())
+    }
+    /// `void _EXIT_CELL_CAM_FOR_PED(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn exit_cell_cam_for_ped(m: &Mod, ped: Guid) -> Option<()> {
+        m.call(crate::natives::mobile::_EXIT_CELL_CAM_FOR_PED, &Args::new().guid(ped)).map(|_| ())
+    }
+    /// `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)`
+    pub fn get_cell_cam_filter_index(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_CELL_CAM_FILTER_INDEX, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `int _GET_CELL_CAM_LENS_INDEX(Ped ped)`
+    pub fn get_cell_cam_lens_index(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_CELL_CAM_LENS_INDEX, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `int _GET_CELL_CAM_NUM_FILTERS(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_cell_cam_num_filters(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_CELL_CAM_NUM_FILTERS, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `int _GET_CELL_CAM_NUM_LENSES(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_cell_cam_num_lenses(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_CELL_CAM_NUM_LENSES, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `int _GET_MOBILE_PHONE_FILTER_COUNT()`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_mobile_phone_filter_count(m: &Mod) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_MOBILE_PHONE_FILTER_COUNT, &Args::new()).map(|r| r.int())
     }
 }
 

@@ -7,6 +7,7 @@
 
 pub mod browser;
 pub mod console;
+pub mod fade;
 pub mod list;
 pub mod panels;
 pub mod plates;
@@ -78,6 +79,8 @@ struct Ui {
     pictures: plates::Pictures,
     /// The race's numbers in the game's look (`race.hud`).
     race_hud: Option<race_hud::RaceHud>,
+    /// How dark the screen is from `screen.fade`, 0 to 1; set each tick.
+    fade: f32,
     /// Captured NUI pages' textures, by page: the image's serial and its texture.
     nui: std::collections::BTreeMap<String, (u64, egui::TextureHandle)>,
 }
@@ -147,6 +150,7 @@ pub fn start(m: &Mod) {
                 plates_alone: false,
                 pictures: plates::Pictures::default(),
                 race_hud: None,
+                fade: 0.0,
                 nui: Default::default(),
             });
             m.log("ui: the game's frames are hooked for egui");
@@ -241,6 +245,28 @@ pub fn show_race_hud(m: &Mod, hud: Option<race_hud::RaceHud>) -> bool {
         return true;
     }
     !shown
+}
+
+/// Whether a fade can be drawn: egui is in use and has not failed. (A call
+/// before the first frame is seen still counts: it is drawn from then on.)
+pub fn can_fade() -> bool {
+    ui().is_some() && sixm_egui::status().error.is_none()
+}
+
+/// Whether a fade is being drawn now: egui is in use, has not failed, and
+/// has drawn a frame. A request taken before the first frame is not shown
+/// until then, and none is once drawing failed.
+pub fn fade_shown() -> bool {
+    let status = sixm_egui::status();
+    ui().is_some() && status.error.is_none() && status.drawn > 0
+}
+
+/// How dark the screen is from `screen.fade` from the next frame on, 0 clear
+/// to 1 black. Set again each tick; 0 once nothing holds a fade.
+pub fn set_fade(alpha: f32) {
+    if let Some(u) = ui().as_mut() {
+        u.fade = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
+    }
 }
 
 pub fn hide_panel(surface: larp_mod_api::Surface) {
@@ -355,8 +381,10 @@ pub fn end_tick(m: &Mod) {
             u.panels.iter().any(Option::is_some)
                 || u.notice.is_some()
                 || crate::voice::badge()
+                || crate::update::TEST_BUILD.is_some()
                 || !u.toasts.is_empty()
                 || u.race_hud.is_some()
+                || u.fade > 0.0
                 || crate::nui_frames::any(),
             !u.plates().is_empty(),
             u.plates_alone && !u.plates_new,
@@ -424,9 +452,10 @@ fn plates_alone() -> bool {
 }
 
 /// A server joined: it goes first in the browser's history.
-pub fn joined(m: &Mod, visit: store::Visit) {
+/// Favourites and history read again, after the F8 page changed them.
+pub fn reload_store(m: &Mod) {
     if let Some(u) = ui().as_mut() {
-        u.browser.joined(&m.data_dir(), visit);
+        u.browser.reload(&m.data_dir());
     }
 }
 
@@ -650,6 +679,12 @@ pub fn command(m: &Mod, what: Option<&str>, value: Option<&str>) -> Result<Strin
         }
         _ => Err("ui size [percent]".into()),
     }
+}
+
+/// The clipboard's text as one line, for a script's box (see
+/// `resources::with_paste`). None when it holds no text or is in use.
+pub(crate) fn clipboard() -> Option<String> {
+    mouse::clipboard()
 }
 
 /// Text from the clipboard as one line: up to its end (a zero), line breaks
@@ -930,6 +965,7 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     }
     let points = points_per_pixel(size, u.browser.size());
     mouse::start(status.window);
+    crate::quit::window_is(status.window);
     let nui_pointer = crate::nui_input::pointer();
     let (raw, mut clipboard) = input(m, u, size, status.window, points, screen);
     let context = u.context.clone();
@@ -937,6 +973,10 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     let dir = m.data_dir();
     #[cfg(windows)]
     let badge = crate::voice::badge();
+    let whole = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(size.0 as f32 / points, size.1 as f32 / points),
+    );
     let shots = crate::nui_frames::all();
     u.nui
         .retain(|name, _| shots.iter().any(|shot| shot.0 == *name));
@@ -945,7 +985,18 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
             continue;
         }
         if let Some((s, texture)) = u.nui.get_mut(name) {
-            texture.set(image.clone(), egui::TextureOptions::LINEAR);
+            // Only what changed since the last upload: a whole screen's
+            // image each time made every such frame slow, and the uneven
+            // frame times flickered variable refresh rate screens.
+            match crate::nui_frames::since(name, *s, *serial) {
+                Some(None) => {}
+                Some(Some(area)) if texture.resolution() == image.resolution() => texture.set_partial(
+                    [area[0], area[1]],
+                    crate::nui_frames::part(image, area),
+                    egui::TextureOptions::LINEAR,
+                ),
+                _ => texture.set(image.clone(), egui::TextureOptions::LINEAR),
+            }
             *s = *serial;
         } else {
             let [w, h] = image.resolution();
@@ -967,6 +1018,9 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
         })
         .collect();
     let output = context.run_ui(raw, |ui| {
+        // First, so everything else is drawn over it: a menu or the console
+        // stays readable on a black screen.
+        fade::paint(ui, whole, u.fade);
         // Captured NUI pages lie under everything egui draws.
         let painter = ui.ctx().layer_painter(egui::LayerId::new(
             egui::Order::Background,
@@ -1012,6 +1066,17 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
                 egui::FontId::proportional(15.0),
                 if sending { egui::Color32::LIGHT_GREEN } else { egui::Color32::YELLOW });
         }
+        // A test build says so in every frame, screenshots included.
+        if let Some(test) = crate::update::test_label() {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip, egui::Id::new("sixm_test_build")));
+            let font = egui::FontId::proportional(14.0);
+            let size = painter.layout_no_wrap(test.clone(), font.clone(), egui::Color32::BLACK).size();
+            let at = ui.max_rect().left_bottom() + egui::vec2(12.0, -12.0 - size.y - 8.0);
+            let rect = egui::Rect::from_min_size(at, size + egui::vec2(16.0, 8.0));
+            painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(20, 20, 20, 200));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, test, font, egui::Color32::from_rgb(255, 196, 0));
+        }
         // Never two: the runner shows the system's own whenever it lets the
         // mouse go, and hides it while it looks around with it.
         if (screen || nui_pointer) && !mouse::system_pointer_shown() {
@@ -1048,10 +1113,6 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     // would lie over its text.
     if !screen {
         let list = if u.plates_fresh() { &u.plates[..] } else { &[] };
-        let whole = egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(size.0 as f32 / points, size.1 as f32 / points),
-        );
         let began = std::time::Instant::now();
         let (names, theirs) = u.pictures.squares(list, whole, points);
         primitives.splice(0..0, names);

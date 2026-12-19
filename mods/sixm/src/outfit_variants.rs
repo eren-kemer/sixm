@@ -14,6 +14,10 @@ pub(crate) mod hair;
 const APPEARANCE: usize = 0x50a16e0;
 const CONTEXT: usize = 0x2799490;
 const VALID: usize = 0x3e47940;
+/// The two catalogue lookups that say whether the game knows an item as a
+/// wearable for a model's context, and the bytes they start with.
+const CATALOG: [usize; 2] = [0x3e479a0, 0x65fb0];
+const CATALOG_START: [u8; 8] = [0x0f, 0xb6, 0xc1, 0x48, 0x8d, 0x0c, 0x40, 0xc1];
 const GUARDS: [(usize, [u8; 8]); 4] = [
     (APPEARANCE, [0x89,0xc8,0x25,0,0,0x3e,0,0x3d]),
     (CONTEXT, [0x56,0x48,0x83,0xec,0x20,0x31,0xd2,0x45]),
@@ -63,6 +67,10 @@ fn valid(b: usize, ctx: u32, item: u32, variant: u32) -> bool {
         check(ctx,item,variant) != 0
     }
 }
+/// The body context of `ped`'s model (0 or 1), as the item checks read it.
+pub(super) fn context_of(ped: Guid) -> Option<u32> {
+    with_ped(ped, |_, _, ctx| Some(ctx))
+}
 /// Resolve the context locally; never accept a registry index from a peer.
 pub fn variant_context(ped: Guid, item: u32, variant: u32) -> Option<u32> {
     with_ped(ped, |b, _, ctx| valid(b,ctx,item,variant).then_some(ctx))
@@ -75,9 +83,9 @@ pub(super) fn checked_wearing(ped:Guid, expected_model:u64, item:u32) -> Option<
     with_ped(ped, |b,obj,ctx| {
         let model=read::<usize>(obj.checked_add(0x20)?)?;
         if model==0 || read::<u64>(model.checked_add(0x60)?)?!=expected_model {return None;}
-        const A:usize=0x3e479a0;
-        const B:usize=0x65fb0;
-        let sig=[0x0f,0xb6,0xc1,0x48,0x8d,0x0c,0x40,0xc1];
+        const A:usize=CATALOG[0];
+        const B:usize=CATALOG[1];
+        let sig=CATALOG_START;
         if read::<[u8;8]>(b+A)?!=sig || read::<[u8;8]>(b+B)?!=sig {return None;}
         let handle=read::<u32>(obj.checked_add(0x9c)?)?;
         let app=unsafe{
@@ -116,6 +124,35 @@ pub(super) fn checked_wearing(ped:Guid, expected_model:u64, item:u32) -> Option<
     })
 }
 
+/// Whether the game knows `item` as clothing for `ped`'s model: it is in the
+/// ordinary wearable catalogue, the same one `checked_wearing` and the
+/// ordinary records need before they count anything as worn. None when the
+/// model is not the one expected, or the lookups cannot be trusted.
+pub(super) fn known_wearable(ped: Guid, expected_model: u64, item: u32) -> Option<bool> {
+    if item == 0 || expected_model == 0 {
+        return None;
+    }
+    with_ped(ped, |b, obj, ctx| {
+        let model = read::<usize>(obj.checked_add(0x20)?)?;
+        if model == 0 || read::<u64>(model.checked_add(0x60)?)? != expected_model {
+            return None;
+        }
+        if CATALOG
+            .iter()
+            .any(|&rva| read::<[u8; 8]>(b + rva) != Some(CATALOG_START))
+        {
+            return None;
+        }
+        let known = CATALOG.iter().any(|&rva| {
+            // SAFETY: the same lookups as `checked_wearing`, their first bytes just checked.
+            let lookup: extern "system" fn(u32, u32) -> usize =
+                unsafe { std::mem::transmute(b + rva) };
+            lookup(ctx, item) != 0
+        });
+        Some(known)
+    })
+}
+
 /// A missing entry is unknown (including the independent +2c8 branch of
 /// the wearing query); it is not a default variant or a removal request.
 pub fn active_variants(ped: Guid, items: &[u32]) -> Option<Vec<(u32,u32)>> {
@@ -136,7 +173,7 @@ pub(super) fn ordinary_render_items(ped:Guid)->Option<Vec<u32>> {
     ordinary_records(ped,None).map(|rs|rs.into_iter().map(|(item,_)|item).collect())
 }
 
-fn classified_variant(v:u32, named:bool, base:bool)->Option<Option<u32>> {
+pub(super) fn classified_variant(v:u32, named:bool, base:bool)->Option<Option<u32>> {
     if v!=0 && named { Some(Some(v)) }
     else if base { Some(None) }
     else { None }
@@ -175,6 +212,59 @@ pub(super) fn ordinary_records(ped:Guid,filter:Option<&[u32]>)->Option<Vec<(u32,
         result.dedup();
         if result.windows(2).any(|w| w[0].0==w[1].0) { return None; }
         Some(result)
+    })
+}
+/// Every piece `ped` is drawn with, as (item, category) (a piece's definition
+/// keeps its category next to its item, at +54), and `f` run on them under
+/// the same lock, with the title's base and the ped's object: what is read
+/// can't change before `f` acts on it. Unlike [`ordinary_records`] no piece
+/// is left out, so a category can be seen to hold one that wasn't read.
+pub(super) fn with_drawn_categories<R>(ped: Guid, f: impl FnOnce(usize, usize, &[(u32, u32)]) -> Option<R>) -> Option<R> {
+    with_ped(ped, |b, obj, _| {
+        let handle = read::<u32>(obj.checked_add(0x9c)?)?;
+        let appearance = unsafe {
+            let get: extern "system" fn(u32) -> usize = std::mem::transmute(b+APPEARANCE);
+            get(handle)
+        };
+        if appearance == 0 { return None; }
+        let n=read::<u32>(appearance.checked_add(0x160)?)? as usize;
+        if n > DRAWN { return None; }
+        let mut categories = Vec::with_capacity(n);
+        for i in 0..n {
+            let block=read::<usize>(appearance.checked_add(0x168+8*(i/3))?)?;
+            if block==0 { return None; }
+            let record=read::<usize>(block.checked_add(40*(i%3))?)?;
+            if record==0 { continue; }
+            let item=read::<u32>(record.checked_add(0x50)?)?;
+            categories.push((item, read::<u32>(record.checked_add(0x54)?)?));
+        }
+        f(b, obj, &categories)
+    })
+}
+/// The name of the collection made at run time (kind 3) `ped` was made from. The
+/// game writes it in the record it makes for a look (0xb46d54), which the ped
+/// keeps. Seen in the game: 22 peds of 22, each with the name it was asked by.
+/// `Some(None)` when every record was read and none is such a look; `None`
+/// when any of it can't be read.
+pub(super) fn made_from(ped: Guid) -> Option<Option<[u32; 2]>> {
+    with_ped(ped, |b, obj, _| {
+        let handle = read::<u32>(obj.checked_add(0x9c)?)?;
+        let appearance = unsafe {
+            let get: extern "system" fn(u32) -> usize = std::mem::transmute(b + APPEARANCE);
+            get(handle)
+        };
+        if appearance == 0 { return None; }
+        let n = read::<u32>(appearance.checked_add(0x154)?)? as usize;
+        if n > MOST { return None; }
+        let array = read::<usize>(appearance.checked_add(0x158)?)?;
+        for i in 0..n {
+            let record = read::<usize>(array.checked_add(i * 8)?)?;
+            let d = read::<[u32; 3]>(record.checked_add(0x3e0)?)?;
+            if d[2] & 15 == 3 {
+                return Some(Some([d[0], d[1]]));
+            }
+        }
+        Some(None)
     })
 }
 /// Positive = locally rebuilt the actual clone-selected named preset; known

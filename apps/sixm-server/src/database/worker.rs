@@ -67,13 +67,38 @@ pub struct Engine {
     tx: Vec<mpsc::Sender<Work>>,
     pub pending: Arc<std::sync::atomic::AtomicUsize>,
     settings: Arc<Settings>,
+    /// Said whenever an answer is ready for a script, so its callback need
+    /// not wait for the resources' next look.
+    wake: crate::network::Wake,
 }
 impl Engine {
-    pub fn new(root: PathBuf, settings: Settings) -> Self {
+    pub fn wake(&self) -> &crate::network::Wake { &self.wake }
+    pub fn new(root: PathBuf, mut settings: Settings) -> Self {
+        if settings.enabled && let Some(url) = &settings.url {
+            match pg::Postgres::new(url, settings.ca.as_deref()) {
+                Ok(backend) => {
+                    // The owner backs PostgreSQL up with its own tools.
+                    settings.daily_backup = false;
+                    return Self::with(Arc::new(backend), root, settings);
+                }
+                // Never SQLite instead: the players' data would seem gone.
+                Err(e) => {
+                    eprintln!("database disabled: {e}");
+                    settings.enabled = false;
+                }
+            }
+        }
+        let backend = Arc::new(store::Sqlite::new(root.clone()));
+        Self::with(backend, root, settings)
+    }
+    /// The requests of scripts go to `backend`. Owner jobs and the daily
+    /// backup work on the SQLite files under `root`.
+    fn with(backend: Arc<dyn store::Backend>, root: PathBuf, settings: Settings) -> Self {
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let settings = Arc::new(settings);
         let mut tx = vec![];
         let closing = Arc::new(AtomicBool::new(false));
+        let wake = crate::network::Wake::default();
         let gates = maintenance::Gates::default();
         let daily = if settings.enabled && settings.daily_backup && !root.as_os_str().is_empty() {
             let (tx, rx) = mpsc::channel();
@@ -117,10 +142,12 @@ impl Engine {
             tx.push(lane);
             let config = settings.clone();
             let root = root.clone();
+            let backend = backend.clone();
             let count = pending.clone();
+            let wake = wake.clone();
             std::thread::spawn(move || {
                 let mut quarantined = std::collections::HashSet::<String>::new();
-                let mut pool = BTreeMap::<String, (Instant, Connection)>::new();
+                let mut pool = store::Pool::new();
                 let mut imports = owner::Imports::default();
                 while let Ok(work) = rx.recv() {
                     match work {
@@ -150,18 +177,14 @@ impl Engine {
                                         {
                                             pool.remove(&old);
                                         }
-                                        open(&root, &config, &ticket)?
+                                        backend.open(&config, &ticket)?
                                     };
-                                    let answer = perform(&mut db, &config, &ticket);
-                                    if answer.is_ok() && db.is_autocommit() {
+                                    let answer = db.perform(&config, &ticket);
+                                    if answer.is_ok() && db.idle() {
                                         pool.insert(ticket.file.clone(), (Instant::now(), db));
                                     } else {
-                                        let _ = db.progress_handler(0, None::<fn() -> bool>);
-                                        let _ = db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-                                        if !db.is_autocommit() {
-                                            let _ = db.execute_batch("ROLLBACK");
-                                        }
                                         // Drop even after a successful rollback; never reuse uncertain state.
+                                        db.abandon();
                                     }
                                     answer
                                 })()
@@ -180,6 +203,7 @@ impl Engine {
                                 eprintln!("database {}: {}", ticket.owner, reason);
                             }
                             let _ = ticket.reply.send(result);
+                            wake.now();
                             count.fetch_sub(1, Ordering::AcqRel);
                         }
                         #[cfg(test)]
@@ -199,6 +223,7 @@ impl Engine {
             });
         }
         Self {
+            wake,
             pending_writes: Default::default(),
             admitted: Default::default(),
             gates,

@@ -6,6 +6,10 @@
 //! native, so this works on the one build they were found in and does
 //! nothing on another.
 
+#[path = "outfit_made.rs"]
+pub(crate) mod made;
+#[path = "outfit_own.rs"]
+mod own;
 #[path = "outfit_queue.rs"]
 mod queue;
 #[path = "outfit_variants.rs"]
@@ -14,8 +18,15 @@ mod variants;
 mod hat;
 #[path = "barber.rs"]
 mod barber;
+#[path = "outfit_strip.rs"]
+mod strip;
+#[path = "outfit_cover.rs"]
+mod cover;
+pub(crate) use cover::{report as cover_report, tick as cover_tick, undo as cover_undo, unload as cover_unload};
 #[allow(unused_imports)]
 pub use variants::{active_variants, variant_context};
+pub(crate) use own::{Look, MOST_ITEMS};
+pub(crate) use strip::Stripped;
 
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -34,6 +45,17 @@ const PED_OBJECT: usize = 0x526_E340;
 const INVENTORY: usize = 0x4D_D470;
 const DESCRIBE: usize = 0x1A6_7930;
 const PUT_ON: usize = 0x279_7AE0;
+/// A ped's personality slot from its entity id, or 0 (see [`set_player_personality`]).
+const PERSONALITY_SLOT: usize = 0xBB_8540;
+/// Writes a personality hash for an entity id; `_SET_PED_PERSONALITY` calls it
+/// for anyone but a player.
+const PERSONALITY_WRITE: usize = 0xB4_B170;
+/// The personality functions' first bytes, checked on their own: a build
+/// where they differ loses only the player's personality, not the rest here.
+const PERSONALITY_BYTES: [(usize, [u8; 8]); 2] = [
+    (PERSONALITY_SLOT, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d]),
+    (PERSONALITY_WRITE, [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xcf]),
+];
 /// Each function's first bytes, so a different or patched title is left alone.
 const FIRST_BYTES: [(usize, [u8; 8]); 4] = [
     (PED_OBJECT, [0x56, 0x48, 0x83, 0xec, 0x20, 0xe8, 0x86, 0x8f]),
@@ -52,8 +74,29 @@ const WIRE_ITEMS: usize = 32;
 /// Wire cap on `LookVariants::pairs` so older 32-cap servers and clients keep
 /// colour variants and `preset` intact instead of dropping the whole payload.
 const WIRE_VARIANT_PAIRS: usize = 32;
+/// Whether the server lets in only this build (`Welcome::same_build`). Then
+/// every reader takes [`MOST`] items, and a character drawn from more than
+/// [`WIRE_ITEMS`] pieces with nothing in its wardrobe is still sent: before,
+/// such players were seen in the model's own clothes for good.
+static SAME_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Told on every connect.
+pub fn server_same_build(same_build: Option<u32>) {
+    SAME_BUILD.store(same_build == Some(larp_net::BUILD), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Most items (and colour pairs) one look may put on the wire now.
+fn wire_items() -> usize {
+    if SAME_BUILD.load(std::sync::atomic::Ordering::Relaxed) { MOST } else { WIRE_ITEMS }
+}
 /// A puppet is looked over this often, and items not on yet are tried again.
 const AGAIN: Duration = Duration::from_secs(3);
+/// A placed person is looked over this often while some of its clothes are
+/// not on yet: it is out of sight until they are (`peds.place`).
+const PLACED_AGAIN: Duration = Duration::from_millis(250);
+/// How long after a placed person is first dressed its clothes are first
+/// read: it was found, and its own came off, before this is asked.
+const PLACED_READY: Duration = Duration::from_millis(300);
 /// The normal colour key, put on when no key is wanted.
 const BASE_VARIANT: u32 = 0x44e2_1c90;
 
@@ -136,6 +179,18 @@ pub(crate) fn spawn_preset_descriptor(model:u64, preset:u32) -> Option<[u32;3]> 
     }
 }
 
+/// The preset key `ped`'s look was made from: `Some(None)` when it has none,
+/// `None` when it can't be read on this build.
+pub(crate) fn preset_of(ped: Guid) -> Option<Option<u32>> {
+    variants::active_preset(ped)
+}
+
+/// The look made to measure (`made`) `ped` was made from, by the two words that
+/// name it: `Some(None)` for any other ped, `None` while it can't be read.
+pub(crate) fn made_from(ped: Guid) -> Option<Option<[u32; 2]>> {
+    variants::made_from(ped)
+}
+
 /// Calls `title+rva` under the native lock.
 ///
 /// # Safety
@@ -150,6 +205,39 @@ unsafe fn call(base: usize, rva: usize, a: [u64; 6]) -> u64 {
         let r = f(a[0], a[1], a[2], a[3], a[4], a[5]);
         unlock(base + NATIVE_LOCK);
         r
+    }
+}
+
+/// Gives the player's ped a personality, which `_SET_PED_PERSONALITY` won't
+/// (see `moves`). The title's writer (`title+B4B170`) doesn't check that the
+/// entity has a personality slot and would write through a null one, so its
+/// own lookup goes first. An unknown hash is ignored by the writer.
+pub(crate) fn set_player_personality(ped: Guid, hash: u32) -> Option<()> {
+    static CHECKED: OnceLock<Option<usize>> = OnceLock::new();
+    let b = (*CHECKED.get_or_init(|| {
+        let b = base()?;
+        PERSONALITY_BYTES.iter().all(|(rva, bytes)| read::<[u8; 8]>(b + rva) == Some(*bytes)).then_some(b)
+    }))?;
+    // SAFETY: checked functions of this build (FIRST_BYTES, PERSONALITY_BYTES):
+    // the ped lookup by guid, and the slot lookup and writer by entity id. All
+    // three under one hold of the native lock, so the ped can't go between.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(b + LOCK);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(b + UNLOCK);
+        let find: extern "system" fn(*const Guid) -> usize = std::mem::transmute(b + PED_OBJECT);
+        let slot: extern "system" fn(u32) -> usize = std::mem::transmute(b + PERSONALITY_SLOT);
+        let write: extern "system" fn(u32, u32) = std::mem::transmute(b + PERSONALITY_WRITE);
+        lock(b + NATIVE_LOCK);
+        let done = (|| {
+            let object = find(&raw const ped);
+            read::<[u8; 160]>(object)?;
+            let id = read::<u32>(object.checked_add(0x9C)?)?;
+            if slot(id) == 0 { return None; }
+            write(id, hash);
+            Some(())
+        })();
+        unlock(b + NATIVE_LOCK);
+        done
     }
 }
 
@@ -174,6 +262,16 @@ pub fn worn(m: &Mod, ped: Guid) -> Option<Vec<u32>> {
 }
 
 fn worn_slots(m: &Mod, ped: Guid) -> Option<Vec<(u32, u32)>> {
+    worn_slots_within(m, ped, wire_items())
+}
+
+/// Most pieces read off a copy to find what a new look displaces. A copy made in
+/// a street model's own outfit (often 40+ pieces) wears that and the owner's look
+/// at once: capped at the wire's size the read gave up, nothing old came off, and
+/// the model's own top stayed over the owner's for good.
+const COPY_WARDROBE: usize = 512;
+
+fn worn_slots_within(m: &Mod, ped: Guid, cap: usize) -> Option<Vec<(u32, u32)>> {
     let base = base()?;
     let handle = read::<u32>(ped_object(base, ped)? + 156)?;
     // SAFETY: the title's lookup of a ped's inventory by its handle.
@@ -200,7 +298,7 @@ fn worn_slots(m: &Mod, ped: Guid) -> Option<Vec<(u32, u32)>> {
             if hash != 0 && !items.contains(&(slot, hash)) && wearing(m, ped, hash)? {
                 items.push((slot, hash));
                 // Partial wardrobes must not cause removal of omitted garments.
-                if items.len() > WIRE_ITEMS { return None; }
+                if items.len() > cap { return None; }
             }
         }
     }
@@ -246,6 +344,35 @@ fn enqueue_put_on(
         .enqueue(ped, model, item, keyed)
 }
 
+/// The people scripts on this game placed (`peds.place`) that are being
+/// dressed: the queue's commit-time check for their items.
+static PLACED: LazyLock<Mutex<std::collections::HashSet<Guid>>> = LazyLock::new(Default::default);
+
+/// These are the placed people being dressed now; any other's items are
+/// dropped at commit time.
+pub(crate) fn set_placed(peds: std::collections::HashSet<Guid>) {
+    *PLACED.lock().unwrap_or_else(|e| e.into_inner()) = peds;
+}
+
+/// Queues an item for `dress`: a placed person's go in as such, other
+/// players' copies' as the network's.
+fn enqueue_dressing(
+    placed: bool,
+    ped: Guid,
+    model: u64,
+    item: u32,
+    keyed: Option<(u32, u32)>,
+) -> queue::EnqueueResult {
+    if !placed {
+        return enqueue_put_on(ped, model, item, keyed);
+    }
+    QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
+        .enqueue_placed(ped, model, item, keyed)
+}
+
 /// Whether a queued apply still belongs to the look `items`/`variants`: its
 /// item is still wanted, and a colour key it carries is the one now wanted
 /// (the base key when none is).
@@ -275,15 +402,70 @@ fn take_rejected(ped: Guid) -> usize {
         .take_rejected(ped)
 }
 
-/// Cancels any pending queued clothing items for `ped` (on retire or model swap).
+/// What each copy of another player (or a person a script placed) is asked to
+/// wear now, as [`dress`] last got it from the network or the script: the
+/// authoritative outfit, read by the nudity cover so it never takes off a
+/// piece someone chose, even one it had lent them first.
+/// Entries leave with their owner (retire, stream-out, resource stop via
+/// [`retire_look`], disconnect via [`reset`]); the cap is a backstop.
+/// Kept whether or not the nudity filter is on.
+static WANTED: LazyLock<Mutex<WantedLooks>> = LazyLock::new(Default::default);
+
+/// Most authoritative outfits kept at once; the oldest goes first.
+const WANTED_CAP: usize = 512;
+
+#[derive(Default)]
+struct WantedLooks {
+    seq: u64,
+    map: std::collections::HashMap<Guid, (u64, Vec<u32>)>,
+}
+
+impl WantedLooks {
+    fn get(&self, ped: &Guid) -> Option<&Vec<u32>> { self.map.get(ped).map(|e| &e.1) }
+    fn insert(&mut self, ped: Guid, items: Vec<u32>) {
+        self.seq += 1;
+        if !self.map.contains_key(&ped) && self.map.len() >= WANTED_CAP {
+            if let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.0).map(|(g, _)| *g) {
+                self.map.remove(&oldest);
+            }
+        }
+        self.map.insert(ped, (self.seq, items));
+    }
+    fn remove(&mut self, ped: &Guid) { self.map.remove(ped); }
+    fn clear(&mut self) { self.map.clear(); }
+    fn len(&self) -> usize { self.map.len() }
+}
+
+/// The items `ped` is asked to wear now by its player or script (empty when
+/// it is nobody's copy).
+pub(crate) fn wanted_items(ped: Guid) -> Vec<u32> {
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).get(&ped).cloned().unwrap_or_default()
+}
+
+/// Cancels any pending queued clothing items for `ped` (a look change, its own
+/// player's queue). The ped stays, so its authoritative look is kept.
 pub(crate) fn cancel_ped(ped: Guid) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.cancel_ped(ped);
 }
 
-/// Clears all pending queued clothing items (on disconnect or purge).
+/// `ped` is leaving (puppet retired or streamed out, its resource stopped, a
+/// model swap's old body): its queued work is cancelled and its look retired.
+pub(crate) fn retire_look(ped: Guid) {
+    cancel_ped(ped);
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&ped);
+}
+
+/// Clears all pending queued clothing items (a purge, FasterMP unloading).
+/// Characters that stay, like passengers kept in a car, keep their looks;
+/// those that go retire theirs through [`retire_look`].
 pub(crate) fn clear_queue() {
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    q.queue.clear();
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.clear();
+}
+
+/// The full reset on disconnect: queued work and every look gone.
+fn forget_looks() {
+    clear_queue();
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 struct GameMetaPedOps<'a> {
@@ -300,8 +482,20 @@ impl queue::MetaPedOps for GameMetaPedOps<'_> {
         crate::puppets::is_active_ped_puppet(ped, expected_model)
     }
 
+    fn is_placed(&mut self, ped: Guid) -> bool {
+        PLACED.lock().unwrap_or_else(|e| e.into_inner()).contains(&ped)
+    }
+
     fn is_ped_live(&mut self, ped: Guid) -> bool {
         crate::world::existence(self.m, ped) == Some(true)
+    }
+
+    fn is_dead(&mut self, ped: Guid) -> bool {
+        crate::world::is_dead(self.m, ped)
+    }
+
+    fn model_changing(&mut self) -> bool {
+        crate::skin::changing()
     }
 
     fn ped_model(&mut self, ped: Guid) -> Option<u64> {
@@ -330,6 +524,227 @@ pub(crate) fn step_queue(m: &Mod) {
     let _ = state.queue.step(tick, &mut ops);
 }
 
+/// What a script on this game wants its own player to wear, and what the
+/// player wore before (`outfit_own.rs`). Taken before the queue's lock, never
+/// inside it.
+static OWN: LazyLock<Mutex<own::Own>> = LazyLock::new(|| Mutex::new(own::Own::default()));
+
+struct OwnGame<'a> {
+    m: &'a Mod,
+}
+
+impl own::Game for OwnGame<'_> {
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+
+    fn player(&mut self) -> Option<(Guid, u64)> {
+        let ped = game::player_ped(self.m)?;
+        crate::world::model_of(self.m, ped).map(|model| (ped, model))
+    }
+
+    fn gone(&mut self, ped: Guid) -> bool {
+        crate::world::existence(self.m, ped) == Some(false)
+    }
+
+    fn dead(&mut self, ped: Guid) -> bool {
+        crate::world::is_dead(self.m, ped)
+    }
+
+    fn changing(&mut self) -> bool {
+        crate::skin::changing()
+    }
+
+    fn read_look(&mut self, ped: Guid) -> Option<own::Look> {
+        let items = worn(self.m, ped)?;
+        let variants = active_variants(ped, &items)?;
+        Some(own::Look { items, variants })
+    }
+
+    fn read_drawn(&mut self, ped: Guid) -> Option<own::Look> {
+        read_drawn(self.m, ped)
+    }
+
+    fn is_clothing(&mut self, ped: Guid, model: u64, item: u32) -> Option<bool> {
+        variants::known_wearable(ped, model, item)
+    }
+
+    fn wearing(&mut self, ped: Guid, item: u32) -> Option<bool> {
+        wearing(self.m, ped, item)
+    }
+
+    fn colours_now(&mut self, ped: Guid, items: &[u32]) -> Option<Vec<(u32, u32)>> {
+        active_variants(ped, items)
+    }
+
+    fn context(&mut self, ped: Guid, item: u32, variant: u32) -> Option<u32> {
+        variant_context(ped, item, variant)
+    }
+
+    fn take_off(&mut self, ped: Guid, item: u32) {
+        self.m.call(
+            n::_REMOVE_CLOTHING_ITEM_FROM_PED,
+            &Args::new().guid(ped).hash(item),
+        );
+    }
+
+    fn strip(&mut self, ped: Guid, may_go: &[u32]) -> Result<strip::Stripped, String> {
+        strip::strip(ped, Some(may_go))
+    }
+
+    fn enqueue(
+        &mut self,
+        ped: Guid,
+        model: u64,
+        item: u32,
+        keyed: Option<(u32, u32)>,
+    ) -> queue::EnqueueResult {
+        QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .enqueue_own(ped, model, item, keyed)
+    }
+
+    fn in_flight(&mut self, ped: Guid, item: u32) -> bool {
+        in_flight(ped, item)
+    }
+
+    fn take_rejected(&mut self, ped: Guid) -> usize {
+        take_rejected(ped)
+    }
+
+    fn keep_only(&mut self, ped: Guid, look: &own::Look) {
+        reconcile_queue(
+            &mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue,
+            ped,
+            &look.items,
+            &look.variants,
+        );
+    }
+
+    fn drop_queued(&mut self, ped: Guid) {
+        cancel_ped(ped);
+    }
+
+    fn say(&mut self, line: String) {
+        self.m.log(&format!("outfit: {line}"));
+        crate::stats::event(line);
+    }
+}
+
+fn own_state() -> std::sync::MutexGuard<'static, own::Own> {
+    OWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `skin.outfit(look)` from the script of `owner`: put these clothes on the
+/// player (with `replace`, after taking the rest off). Whether the build can do it is checked here, the rest in `own`.
+pub(crate) fn script_ask(m: &Mod, owner: &str, look: own::Look, replace: bool) -> Result<(), String> {
+    if base().is_none() {
+        return Err("clothes cannot be changed on this game build".into());
+    }
+    own_state().ask_as(&mut OwnGame { m }, owner, look, replace)
+}
+
+/// `skin.outfit()`: what the player wears now.
+pub(crate) fn script_read(m: &Mod) -> Result<own::Look, String> {
+    if base().is_none() {
+        return Err("clothes cannot be read on this game build".into());
+    }
+    own_state().read(&mut OwnGame { m })
+}
+
+/// Takes the clothes and accessories off a ped this game made (a placed
+/// person), never its body, face or hair: what came off, or why none did.
+/// Nothing needs to go back on it: a person FasterMP made can be made again.
+pub(crate) fn strip_ped(ped: Guid) -> Result<strip::Stripped, String> {
+    strip::strip(ped, None)
+}
+
+/// What `ped` is drawn in now, its model's own pieces too, if all of it can
+/// be read: what the look others get is read from, each drawn piece the game
+/// confirms is worn, with its colour. Only for the player: on a placed person
+/// it was followed by the game reading freed memory once the person went.
+fn read_drawn(m: &Mod, ped: Guid) -> Option<Look> {
+    let records = variants::ordinary_records(ped, None)?;
+    let (items, variants) = confirmed_render(records, |item| wearing(m, ped, item))?;
+    Some(Look { items, variants })
+}
+
+/// Whether every item of `look` is clothing for `model` and every colour
+/// asked for is one the game has for it on `ped`: `None` while that can't be
+/// told yet.
+pub(crate) fn fits(ped: Guid, model: u64, look: &Look) -> Option<Result<(), String>> {
+    for &item in &look.items {
+        match variants::known_wearable(ped, model, item)? {
+            true => {}
+            false => return Some(Err(format!("{item:08x} is not clothing for this model"))),
+        }
+    }
+    for &(item, v) in &look.variants {
+        if variant_context(ped, item, v).is_none() {
+            return Some(Err(format!("{item:08x} has no colour {v:08x} on this model")));
+        }
+    }
+    Some(Ok(()))
+}
+
+/// `skin.outfit_done()`: items on, and items asked for.
+pub(crate) fn script_done() -> (usize, usize) {
+    own_state().done()
+}
+
+/// A resource stopped, failed to start, or its connection ended: its look is
+/// no longer wanted and the player's own clothes go back.
+pub(crate) fn script_release(owner: &str) {
+    own_state().release(owner, cancel_ped);
+}
+
+/// Whether `owner` wants a look on the player now.
+#[cfg(test)]
+pub(crate) fn script_wants(owner: &str) -> bool {
+    own_state().wants(owner)
+}
+
+/// Whether the player's own clothes are being put back.
+#[cfg(test)]
+pub(crate) fn script_putting_back() -> bool {
+    own_state().putting_back()
+}
+
+/// Makes `owner` the one who wants a look, as a successful ask does.
+#[cfg(test)]
+pub(crate) fn script_want_for_test(owner: &str) {
+    own_state().want_for_test(owner);
+}
+
+#[cfg(test)]
+pub(crate) fn script_reset_for_test() {
+    *own_state() = own::Own::default();
+}
+
+/// The look is one for the whole client: the tests that set it take turns.
+#[cfg(test)]
+pub(crate) static OWN_TESTS: Mutex<()> = Mutex::new(());
+
+/// One frame of what a script's look needs: the clothes going on, or back.
+/// Run every frame, connected or not: the player's own clothes go back after
+/// the connection ended too. With no connection the puppets' tick, which
+/// steps the queue, does not run, so it is stepped here (only the player's
+/// own items can be in it then). Takes the look's lock, and the queue's only
+/// inside it, never the other way round.
+pub(crate) fn script_tick(m: &Mod, connected: bool) {
+    let mut own = own_state();
+    if !own.busy() {
+        return;
+    }
+    own.tick(&mut OwnGame { m });
+    drop(own);
+    if !connected {
+        step_queue(m);
+    }
+}
+
 /// What a puppet was last dressed in.
 #[derive(Debug, Default)]
 pub struct Dressed {
@@ -347,6 +762,16 @@ pub struct Dressed {
     variant_verified: usize,
     variant_attempts: Vec<(u32,u8)>,
     hat: hat::Replica,
+    /// A person a script placed, not another player's copy.
+    placed: bool,
+    /// The look a copy last had its other clothes taken off for.
+    stripped_for: Vec<u32>,
+    /// Passes that left this look's stale pieces on or unread, and when the
+    /// next may run: see [`take_off_stale`].
+    strip_tries: u8,
+    strip_after: Option<Instant>,
+    /// Its player's game said the look is everything drawn on them.
+    whole: bool,
 }
 
 impl Dressed {
@@ -354,6 +779,23 @@ impl Dressed {
     pub fn count(&self) -> usize {
         self.verified
     }
+
+    /// Whether the look it is dressed in came marked whole by its player's game.
+    pub fn mark_whole(&mut self, whole: bool) {
+        self.whole = whole;
+    }
+
+    /// A copy takes off what its player no longer wears only from a look its
+    /// player's game called whole, and once per look.
+    fn may_strip(&self, items: &[u32]) -> bool {
+        self.whole && !self.placed && items.len() < wire_items() && self.stripped_for != items
+    }
+}
+
+/// Dresses a person a script placed in `items`, as [`dress`] does a copy.
+pub(crate) fn dress_placed(m: &Mod, dressed: &mut Dressed, ped: Guid, model: u64, items: &[u32], variants: &[(u32, u32)]) {
+    dressed.placed = true;
+    dress(m, dressed, ped, model, items, variants);
 }
 
 /// Dresses `ped` in `items`, and takes off what it was given before that
@@ -362,25 +804,30 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     let now = Instant::now();
     if dressed.ped != Some(ped) {
         if let Some(old) = dressed.ped {
-            cancel_ped(old);
+            retire_look(old);
         }
         let bare = dressed.hat.bare;
         dressed.clear_hat(m);
-        *dressed = Dressed { ped: Some(ped), ready: Some(now + Duration::from_secs(1)), ..Default::default() };
+        let wait = if dressed.placed { PLACED_READY } else { Duration::from_secs(1) };
+        *dressed = Dressed { ped: Some(ped), ready: Some(now + wait), placed: dressed.placed, whole: dressed.whole, ..Default::default() };
         dressed.hat.bare = bare;
     }
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).insert(ped, items.to_vec());
     let same = dressed.items == items && dressed.variants == variants;
     let verifying = dressed.hat.due(now);
     if !same {
         reconcile_queue(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue, ped, items, variants);
     }
-    let full = check_due(now, dressed.ready, same, dressed.checked);
+    let again = if dressed.placed && dressed.verified < items.len() { PLACED_AGAIN } else { AGAIN };
+    let full = check_due(now, dressed.ready, same, dressed.checked, again);
     if !full && (!verifying || dressed.ready.is_some_and(|at| now < at)) { return; }
     let Some(base) = base() else { return };
     if ped_object(base, ped).is_none() { return; }
     if !same {
         dressed.variant_attempts.clear();
         dressed.tries = 0;
+        dressed.strip_tries = 0;
+        dressed.strip_after = None;
         dressed.said = None;
     }
     dressed.hat.sync(m, ped, model, &dressed.items, now);
@@ -408,7 +855,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                         dressed.variant_attempts.retain(|&(i,_)| i != item);
                     } else if current.is_some() && has_variant_attempt(&dressed.variant_attempts, item) {
                         if let Some(ctx) = variant_context(ped, item, v) {
-                            match enqueue_put_on(ped, model, item, Some((ctx, v))) {
+                            match enqueue_dressing(dressed.placed, ped, model, item, Some((ctx, v))) {
                                 queue::EnqueueResult::Queued => {
                                     reserve_variant_attempt(&mut dressed.variant_attempts, item);
                                     variant_put += 1;
@@ -435,7 +882,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                 let keyed = wanted.and_then(|v| variant_context(ped,item,v).map(|ctx|(ctx,v)));
                 let context_default = (keyed.is_none() && crate::world::model_of(m,ped)==Some(model))
                     .then(|| variant_context(ped,item,BASE_VARIANT)).flatten().map(|ctx|(ctx,BASE_VARIANT));
-                match enqueue_put_on(ped, model, item, keyed.or(context_default)) {
+                match enqueue_dressing(dressed.placed, ped, model, item, keyed.or(context_default)) {
                     queue::EnqueueResult::Queued => {
                         put += 1;
                         if keyed.is_some() { variant_put += 1; }
@@ -460,12 +907,25 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     // Never blindly strip a ped or touch a component with an unreadable status.
     if on == items.len() {
         if !items.is_empty() {
-            if let Some(slots) = worn_slots(m, ped) {
-                for old in displaced(&slots, items) {
-                    if waiting != Some(old) && !dressed.managed.contains(&old) && wearing(m, ped, old) == Some(true) {
-                        m.call(n::_REMOVE_CLOTHING_ITEM_FROM_PED, &Args::new().guid(ped).hash(old));
+            match worn_slots_within(m, ped, COPY_WARDROBE) {
+                Some(slots) => {
+                    let mut off = 0;
+                    for old in displaced(&slots, items) {
+                        if waiting != Some(old) && !dressed.managed.contains(&old) && wearing(m, ped, old) == Some(true) {
+                            m.call(n::_REMOVE_CLOTHING_ITEM_FROM_PED, &Args::new().guid(ped).hash(old));
+                            off += 1;
+                        }
+                    }
+                    if off > 0 {
+                        m.log(&format!("outfit: a copy's look took {off} old piece(s) off (it wore {})", slots.len()));
                     }
                 }
+                None if !same => m.log("outfit: a copy's wardrobe can't be read; old pieces stay on"),
+                None => {}
+            }
+            // Only a look its player's game called whole can say what is gone.
+            if dressed.may_strip(items) {
+                take_off_stale(m, ped, items, waiting, dressed);
             }
         }
         dressed.managed.retain(|&old| {
@@ -497,6 +957,175 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     dressed.variant_verified = variant_on;
     dressed.verified = on;
     dressed.items = items.to_vec();
+}
+
+/// Passes a copy's stale pieces get one after another; after them, one
+/// every [`STRIP_BACKOFF`] for as long as the body and look stay the same.
+const STRIP_TRIES: u8 = 6;
+const STRIP_BACKOFF: Duration = Duration::from_secs(30);
+
+/// After a pass that didn't finish: when the next may run. The first
+/// [`STRIP_TRIES`] go at once, the rest [`STRIP_BACKOFF`] apart, so a read
+/// that works later still finishes the strip. True the first time it slows.
+fn strip_later(tries: &mut u8, after: &mut Option<Instant>, now: Instant) -> bool {
+    *tries = tries.saturating_add(1);
+    if *tries < STRIP_TRIES { return false; }
+    *after = Some(now + STRIP_BACKOFF);
+    *tries == STRIP_TRIES
+}
+
+/// A copy of another player, its owner's look confirmed on: what its owner
+/// took off comes off here too, piece by piece, and only from a whole look
+/// ([`strip::plan_stale`]). The look counts as done once a read finds nothing
+/// stale and nothing unread, or shows the look isn't whole; a failed read, an
+/// unread piece or one just asked off is looked at again (see [`strip_later`]).
+fn take_off_stale(m: &Mod, ped: Guid, items: &[u32], waiting: Option<u32>, dressed: &mut Dressed) {
+    let now = Instant::now();
+    if dressed.strip_after.is_some_and(|at| now < at) { return; }
+    let left = match strip::stale(ped, items) {
+        Ok(s) if s.items.is_empty() && s.unread == 0 => {
+            dressed.stripped_for = items.to_vec();
+            return;
+        }
+        Err(why) if why == strip::NOT_WHOLE => {
+            m.log(&format!("outfit: a copy's other clothes stay on: {why}"));
+            dressed.stripped_for = items.to_vec();
+            return;
+        }
+        Ok(s) => {
+            let mut off = 0;
+            for &old in &s.items {
+                if waiting != Some(old) {
+                    m.call(n::_REMOVE_CLOTHING_ITEM_FROM_PED, &Args::new().guid(ped).hash(old));
+                    off += 1;
+                }
+            }
+            if off > 0 {
+                m.log(&format!("outfit: a copy took off {off} piece(s) its owner doesn't wear"));
+            }
+            format!("{} stale, {} unread", s.items.len(), s.unread)
+        }
+        Err(why) => why,
+    };
+    if strip_later(&mut dressed.strip_tries, &mut dressed.strip_after, now) {
+        m.log(&format!("outfit: a copy's other clothes not done after {STRIP_TRIES} passes ({left}); trying every {} s", STRIP_BACKOFF.as_secs()));
+    }
+}
+
+#[test]
+fn a_copy_strip_that_does_not_finish_slows_down_and_never_stops() {
+    let now = Instant::now();
+    let (mut tries, mut after) = (0, None);
+    for _ in 1..STRIP_TRIES {
+        assert!(!strip_later(&mut tries, &mut after, now));
+        assert_eq!(after, None, "the first passes go at once");
+    }
+    assert!(strip_later(&mut tries, &mut after, now), "said once, when it slows");
+    assert_eq!(after, Some(now + STRIP_BACKOFF));
+    // Still the same body and look much later: still tried, never sealed.
+    let later = now + STRIP_BACKOFF * 10;
+    assert!(!strip_later(&mut tries, &mut after, later));
+    assert_eq!(after, Some(later + STRIP_BACKOFF));
+    // A count past its type's end doesn't wrap back to quick passes.
+    tries = u8::MAX;
+    assert!(!strip_later(&mut tries, &mut after, later));
+    assert_eq!(tries, u8::MAX);
+}
+
+#[test]
+fn a_look_is_whole_only_when_the_drawn_read_fit_and_nothing_was_carried() {
+    // Body layers 1 and 2, a shirt 3 and trousers 4: all drawn, all fit.
+    let drawn = [1, 2, 3, 4];
+    assert_eq!(merge_sources_whole(8, Some(vec![]), Some(&drawn), None, &[], |_| None), (Some(drawn.to_vec()), vec![], true));
+    // The same look again, read whole: still whole.
+    assert!(merge_sources_whole(8, Some(vec![]), Some(&drawn), Some(&drawn), &[], |_| None).2);
+    // They put on 5, which the renderer alone knows, and the drawn read no longer
+    // fits: the wardrobe's list (3, 4) stands, and the last look's body IDs 1 and 2
+    // are carried forward. The body layers are there, 5 is missing: not whole.
+    let more = [1, 2, 3, 4, 5];
+    let (items, _, whole) = merge_sources_whole(4, Some(vec![3, 4]), Some(&more), Some(&drawn), &[], |_| None);
+    assert_eq!(items, Some(drawn.to_vec()));
+    assert!(!whole, "a fallback carrying old body IDs must not claim the whole look");
+    // No drawn read at all: the wardrobe alone is never whole.
+    assert!(!merge_sources_whole(8, Some(vec![3, 4]), None, None, &[], |_| None).2);
+    // A drawn read that fits, but an old piece not in it is kept until seen off twice.
+    let (items, _, whole) = merge_sources_whole(8, Some(vec![]), Some(&[1, 2, 3]), Some(&drawn), &[], |_| Some(false));
+    assert_eq!(items, Some(drawn.to_vec()));
+    assert!(!whole);
+    // A piece the renderer missed but the game says is worn is carried too.
+    assert!(!merge_sources_whole(8, Some(vec![]), Some(&[1, 2, 3]), Some(&drawn), &[], |_| Some(true)).2);
+    // Seen off twice it is dropped, and the read is whole again.
+    let (items, _, whole) = merge_sources_whole(8, Some(vec![]), Some(&[1, 2, 3]), Some(&drawn), &[4], |_| Some(false));
+    assert_eq!((items, whole), (Some(vec![1, 2, 3]), true));
+}
+
+#[test]
+fn a_drawn_piece_the_variant_read_skips_leaves_the_look_not_whole() {
+    let j = crate::game_text::joaat;
+    let (base_top, base_bottom, shirts, pants) = (j("basetops"), j("basebottoms"), j("shirts"), j("pants"));
+    // Drawn on the owner, read with nothing left out: body 1 and 2, a t-shirt 3,
+    // trousers 4, and a shirt 9 over it whose variant is neither named nor base.
+    let drawn = [(1, base_top), (2, base_bottom), (3, shirts), (4, pants), (9, shirts)];
+    // The variant read, as `ordinary_records` classifies each record (variant,
+    // named?, base?): 9 is dropped, and nothing says so.
+    let reads = [(1, (0, false, true)), (2, (0, false, true)), (3, (7, true, false)), (4, (0, false, true)), (9, (5, false, false))];
+    let records: Vec<(u32, Option<u32>)> = reads.iter()
+        .filter_map(|&(item, (v, named, base))| variants::classified_variant(v, named, base).map(|key| (item, key)))
+        .collect();
+    assert!(!records.iter().any(|&(item, _)| item == 9));
+    let (ids, _) = confirmed_render(records, |_| Some(true)).expect("read");
+    // The merge alone sees a fitting drawn read with nothing carried: whole, by its lights.
+    let (items, _, merged) = merge_sources_whole(MOST, Some(vec![]), Some(&ids), None, &[], |_| None);
+    let items = items.expect("sent");
+    assert!(merged);
+    assert_eq!(items, vec![1, 2, 3, 4]);
+    // The full drawn read finds 9 missing: not whole, so a copy still in 9 keeps it.
+    assert!(!strip::covers(&drawn, &items));
+    // Every drawn clothing and body piece named: whole.
+    assert!(strip::covers(&drawn, &[1, 2, 3, 4, 9]));
+    // A piece that can't be read, or no body at all: never whole.
+    assert!(!strip::covers(&[(1, base_top), (2, base_bottom), (0, shirts)], &[1, 2]));
+    assert!(!strip::covers(&[(3, shirts)], &[3]));
+    // Pieces outside clothing and body (a head, hair) need not be named.
+    assert!(strip::covers(&[(1, base_top), (2, base_bottom), (13, j("heads"))], &[1, 2]));
+}
+
+#[test]
+fn the_same_clothes_read_whole_are_sent_again_once() {
+    let mut c = Capture::default();
+    // First read, from the fallback.
+    assert!(c.sampled(Some(vec![1, 2]), Some(vec![]), false).is_some());
+    assert!(!c.whole);
+    // The same clothes, now read whole: sent again, so copies may strip.
+    assert!(c.sampled(Some(vec![1, 2]), Some(vec![]), true).is_some());
+    assert!(c.whole);
+    // Nothing new after that, and a later partial read of the same clothes is not news.
+    assert!(c.sampled(Some(vec![1, 2]), Some(vec![]), true).is_none());
+    assert!(c.sampled(Some(vec![1, 2]), Some(vec![]), false).is_none());
+    // Different clothes from a partial read are sent, not whole.
+    assert!(c.sampled(Some(vec![1, 2, 5]), Some(vec![]), false).is_some());
+    assert!(!c.whole);
+}
+
+#[test]
+fn a_copy_strips_its_starting_clothes_only_from_a_whole_look() {
+    use strip::plan_stale;
+    let joaat = crate::game_text::joaat;
+    let (shirts, pants, base_top, base_bottom) = (joaat("shirts"), joaat("pants"), joaat("basetops"), joaat("basebottoms"));
+    // A copy still in its model's own shirt (10), under the owner's look 1, 2, 11, 12.
+    let worn = [(1, base_top), (2, base_bottom), (10, shirts), (11, shirts), (12, pants)];
+    let look = [1, 2, 11, 12];
+    let mut d = Dressed::default();
+    // The look came without the flag (an older game or server, or a fallback): nothing goes.
+    assert!(!d.may_strip(&look));
+    d.mark_whole(true);
+    assert!(d.may_strip(&look));
+    assert_eq!(plan_stale(&worn, &look).map(|s| s.items), Ok(vec![10]));
+    // Done for this look; a person a script placed is never stripped.
+    d.stripped_for = look.to_vec();
+    assert!(!d.may_strip(&look));
+    let placed = Dressed { placed: true, whole: true, ..Dressed::default() };
+    assert!(!placed.may_strip(&look));
 }
 
 /// An unmanaged item may be displaced only by a verified wanted piece in
@@ -531,9 +1160,9 @@ fn wanted_variant(item:u32, pairs:&[(u32,u32)]) -> Option<u32> {
     (v != 0 && matches.next().is_none()).then_some(v)
 }
 
-fn check_due(now: Instant, ready: Option<Instant>, same: bool, checked: Option<Instant>) -> bool {
+fn check_due(now: Instant, ready: Option<Instant>, same: bool, checked: Option<Instant>, again: Duration) -> bool {
     ready.is_none_or(|at| now >= at)
-        && (!same || checked.is_none_or(|at| now.saturating_duration_since(at) >= AGAIN))
+        && (!same || checked.is_none_or(|at| now.saturating_duration_since(at) >= again))
 }
 
 #[derive(Default)]
@@ -546,6 +1175,8 @@ struct Capture {
     empty_seen: bool,
     off_evidence: Vec<u32>,
     sampled_ped: Option<Guid>,
+    /// Whether the look last sent was the whole drawn look.
+    whole: bool,
 }
 
 impl Capture {
@@ -560,6 +1191,7 @@ impl Capture {
             self.off_evidence.clear();
             self.preset=None;
             self.empty_seen = false;
+            self.whole = false;
             return false;
         }
         true
@@ -593,13 +1225,13 @@ static SENT: LazyLock<Mutex<(Option<Instant>, Capture)>> =
 
 pub fn reset() {
     *SENT.lock().unwrap_or_else(|e| e.into_inner()) = (None, Capture::default());
-    clear_queue();
+    forget_looks();
 }
 
 impl Capture {
     /// Missing keys are observations we couldn't make, never a reset to base.
     /// Removed items and previous models, however, must not keep stale keys.
-    fn sampled(&mut self, sample: Option<Vec<u32>>, variants: Option<Vec<(u32,u32)>>)
+    fn sampled(&mut self, sample: Option<Vec<u32>>, variants: Option<Vec<(u32,u32)>>, whole: bool)
         -> Option<(Vec<u32>,Vec<(u32,u32)>)> {
         let membership = self.observe(sample.clone()).is_some();
         let items = sample?;
@@ -612,31 +1244,53 @@ impl Capture {
             self.keys.push((item,variant));
         }
         self.keys.sort_unstable();
-        (membership || old != self.keys).then(|| (items,self.keys.clone()))
+        // The same clothes, now read whole: say so, or no copy ever strips.
+        let news = membership || old != self.keys || (whole && !self.whole);
+        if news { self.whole = whole; }
+        news.then(|| (items,self.keys.clone()))
     }
 }
 
 /// Only a positive native "not worn" for the exact previously advertised ID
 /// can revoke it. Two consecutive samples protect transient stream-out. This
 /// also works without an inventory when the renderer reported zero accessories.
+#[cfg(test)]
 fn merge_sources(inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]>,
-    prior_off:&[u32], mut wearing_now: impl FnMut(u32)->Option<bool>)
+    prior_off:&[u32], wearing_now: impl FnMut(u32)->Option<bool>)
     -> (Option<Vec<u32>>,Vec<u32>) {
+    merge_sources_within(WIRE_ITEMS,inv,render,last,prior_off,wearing_now)
+}
+
+/// [`merge_sources`] with `limit` items on the wire.
+fn merge_sources_within(limit:usize, inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]>,
+    prior_off:&[u32], wearing_now: impl FnMut(u32)->Option<bool>)
+    -> (Option<Vec<u32>>,Vec<u32>) {
+    let (items, off, _) = merge_sources_whole(limit, inv, render, last, prior_off, wearing_now);
+    (items, off)
+}
+
+/// [`merge_sources_within`], and whether the list is the whole drawn look:
+/// the renderer's read fit, and nothing was carried over from `last`.
+fn merge_sources_whole(limit:usize, inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]>,
+    prior_off:&[u32], mut wearing_now: impl FnMut(u32)->Option<bool>)
+    -> (Option<Vec<u32>>,Vec<u32>,bool) {
     let previous=last.unwrap_or_default();
     if inv.is_none() && (render.is_none() || (previous.is_empty() && render.is_some_and(|r|r.is_empty()))) {
-        return (None,Vec::new());
+        return (None,Vec::new(),false);
     }
     let mut items=inv.unwrap_or_default();
+    let mut whole=false;
     if let Some(ids)=render {
         let mut seen=items.clone();
         seen.extend_from_slice(ids);
         seen.sort_unstable(); seen.dedup();
-        if seen.len()<=WIRE_ITEMS {
+        if seen.len()<=limit {
             items=seen;
+            whole=true;
         } else if items.is_empty() {
             // Only the renderer knows these clothes, and not all fit: a part
             // of them would read as the whole look.
-            return (None,Vec::new());
+            return (None,Vec::new(),false);
         }
         // Else what is drawn (skin, hair and body pieces too) does not fit,
         // and the wardrobe's own list stands: the look is still sent.
@@ -647,16 +1301,16 @@ fn merge_sources(inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]
         match wearing_now(old) {
             Some(false) => {
                 off.push(old);
-                if !prior_off.contains(&old) {items.push(old);}
+                if !prior_off.contains(&old) {items.push(old); whole=false;}
             }
-            _ => items.push(old),
+            _ => {items.push(old); whole=false;}
         }
     }
     items.sort_unstable(); items.dedup();
     // Too many to send: what was seen off is kept, so that the next look, seeing
     // it off again, drops it and fits. Forgotten, every look after failed alike.
-    if items.len()>WIRE_ITEMS {return (None,off);}
-    (Some(items),off)
+    if items.len()>limit {return (None,off,false);}
+    (Some(items),off,whole)
 }
 
 fn confirmed_render(records: Vec<(u32,Option<u32>)>, mut wearing_now: impl FnMut(u32)->Option<bool>)
@@ -674,17 +1328,27 @@ fn confirmed_render(records: Vec<(u32,Option<u32>)>, mut wearing_now: impl FnMut
 
 fn wire_look_variants(
     model: u64,
+    pairs: Vec<(u32, u32)>,
+    preset: Option<u32>,
+) -> Option<larp_net::proto::LookVariants> {
+    wire_look_variants_within(WIRE_VARIANT_PAIRS, model, pairs, preset)
+}
+
+/// [`wire_look_variants`] with `limit` colour pairs on the wire.
+fn wire_look_variants_within(
+    limit: usize,
+    model: u64,
     mut pairs: Vec<(u32, u32)>,
     preset: Option<u32>,
 ) -> Option<larp_net::proto::LookVariants> {
     pairs.sort_unstable();
-    if pairs.len() > WIRE_VARIANT_PAIRS {
+    if pairs.len() > limit {
         // The normal colour is what a garment is given without a key.
         pairs.retain(|p| p.1 != BASE_VARIANT);
     }
-    pairs.truncate(WIRE_VARIANT_PAIRS);
+    pairs.truncate(limit);
     (!pairs.is_empty() || preset.is_some())
-        .then_some(larp_net::proto::LookVariants { model, pairs, preset, knocked_off: vec![] })
+        .then_some(larp_net::proto::LookVariants { model, pairs, preset, knocked_off: vec![], whole: false })
 }
 
 pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants>)> {
@@ -712,7 +1376,7 @@ pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants
         barber::include_worn(model, items, drawn);
     }
     let prior_off = if sent.1.sampled_ped==Some(ped) { &sent.1.off_evidence[..] } else { &[] };
-    let (mut sample,off)=merge_sources(inv,captured.as_ref().map(|(ids,_)| ids.as_slice()),sent.1.last.as_deref(),prior_off,|id| variants::checked_wearing(ped,model,id));
+    let (mut sample,off,whole)=merge_sources_whole(wire_items(),inv,captured.as_ref().map(|(ids,_)| ids.as_slice()),sent.1.last.as_deref(),prior_off,|id| variants::checked_wearing(ped,model,id));
     let drawn = captured.as_ref().map(|(ids,_)| ids.len());
 
     let preset_read = variants::active_preset(ped);
@@ -722,8 +1386,13 @@ pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants
         sent.1.off_evidence.clear(); sent.1.sampled_ped=None; return None;
     }
     let capture = &mut sent.1;
+    let read = sample.clone();
     if !capture.hat.apply(back, captured.as_ref().map(|(ids,_)| ids.as_slice()),
         capture.last.as_deref().unwrap_or_default(), &mut sample, |id| wearing(m,ped,id)) { return None; }
+    // The hat's own evidence changed the list: it is no longer the read.
+    // And the variant read leaves out pieces it can't classify: only a list
+    // that names every drawn piece a copy could take off is whole.
+    let whole = whole && sample == read && sample.as_deref().is_some_and(|items| strip::covered(ped, items));
     let variants = captured.map(|(_,pairs)| pairs);
     let absent = capture.hat.absent;
     if absent.is_some() { capture.empty_seen = true; }
@@ -743,14 +1412,21 @@ pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants
     let previous=sent.1.preset;
     if let Some(current)=preset_read { sent.1.preset=current; }
     let preset=sent.1.preset;
-    let (items,pairs)=sent.1.sampled(sample,variants).or_else(|| {
-        (preset!=previous).then(|| (sent.1.last.clone().unwrap_or_default(),sent.1.keys.clone()))
+    let (items,pairs)=sent.1.sampled(sample,variants,whole).or_else(|| {
+        // A look sent again for its preset is no fresh read.
+        (preset!=previous).then(|| { sent.1.whole=false; (sent.1.last.clone().unwrap_or_default(),sent.1.keys.clone()) })
     })?;
-    let mut wire = wire_look_variants(model, pairs, preset);
+    let whole = sent.1.whole;
+    let mut wire = wire_look_variants_within(wire_items().max(WIRE_VARIANT_PAIRS), model, pairs, preset);
     if let Some(id) = absent.filter(|id| !items.contains(id)) {
         wire.get_or_insert_with(|| larp_net::proto::LookVariants {
-            model, pairs: vec![], preset, knocked_off: vec![],
+            model, pairs: vec![], preset, knocked_off: vec![], whole: false,
         }).knocked_off.push(id);
+    }
+    if whole {
+        wire.get_or_insert_with(|| larp_net::proto::LookVariants {
+            model, pairs: vec![], preset, knocked_off: vec![], whole: false,
+        }).whole = true;
     }
     crate::stats::event(format!("ev=outfit_read items={} variants={} preset={:08x} model={model:x} build_ok=1", items.len(),wire.as_ref().map_or(0, |v| v.pairs.len()),preset.unwrap_or(0)));
     Some((items, wire))
@@ -788,6 +1464,25 @@ pub fn report(m: &Mod, id: Option<u32>) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn wanted_looks_leave_with_owners_and_stay_bounded() {
+        // Filter off or on, the record is kept and retired the same way.
+        let mut w = WantedLooks::default();
+        let g = |n: u64| Guid { low: n, high: 7 };
+        for round in 0..50u64 {
+            for n in 0..20 { w.insert(g(n), vec![n as u32]); }
+            for n in 0..20 { w.insert(g(1000 + round * 20 + n), vec![]); w.remove(&g(1000 + round * 20 + n)); }
+            for n in 0..20 { w.remove(&g(n)); }
+            assert_eq!(w.len(), 0, "retire empties round {round}");
+            for n in 0..20 { w.insert(g(n), vec![1]); }
+        }
+        for n in 0..(WANTED_CAP as u64 * 3) { w.insert(g(5000 + n), vec![]); }
+        assert_eq!(w.len(), WANTED_CAP);
+        assert!(w.get(&g(5000)).is_none(), "oldest evicted");
+        assert!(w.get(&g(5000 + WANTED_CAP as u64 * 3 - 1)).is_some());
+        w.clear();
+        assert_eq!(w.len(), 0);
+    }
+    #[test]
     fn spawned_models_can_wear_garments_without_inventory_entries() {
         let visible=[7,8];
         assert_eq!(merge_sources(Some(vec![]),Some(&visible),None,&[],|_|None).0,Some(vec![7,8]));
@@ -807,7 +1502,7 @@ mod tests {
         assert_eq!((look.as_ref(),off.len()),(Some(&wardrobe),0));
         let mut sent=Capture::default();
         let keys: Vec<(u32,u32)>=drawn.iter().map(|&i|(i,1000+i)).collect();
-        let (items,pairs)=sent.sampled(look,Some(keys)).expect("sent");
+        let (items,pairs)=sent.sampled(look,Some(keys),false).expect("sent");
         assert_eq!(items,wardrobe);
         assert_eq!(pairs,wardrobe.iter().map(|&i|(i,1000+i)).collect::<Vec<_>>());
         // A garment of the last look that is still worn is kept beside them.
@@ -822,7 +1517,7 @@ mod tests {
         let (ids, pairs) = confirmed_render(records, |id|Some(id!=9)).unwrap();
         assert_eq!(ids,vec![7,8]);
         let mut c=Capture::default();
-        assert_eq!(c.sampled(Some(ids), Some(pairs)), Some((vec![7,8],vec![(8,4)])));
+        assert_eq!(c.sampled(Some(ids), Some(pairs), false), Some((vec![7,8],vec![(8,4)])));
         assert!(confirmed_render(vec![(7,None)], |_|None).is_none());
     }
     #[test]
@@ -879,11 +1574,11 @@ mod tests {
     fn capture_resends_variant_only_change_and_preserves_unknown_samples() {
         let mut c=Capture::default();
         assert!(c.model_ready(1));
-        assert_eq!(c.sampled(Some(vec![1,2]),Some(vec![(1,3)])),Some((vec![1,2],vec![(1,3)])));
-        assert_eq!(c.sampled(Some(vec![1,2]),None),None);
-        assert_eq!(c.sampled(Some(vec![1,2]),Some(vec![(1,4)])),Some((vec![1,2],vec![(1,4)])));
-        assert_eq!(c.sampled(None,None),None);
-        assert_eq!(c.sampled(Some(vec![2]),None),Some((vec![2],vec![])));
+        assert_eq!(c.sampled(Some(vec![1,2]),Some(vec![(1,3)]),false),Some((vec![1,2],vec![(1,3)])));
+        assert_eq!(c.sampled(Some(vec![1,2]),None,false),None);
+        assert_eq!(c.sampled(Some(vec![1,2]),Some(vec![(1,4)]),false),Some((vec![1,2],vec![(1,4)])));
+        assert_eq!(c.sampled(None,None,false),None);
+        assert_eq!(c.sampled(Some(vec![2]),None,false),Some((vec![2],vec![])));
         assert!(!c.model_ready(2)); assert!(c.keys.is_empty());
     }
 
@@ -919,10 +1614,31 @@ mod tests {
     fn new_ped_waits_even_when_nonempty_outfit_arrived_early() {
         let now = Instant::now();
         let ready = now + Duration::from_secs(1);
-        assert!(!check_due(now, Some(ready), false, None));
-        assert!(check_due(ready, Some(ready), false, None));
-        assert!(!check_due(ready, Some(ready), true, Some(ready)));
-        assert!(check_due(ready + AGAIN, Some(ready), true, Some(ready)));
+        assert!(!check_due(now, Some(ready), false, None, AGAIN));
+        assert!(check_due(ready, Some(ready), false, None, AGAIN));
+        assert!(!check_due(ready, Some(ready), true, Some(ready), AGAIN));
+        assert!(check_due(ready + AGAIN, Some(ready), true, Some(ready), AGAIN));
+        // A placed person not dressed yet is looked over sooner.
+        assert!(!check_due(ready + PLACED_AGAIN / 2, Some(ready), true, Some(ready), PLACED_AGAIN));
+        assert!(check_due(ready + PLACED_AGAIN, Some(ready), true, Some(ready), PLACED_AGAIN));
+    }
+
+    #[test]
+    fn clearing_queued_work_keeps_a_living_look_and_retiring_removes_it() {
+        let _g = OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (stays, goes) = (Guid { low: 91, high: 0x4f }, Guid { low: 92, high: 0x4f });
+        let model = 0x2_0000_0042u64;
+        WANTED.lock().unwrap().insert(stays, vec![11, 12]);
+        WANTED.lock().unwrap().insert(goes, vec![13]);
+        assert_eq!(enqueue_put_on(stays, model, 11, None), queue::EnqueueResult::Queued);
+        cancel_ped(stays);
+        clear_queue();
+        assert_eq!(QUEUE.lock().unwrap().queue.pending_for_ped(stays), 0);
+        assert_eq!(wanted_items(stays), vec![11, 12]);
+        retire_look(goes);
+        assert!(wanted_items(goes).is_empty());
+        retire_look(stays);
+        assert!(wanted_items(stays).is_empty());
     }
 
     /// A live puppet of `model` that takes every item, recording what went on.
@@ -930,7 +1646,10 @@ mod tests {
     impl queue::MetaPedOps for Wears {
         fn is_local_player(&mut self, _: Guid) -> bool { false }
         fn is_active_puppet(&mut self, _: Guid, model: u64) -> bool { model == self.0 }
+        fn is_placed(&mut self, _: Guid) -> bool { false }
         fn is_ped_live(&mut self, _: Guid) -> bool { true }
+        fn is_dead(&mut self, _: Guid) -> bool { false }
+        fn model_changing(&mut self) -> bool { false }
         fn ped_model(&mut self, _: Guid) -> Option<u64> { Some(self.0) }
         fn put_on(&mut self, ped: Guid, item: u32, keyed: Option<(u32,u32)>) -> bool { self.1.push((ped, item, keyed)); true }
     }
@@ -986,6 +1705,20 @@ mod tests {
     }
 
     #[test]
+    fn a_character_drawn_from_more_than_thirty_two_pieces_is_sent_where_every_reader_takes_more() {
+        // Logged on the public server: wardrobe empty, 36 pieces drawn,
+        // nothing ever sent. Others saw the model's own clothes for good.
+        let drawn: Vec<u32> = (1..=36).collect();
+        assert_eq!(merge_sources(Some(vec![]), Some(&drawn), None, &[], |_| None).0, None, "mixed builds: as before");
+        assert_eq!(merge_sources_within(MOST, Some(vec![]), Some(&drawn), None, &[], |_| None).0, Some(drawn));
+        // More than a reader takes is still not sent as if it were the whole look.
+        let huge: Vec<u32> = (1..=MOST as u32 + 1).collect();
+        assert_eq!(merge_sources_within(MOST, Some(vec![]), Some(&huge), None, &[], |_| None).0, None);
+        let pairs: Vec<(u32, u32)> = (1..=40).map(|i| (i, 1000 + i)).collect();
+        assert_eq!(wire_look_variants_within(MOST, 1, pairs, None).unwrap().pairs.len(), 40);
+    }
+
+    #[test]
     fn a_large_look_never_strands_a_legacy_client_on_the_old_one() {
         let old: Vec<u32> = (100..110).collect();
         // The wardrobe grows to 40 items: over the wire limit, nothing is sent
@@ -1017,7 +1750,7 @@ mod tests {
         let mut capture = Capture::default();
         assert!(capture.model_ready(model));
         let (captured_items, captured_pairs) = capture
-            .sampled(Some(items.clone()), Some(pairs))
+            .sampled(Some(items.clone()), Some(pairs), false)
             .expect("32-item outfit captured");
         assert_eq!(captured_items.len(), WIRE_ITEMS);
         assert_eq!(captured_pairs.len(), WIRE_ITEMS);

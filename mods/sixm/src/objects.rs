@@ -81,7 +81,7 @@ fn manual(n: &larp_net::NetObject) -> bool {
     n.kind == larp_net::ObjectKind::Vehicle && n.tag == 0
 }
 
-fn tick_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>, only: Option<u32>)
+fn tick_vehicles(objects: &larp_net::sharded::ShardedMap<larp_net::NetObject>, only: Option<u32>)
     -> impl Iterator<Item = (&u32, &larp_net::NetObject)>
 {
     // While travelling only one key is eligible. Keep both passes for normal ticks.
@@ -90,7 +90,7 @@ fn tick_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>, only: Option<u32>
     one.into_iter().chain(only.is_none().then(|| ordered_vehicles(objects)).into_iter().flatten())
 }
 
-fn ordered_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>) -> impl Iterator<Item = (&u32, &larp_net::NetObject)> {
+fn ordered_vehicles(objects: &larp_net::sharded::ShardedMap<larp_net::NetObject>) -> impl Iterator<Item = (&u32, &larp_net::NetObject)> {
     // Parked cars and owner-driven replicas can share the same native
     // creation throttle. Give explicit spawn requests first use of it.
     objects.iter().filter(|(_, n)| manual(n)).chain(objects.iter().filter(|(_, n)| {
@@ -102,7 +102,21 @@ fn ordered_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>) -> impl Iterat
 fn queue_notice(id: u32, slot: Slot, mine: bool, warned: &mut bool) -> Option<String> {
     if !mine || *warned || !matches!(slot, Slot::NotQueued { .. }) { return None; }
     *warned = true;
-    Some(format!("SixM: the game did not queue car #{id} for local creation."))
+    Some(format!("FasterMP: the game did not queue car #{id} for local creation."))
+}
+
+/// Whether our car's arrival is said: only after a notice that it was held
+/// up. A car that simply appears is its own answer, and a script that brings
+/// one has its own words for it. The log has every arrival (`spawn_event`).
+fn says_ready(mine: bool, held_up: bool) -> bool {
+    mine && held_up
+}
+
+#[test]
+fn a_car_is_called_ready_only_after_it_was_held_up() {
+    assert!(!says_ready(true, false), "it just appeared");
+    assert!(says_ready(true, true), "the wait is over");
+    assert!(!says_ready(false, true), "another player's");
 }
 
 #[test]
@@ -116,10 +130,20 @@ fn local_queue_warnings_follow_the_grant_not_the_command() {
     // Grant for the second car changes during the cooldown.
     assert!(queue_notice(8, refused, false, &mut b).is_none());
     assert_eq!(queue_notice(8, refused, true, &mut b).as_deref(),
-        Some("SixM: the game did not queue car #8 for local creation."));
+        Some("FasterMP: the game did not queue car #8 for local creation."));
     assert!(queue_notice(8, refused, false, &mut b).is_none());
     assert!(queue_notice(8, refused, true, &mut b).is_none());
     assert!(queue_notice(7, refused, true, &mut a).is_none());
+}
+
+fn slot_name(slot: puppets::Slot) -> &'static str {
+    match slot {
+        puppets::Slot::None => "none",
+        puppets::Slot::Failed { .. } => "failed",
+        puppets::Slot::NotQueued { .. } => "not_queued",
+        puppets::Slot::HeldVehicle { .. } => "held",
+        _ => "asked",
+    }
 }
 
 fn spawn_event(m: &Mod, id: u32, mine: bool, phase: u8, model: u64) {
@@ -200,6 +224,15 @@ fn first_owner(ours: bool, epoch: u32, prior_pose: bool) -> bool {
     ours && epoch == 0 && !prior_pose
 }
 
+/// Someone else's car, new here and not moving: its copy is set down on the
+/// ground once, as its owner's own car was. Made at the spawn height, an
+/// empty copy that nobody drives was otherwise left hanging above the
+/// ground on every screen but its owner's (#387): steering corrects only
+/// large gaps, and a resting body isn't moved by the game.
+fn copy_settles(ours: bool, owner_speed: Option<f32>) -> bool {
+    !ours && owner_speed.is_none_or(|v| v.is_finite() && v.abs() < 0.3)
+}
+
 // Keep the first pose back only while ground placement is pending.
 // Safety checks run every tick, including between native attempts.
 fn settling(m: &Mod, veh: Guid, model: u64, remote: bool, pending: &mut Option<Settle>, now: Instant) -> bool {
@@ -261,6 +294,15 @@ fn settling(m: &Mod, veh: Guid, model: u64, remote: bool, pending: &mut Option<S
         crate::ui::notify(m, "Car not ready. Wait for it to settle before driving or using /tp.", 5000);
     }
     false
+}
+
+#[test]
+fn a_new_still_copy_of_someone_elses_car_is_set_down_once() {
+    assert!(copy_settles(false, None));
+    assert!(copy_settles(false, Some(0.1)));
+    assert!(!copy_settles(false, Some(5.0)));
+    assert!(!copy_settles(false, Some(f32::NAN)));
+    assert!(!copy_settles(true, None), "the owner's own car has first_owner");
 }
 
 #[test]
@@ -672,7 +714,7 @@ pub(crate) fn tick_own(m: &Mod, client: &Client, view: &View, id: u32) {
 fn only_our_own_asked_for_cars_near_us_are_made_mid_teleport() {
     use larp_net::{NetObject, ObjectKind};
     let car = |id, owner, tag, x| NetObject { auto_place: false, id, kind: ObjectKind::Vehicle, tag, owner, model: 1,
-        pos: [x, 0.0, 0.0], heading: 0.0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+        pos: [x, 0.0, 0.0], heading: 0.0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: None, looks: None };
     let mut ped = car(5, 1, 0, 0.0);
     ped.kind = ObjectKind::Ped;
     let objects = BTreeMap::from([
@@ -1093,7 +1135,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.blocked_until = Some(Instant::now() + Duration::from_millis(300));
                 l.doing = "waiting for model bounds or ground";
                 if !l.waited && l.received.elapsed() >= SPAWN_NOTICE {
-                    crate::ui::notify(m, &format!("SixM: waiting for safe ground for car #{id}."), 5400);
+                    crate::ui::notify(m, &format!("FasterMP: waiting for safe ground for car #{id}."), 5400);
                     l.waited = true;
                 }
                 objects().by_id.insert(*id, l);
@@ -1115,7 +1157,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     spawn_event(m, *id, net.owner == me, 4, net.model);
                     l.spot_notice = true;
                     if net.owner == me {
-                        crate::ui::notify(m, &format!("SixM: the local spawn spot for car #{id} is occupied."), 5400);
+                        crate::ui::notify(m, &format!("FasterMP: the local spawn spot for car #{id} is occupied."), 5400);
                     }
                     l.waited = true;
                 }
@@ -1143,9 +1185,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             if manual(net) && !l.bound && ((held && !l.unconfirmed)
                 || (!held && !l.queue_notice && !l.waited && l.received.elapsed() >= SPAWN_NOTICE)) {
                 spawn_event(m, *id, net.owner == me, if held { 3 } else { 2 }, net.model);
+                // Why it waits, to tell the budget from the game (counts only).
+                crate::stats::event(format!("ev=carspawn_why id={id} own={} slot={} turn={}", u8::from(net.owner == me),
+                    slot_name(l.slot), puppets::vehicle_turn_why(key, background)));
                 if net.owner == me {
-                    crate::ui::notify(m, &if held { format!("SixM: local creation of car #{id} could not be confirmed.") }
-                        else { format!("SixM: waiting for car #{id} to appear locally.") }, 5400);
+                    crate::ui::notify(m, &if held { format!("FasterMP: local creation of car #{id} could not be confirmed.") }
+                        else { format!("FasterMP: waiting for car #{id} to appear locally.") }, 5400);
                 }
                 if held { l.unconfirmed = true; } else { l.waited = true; }
             }
@@ -1154,11 +1199,14 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         };
         if manual(net) && !l.bound {
             spawn_event(m, *id, net.owner == me, 1, net.model);
-            if net.owner == me { crate::ui::notify(m, &format!("SixM: car #{id} is ready locally."), 3000); }
+            if says_ready(net.owner == me, l.waited || l.unconfirmed || l.queue_notice || l.spot_notice) {
+                crate::ui::notify(m, &format!("FasterMP: car #{id} is ready locally."), 3000);
+            }
             // flight::kind falls back to Ground on an unanswered query.
             // Require all three negatives before touching a newly bound model.
             use larp_mod_api::{Args, natives as n};
-            if first_owner(net.owner == me, net.owner_epoch, state.is_some())
+            if (first_owner(net.owner == me, net.owner_epoch, state.is_some())
+                    || copy_settles(net.owner == me, state.as_ref().map(|s| s.speed)))
                 && net.street.is_none() && net.model != 0
                 && [n::IS_THIS_MODEL_A_HELI, n::IS_THIS_MODEL_A_PLANE, n::IS_THIS_MODEL_A_BOAT]
                     .iter().all(|&q| m.call(q, &Args::new().u64(net.model)).is_some_and(|r| !r.bool()))
@@ -1287,6 +1335,22 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.last_sent = Some(if on_time { sent_at(l.last_sent, now, every) } else { now });
             }
         } else {
+            // A new copy is set down on the ground before it follows its
+            // owner (see `copy_settles`). Someone boarding or the owner
+            // moving it ends that at once, as for the owner's own car.
+            if l.settle.is_some() {
+                let moving = state.as_ref().is_some_and(|s| !s.speed.is_finite() || s.speed.abs() >= 0.3);
+                let rider = view.states.values().any(|(s, seen)| {
+                    seen.elapsed() <= Duration::from_secs(2) && s.seat_parent == *id
+                        && s.flags & larp_net::flags::IN_VEHICLE != 0
+                });
+                if moving { l.settle = None; }
+                if crate::low_fps::span("car_settle", || settling(m, veh, net.model, rider, &mut l.settle, Instant::now())) {
+                    l.doing = "copy: setting down on the ground";
+                    objects().by_id.insert(*id, l);
+                    continue;
+                }
+            }
             if let Some(looks) = net.looks.as_ref() {
                 let priority = manual(net) || net.street.is_some();
                 let _ = crate::vehicle_looks::drive_remote(
@@ -1472,14 +1536,14 @@ mod spawn_tests {
     #[test]
     fn manual_vehicles_run_before_parked_traffic() {
         let entry = |id, kind, tag| NetObject { auto_place: false, id, kind, tag, owner: 1, model: 123,
-            pos: [0.0; 3], heading: 0.0, parked_source:None,street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
-        let objects = BTreeMap::from([
+            pos: [0.0; 3], heading: 0.0, parked_source:None,street:None, paint_epoch: None, paint: None, owner_epoch: 0, preset: None, looks: None };
+        let objects: larp_net::sharded::ShardedMap<_> = [
             (1, entry(1, ObjectKind::Vehicle, PARKED_TAG | 1)),
             (2, entry(2, ObjectKind::Ped, 0)),
             (3, entry(3, ObjectKind::Vehicle, 0)),
             (4, entry(4, ObjectKind::Vehicle, 0)),
             (5, entry(5, ObjectKind::Vehicle, PARKED_TAG | 2)),
-        ]);
+        ].into_iter().collect();
         for only in [None, Some(1), Some(2), Some(4), Some(999)] {
             let expected: Vec<_> = ordered_vehicles(&objects)
                 .filter(|(id, _)| only.is_none_or(|k| k == **id)).map(|(id, _)| *id).collect();

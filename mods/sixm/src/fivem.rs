@@ -28,7 +28,7 @@ const MANY: usize = 4096;
 /// to twice this, each pair its own, so they are not all asked in one frame.
 const SIGHT: u64 = 350;
 /// How far from the player a script sees entities, as on a FiveM server. The
-/// game keeps far more cars than GTA V, most of them parked out of sight.
+/// game keeps far more cars than FiveM's game, most of them parked out of sight.
 const REACH: f32 = 424.0;
 /// The farthest a script's search looks.
 const FAR: f32 = 1000.0;
@@ -168,7 +168,12 @@ impl Game {
     /// Pitch, roll and yaw in degrees.
     fn rotation(&self, g: Guid) -> Option<Vector3> {
         let r = self.ask(n::GET_ENTITY_ROTATION, &Args::new().guid(g).int(2))?.vector();
-        Some(Vector3::new(r.x.to_degrees(), r.y.to_degrees(), r.z.to_degrees()))
+        Some(degrees(r))
+    }
+
+    /// A camera's rotation (pitch, roll, yaw) in degrees, by the native `rot`.
+    fn camera_rotation(&self, rot: u64) -> Option<Vector3> {
+        Some(degrees(self.ask(rot, &Args::new().int(2))?.vector()))
     }
 
     fn rides(&self, ped: Guid) -> bool {
@@ -297,12 +302,32 @@ fn same(a: Guid, b: Guid) -> bool {
     a.low == b.low && a.high == b.high
 }
 
+/// The object ID of the shared car this game has bound to `v`, or 0.
+fn net_id(v: Option<Guid>) -> u32 {
+    v.and_then(crate::objects::object_id_for_vehicle)
+        .unwrap_or(0)
+}
+
+/// The car this game has bound to the shared object a script named, if any.
+fn net_vehicle(id: &Value) -> Option<Guid> {
+    let id = number(id)?;
+    if id.fract() != 0.0 || !(1.0..f64::from(u32::MAX)).contains(&id) {
+        return None;
+    }
+    crate::objects::seat_vehicle(id as u32)
+}
+
 fn number(v: &Value) -> Option<f64> {
     match v {
         Value::Integer(i) => Some(*i as f64),
         Value::Number(x) if x.is_finite() => Some(*x),
         _ => None,
     }
+}
+
+/// A rotation the game gives in radians, in degrees.
+fn degrees(r: Vector3) -> Vector3 {
+    Vector3::new(r.x.to_degrees(), r.y.to_degrees(), r.z.to_degrees())
 }
 
 type Three = (f32, f32, f32);
@@ -328,6 +353,12 @@ struct Ray {
 }
 
 static SCRIPT_BLIPS: AtomicU64 = AtomicU64::new(0);
+
+/// The FiveM scripts' blips held, all in the companion style the pause map's
+/// Personal list takes (see `race::share_rows`).
+pub(crate) fn companion_blips() -> usize {
+    SCRIPT_BLIPS.load(Relaxed) as usize
+}
 
 #[derive(Default)]
 struct BlipHandles {
@@ -461,8 +492,18 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
         None => 0,
     });
     give!("GetEntityCoords", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.coords(e))));
+    // The layer's own, never a script's: where an entity is, or nil when the
+    // game didn't answer, so a failed read is never taken for the origin.
+    give!("_coords", |g, e: Value| g.entity(&e).and_then(|e| g.coords(e)).map(|v| vec![v.x, v.y, v.z]));
     give!("GetEntityHeading", |g, e: Value| g.entity(&e).and_then(|e| g.of(n::GET_ENTITY_HEADING, e)).map_or(0.0, |r| r.float().to_degrees().rem_euclid(360.0)));
     give!("GetEntityRotation", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.rotation(e))));
+    // The camera: where it is and which way it looks, `(0, 0, 0)` and 0 before the game answers.
+    give!("GetGameplayCamCoord", |g, _: Value| three(g.ask(n::GET_GAMEPLAY_CAM_COORD, &Args::new()).map(|r| r.vector())));
+    give!("GetGameplayCamRot", |g, _: Value| three(g.camera_rotation(n::GET_GAMEPLAY_CAM_ROT)));
+    give!("GetGameplayCamFov", |g, _: Value| g.ask(n::GET_GAMEPLAY_CAM_FOV, &Args::new()).map_or(0.0, |r| r.float()));
+    give!("GetFinalRenderedCamCoord", |g, _: Value| three(g.ask(n::GET_FINAL_RENDERED_CAM_COORD, &Args::new()).map(|r| r.vector())));
+    give!("GetFinalRenderedCamRot", |g, _: Value| three(g.camera_rotation(n::GET_FINAL_RENDERED_CAM_ROT)));
+    give!("GetFinalRenderedCamFov", |g, _: Value| g.ask(n::GET_FINAL_RENDERED_CAM_FOV, &Args::new()).map_or(0.0, |r| r.float()));
     give!("GetEntityPitch", |g, e: Value| g.entity(&e).and_then(|e| g.rotation(e)).map_or(0.0, |r| r.x));
     give!("GetEntityRoll", |g, e: Value| g.entity(&e).and_then(|e| g.rotation(e)).map_or(0.0, |r| r.y));
     give!("GetEntitySpeed", |g, e: Value| {
@@ -475,7 +516,17 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
         three(g.entity(&e).and_then(|e| g.ask(n::GET_ENTITY_FORWARD_VECTOR, &Args::new().guid(e))).map(|r| r.vector()))
     });
     give!("GetEntityHealth", |g, e: Value| g.entity(&e).and_then(|e| g.of(n::GET_ENTITY_HEALTH, e)).map_or(0, |r| r.int()));
+    give!("GetEntityMaxHealth", |g, e: Value| {
+        g.entity(&e).and_then(|e| g.ask(n::GET_ENTITY_MAX_HEALTH, &Args::new().guid(e).int(0))).map_or(0, |r| r.int())
+    });
+    give!("GetPedMaxHealth", |g, e: Value| g.ped(&e).and_then(|e| g.of(n::GET_PED_MAX_HEALTH, e)).map_or(0, |r| r.int()));
     give!("IsEntityDead", |g, (e, _): (Value, Value)| g.entity(&e).is_some_and(|e| g.is(n::IS_ENTITY_DEAD, e)));
+    // A ped's state, as death, revive and animation scripts ask it.
+    give!("IsPedDeadOrDying", |g, (e, _): (Value, Value)| {
+        g.ped(&e).and_then(|e| g.ask(n::IS_PED_DEAD_OR_DYING, &Args::new().guid(e).bool(true))).is_some_and(|r| r.bool())
+    });
+    give!("IsPedRagdoll", |g, e: Value| g.ped(&e).is_some_and(|e| g.is(n::IS_PED_RAGDOLL, e)));
+    give!("IsPedMale", |g, e: Value| g.ped(&e).is_some_and(|e| g.is(n::IS_PED_MALE, e)));
     give!("GetEntityModel", |g, e: Value| g.entity(&e).map_or(0.0, |e| g.model_of(e)));
     give!("GetOffsetFromEntityInWorldCoords", |g, (e, x, y, z): (Value, f32, f32, f32)| {
         let ok = [x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0);
@@ -532,6 +583,16 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     let p = of_player.clone();
     t.raw_set("IsPedAPlayer", lua.create_function(move |_, e: Value| Ok(p(&e).is_some()))?)?;
     t.raw_set("NetworkGetPlayerIndexFromPed", lua.create_function(move |_, e: Value| Ok(of_player(&e).map_or(-1, i64::from)))?)?;
+    // A shared car's object ID, as the server knows it. Only a handle this game
+    // has bound to one answers: a street car or a nearby car of the same model never does.
+    for name in ["NetworkGetNetworkIdFromEntity", "VehToNet"] {
+        let g = g.clone();
+        t.raw_set(name, lua.create_function(move |_, e: Value| Ok(net_id(g.vehicle(&e))))?)?;
+    }
+    for name in ["NetworkGetEntityFromNetworkId", "NetToVeh"] {
+        let g = g.clone();
+        t.raw_set(name, lua.create_function(move |_, id: Value| Ok(g.number(net_vehicle(&id).filter(|v| g.exists(*v) && g.is(n::IS_ENTITY_A_VEHICLE, *v)))))?)?;
+    }
     give!("IsPedInAnyVehicle", |g, (e, _): (Value, Value)| g.ped(&e).is_some_and(|e| g.rides(e)));
     give!("GetVehiclePedIsIn", |g, (e, _): (Value, Value)| {
         let ped = g.ped(&e).filter(|e| g.rides(*e));
@@ -553,7 +614,7 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     });
     give!("GetVehicleMaxNumberOfPassengers", |g, e: Value| g.vehicle(&e).map_or(0, |v| g.passenger_seats(v)));
     give!("GetVehicleClass", |g, e: Value| {
-        // GTA V's answer for what is no vehicle is its first class, too.
+        // FiveM's answer for what is no vehicle is its first class, too.
         let model = g.vehicle(&e).and_then(|v| g.ask(n::GET_ENTITY_MODEL, &Args::new().guid(v))).map(|r| r.0[0]);
         model.map_or(0, |m| classes().get(&m).copied().unwrap_or(1))
     });
@@ -563,6 +624,17 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     give!("GetVehicleNumberPlateTextIndex", |_g, _e: Value| 0);
     give!("IsVehiclePreviouslyOwnedByPlayer", |_g, _e: Value| false);
     give!("IsPauseMenuActive", |_g, (): ()| crate::map_visibility::open());
+    // The game's time of day, as the player sees it (the server's clock once
+    // a server sets it).
+    for (name, native) in [
+        ("GetClockHours", n::GET_CLOCK_HOURS),
+        ("GetClockMinutes", n::GET_CLOCK_MINUTES),
+        ("GetClockSeconds", n::GET_CLOCK_SECONDS),
+        ("GetClockDayOfWeek", n::GET_CLOCK_DAY_OF_WEEK),
+    ] {
+        let g = g.clone();
+        t.raw_set(name, lua.create_function(move |_, ()| Ok(g.ask(native, &Args::new()).map_or(0, |r| r.int())))?)?;
+    }
     give!("_vehicles", |g, (): ()| g.all(pool::vehicles()));
     give!("_peds", |g, (): ()| g.all(pool::peds()));
     give!("_objects", |_g, (): ()| Vec::<u32>::new());
@@ -578,7 +650,7 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     });
     give!("SetBlipSprite", |g, (id, sprite): (u32, u32)| {
         // Only the title's observed chequered race sprite is known; the
-        // GTA V numeric sprite table is not the title's hash table.
+        // FiveM's numeric sprite table is not the title's hash table.
         if let Some(h) = g.raw_blip(id).filter(|_| sprite == 0x7fec_961b) {
             let _ = g.m.call(n::SET_BLIP_SPRITE, &Args::new().int(h).int(sprite as i32).bool(true));
         }
@@ -653,6 +725,137 @@ mod tests {
         assert_eq!(c[&0x3b06_70be_a710_2573], 18, "an ambulance");
         assert_eq!(c[&0x833f_7939_ecb6_a4e3], 19, "a tank");
         assert_eq!(c[&0x9132_b1fa_6b15_6c7c], 7, "a supercar");
+    }
+
+    fn shared(id: u32) -> larp_net::NetObject {
+        larp_net::NetObject {
+            auto_place: false,
+            id,
+            owner: 2,
+            kind: larp_net::ObjectKind::Vehicle,
+            model: 0x1234,
+            pos: [0.0; 3],
+            heading: 0.0,
+            tag: 0,
+            parked_source: None,
+            street: None,
+            paint_epoch: None,
+            paint: None,
+            owner_epoch: 0,
+            preset: None, looks: None,
+        }
+    }
+
+    fn handle(low: u64) -> Guid {
+        Guid {
+            low,
+            high: 0x7a_0001,
+        }
+    }
+
+    /// A ped's dead, ragdolled and male reads are the game's, for a ped only.
+    #[test]
+    fn ped_states_are_the_games() {
+        use crate::vehicle_lights::tests::fake_host;
+        let m = fake_host::test_mod();
+        fake_host::answer(n::DOES_ENTITY_EXIST, 1);
+        fake_host::answer(n::IS_ENTITY_A_PED, 1);
+        fake_host::answer(n::IS_PED_DEAD_OR_DYING, 1);
+        fake_host::answer(n::IS_PED_RAGDOLL, 1);
+        fake_host::answer(n::IS_PED_MALE, 0);
+        let vm = Vm::new("peds", sixm_script::Limits::CLIENT, |_| {}).unwrap();
+        let t = vm.lua().create_table().unwrap();
+        let g = Rc::new(Game { m, handles: RefCell::default(), said: RefCell::default(), blips: RefCell::default() });
+        let ped = g.number(Some(Guid { low: 41, high: 42 }));
+        add(&g, &vm, &t, Rc::new(|| None)).unwrap();
+        vm.lua().globals().set("game", t).unwrap();
+        vm.lua().globals().set("ped", ped).unwrap();
+        let said = vm.eval("return {game.IsPedDeadOrDying(ped, true), game.IsPedRagdoll(ped), game.IsPedMale(ped), game.IsPedRagdoll(0), game.IsPedDeadOrDying(nil)}").unwrap();
+        assert_eq!(said, serde_json::json!([true, true, false, false, false]));
+        let calls = fake_host::take_calls();
+        assert!(calls.iter().any(|(h, a)| *h == n::IS_PED_DEAD_OR_DYING && a.len() == 3 && a[2] == 1), "with its bool: {calls:?}");
+    }
+
+    /// FiveM's clock reads are the game's own clock.
+    #[test]
+    fn the_clock_is_the_games() {
+        use crate::vehicle_lights::tests::fake_host;
+        let m = fake_host::test_mod();
+        fake_host::answer(n::GET_CLOCK_HOURS, 21);
+        fake_host::answer(n::GET_CLOCK_MINUTES, 45);
+        fake_host::answer(n::GET_CLOCK_SECONDS, 7);
+        fake_host::answer(n::GET_CLOCK_DAY_OF_WEEK, 3);
+        let vm = Vm::new("clock", sixm_script::Limits::CLIENT, |_| {}).unwrap();
+        let t = vm.lua().create_table().unwrap();
+        let g = Rc::new(Game { m, handles: RefCell::default(), said: RefCell::default(), blips: RefCell::default() });
+        add(&g, &vm, &t, Rc::new(|| None)).unwrap();
+        vm.lua().globals().set("game", t).unwrap();
+        let said = vm.eval("return {game.GetClockHours(), game.GetClockMinutes(), game.GetClockSeconds(), game.GetClockDayOfWeek()}").unwrap();
+        assert_eq!(said, serde_json::json!([21, 45, 7, 3]));
+    }
+
+    #[test]
+    fn a_bound_shared_car_gives_its_id_and_back() {
+        let car = handle(1);
+        crate::objects::bind_for_test(&shared(7101), car);
+        assert_eq!(net_id(Some(car)), 7101);
+        let back = net_vehicle(&Value::Integer(7101)).expect("bound");
+        assert!(same(back, car));
+        // Lua numbers arrive as floats as often as integers.
+        assert!(net_vehicle(&Value::Number(7101.0)).is_some_and(|v| same(v, car)));
+        crate::objects::unbind_for_test(7101);
+    }
+
+    #[test]
+    fn a_car_that_is_not_bound_gives_zero() {
+        // A street car, a ped, a copy bound to nothing, or no handle at all.
+        assert_eq!(net_id(Some(handle(2))), 0);
+        assert_eq!(net_id(Some(Guid { low: 0, high: 0 })), 0);
+        assert_eq!(net_id(None), 0);
+    }
+
+    #[test]
+    fn an_unknown_number_gives_no_car() {
+        crate::objects::bind_for_test(&shared(7103), handle(3));
+        for v in [
+            Value::Integer(7104),
+            Value::Integer(0),
+            Value::Integer(-7103),
+            Value::Integer(i64::from(u32::MAX)),
+            Value::Integer(i64::MAX),
+            Value::Number(7103.5),
+            Value::Number(f64::NAN),
+            Value::Number(f64::INFINITY),
+            Value::Nil,
+            Value::Boolean(true),
+        ] {
+            assert!(net_vehicle(&v).is_none(), "{v:?}");
+        }
+        crate::objects::unbind_for_test(7103);
+    }
+
+    #[test]
+    fn two_handles_never_give_one_id() {
+        // Two cars, two ids, each back to its own car.
+        let (a, b) = (handle(4), handle(5));
+        crate::objects::bind_for_test(&shared(7105), a);
+        crate::objects::bind_for_test(&shared(7106), b);
+        assert_ne!(net_id(Some(a)), net_id(Some(b)));
+        assert!(net_vehicle(&Value::Integer(7105)).is_some_and(|v| same(v, a)));
+        assert!(net_vehicle(&Value::Integer(7106)).is_some_and(|v| same(v, b)));
+        // One handle bound to two shared cars is no answer for either.
+        crate::objects::bind_for_test(&shared(7107), a);
+        assert_eq!(net_id(Some(a)), 0);
+        for id in [7105, 7106, 7107] {
+            crate::objects::unbind_for_test(id);
+        }
+        assert_eq!(net_id(Some(a)), 0);
+    }
+
+    #[test]
+    fn a_rotation_in_radians_comes_out_in_degrees() {
+        let r = degrees(Vector3::new(std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_4, std::f32::consts::PI));
+        assert_eq!((r.x.round(), r.y.round(), r.z.round()), (90.0, -45.0, 180.0));
     }
 
     #[test]

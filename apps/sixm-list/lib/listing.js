@@ -4,10 +4,29 @@
 // the payload signed (Ed25519) by the server's key, which it names.
 
 import { createPublicKey, verify } from "node:crypto";
+import { isIP } from "node:net";
 import { clientAddress, readLimits } from "./limits.js";
+import { HASH as ICON_HASH } from "./icons.js";
 
-/** How long a server stays listed after its last heartbeat (s). */
-export const KEEP_FOR = 180;
+/** How often a game server beats (larp-net `list::HEARTBEAT_EVERY`, s). */
+export const HEARTBEAT_EVERY = 90;
+/** Room for a heartbeat arriving late: request time, retries, timer drift (s). */
+export const LATE_BEAT = 60;
+/**
+ * How long a server stays listed after its last heartbeat (s), on every copy
+ * of the site: each drops it by its own clock, so a dead server leaves the
+ * whole list this long after its last beat.
+ *
+ * Long enough that one lost heartbeat never hides a live server. The beat
+ * after a lost one comes 2 x HEARTBEAT_EVERY (+ LATE_BEAT) after the last.
+ * It may land on a copy that has just copied to the database, so it reaches
+ * the database up to SYNC_EVERY_MS (lib/store.js, 150 s) later, and another
+ * copy may have read the database just before that, so it reads it up to
+ * SYNC_EVERY_MS later again: 2 x 90 + 60 + 2 x 150 = 540. Keep it under a
+ * goodbye's life (GOODBYE_KEEP_MS, 600 s), or a stale copy could bring back a
+ * server that said goodbye. test/synced.test.js checks both.
+ */
+export const KEEP_FOR = 540;
 /** Heartbeats closer together than this are refused (s). */
 export const BEAT_AT_MOST_EVERY = 10;
 /** How far a heartbeat's clock may be from ours (s). */
@@ -28,10 +47,22 @@ export function signedBy(keyHex, payload, sigHex) {
   }
 }
 
-const text = (v, most) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, most) : "");
+// Lengths count UTF-16 units, so the cut can split an emoji. Half an emoji
+// (a lone surrogate) is dropped: strict JSON readers like serde_json refuse
+// it, and one bad listing would break the whole list for them.
+const text = (v, most) =>
+  typeof v === "string"
+    ? v.replace(/[\u0000-\u001f\u007f]|\p{Cs}/gu, "").trim().slice(0, most).replace(/\p{Cs}$/u, "")
+    : "";
 const int = (v, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi ? v : null);
-// A host name or an IP (v4 or v6): letters, digits, dots, dashes, colons.
+// A host name: labels of letters, digits and inner dashes, 63 at most each,
+// joined by dots, with an optional dot at the end.
+const LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+// Only letters, digits, dots, dashes and colons.
 const HOST = /^[A-Za-z0-9.\-:]{1,253}$/;
+// A host name or an IP (v4 or v6). Anything else (a port on the end, a lone
+// dash or dots) would be listed with a join no game can reach.
+const isHost = (v) => HOST.test(v) && (isIP(v) !== 0 || v.replace(/\.$/, "").split(".").every((l) => LABEL.test(l)));
 
 /**
  * The listing a payload describes, or an error string.
@@ -51,11 +82,14 @@ export function listingOf(p, from) {
   }
   let address = null;
   if (p.address !== undefined && p.address !== null && p.address !== "") {
-    if (typeof p.address !== "string" || !HOST.test(p.address)) return "an address that is a host name or an ip";
+    if (typeof p.address !== "string" || !isHost(p.address)) return "an address that is a host name or an ip";
     address = p.address;
   }
   const host = address || from;
   if (!host) return "no address, and none seen";
+  // An icon is optional, and older servers send none: a hash that isn't
+  // one is dropped, never a reason to refuse the listing.
+  const icon = typeof p.icon === "string" && ICON_HASH.test(p.icon) ? p.icon : undefined;
   const tags = Array.isArray(p.tags) ? p.tags.map((t) => text(t, 20).toLowerCase()).filter(Boolean).slice(0, 8) : [];
   // Older servers can send the whole roster. A newer one may send fewer
   // names and a total. In both cases keep at most 256 names.
@@ -83,6 +117,7 @@ export function listingOf(p, from) {
     max_players,
     fingerprint: p.fingerprint.toLowerCase(),
     version,
+    ...(icon ? { icon } : {}),
     join: host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`,
   };
 }

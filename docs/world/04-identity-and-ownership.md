@@ -1,6 +1,6 @@
 # Shared entity identity, authority and delivery
 
-**Recommendation.** A world instance has one server registry, not one registry per player's GTA process. A single approved simulator may run a given mobile entity at a time. Every interested client receives the same identity, lifecycle and authoritative decisions; clients need not load the whole map or draw the same LOD. The criterion is agreement at the same simulation tick in overlapping interest and after streaming settles, not pixel equality between displays. The rules below are design, not assertions about retail engine internals.
+**Recommendation.** A world instance has one server registry, not one registry per player's game process. A single approved simulator may run a given mobile entity at a time. Every interested client receives the same identity, lifecycle and authoritative decisions; clients need not load the whole map or draw the same LOD. The criterion is agreement at the same simulation tick in overlapping interest and after streaming settles, not pixel equality between displays. The rules below are design, not assertions about retail engine internals.
 
 ## What this checkout proves
 
@@ -13,7 +13,7 @@
 | `docs/history/traffic-replication.md:7–25,31–46` | Historical build-92 findings include parked counts masking missing moving traffic and loss of car identity on boarding. Keep the proposed capability gate, separate coverage counters, bounded enumeration and handoff; these notes are not proof every older issue remains in this checkout. |
 | `docs/vehicle-replication-system.md:21–33,37–47,51–65` | Adopt the existing composite key, fenced leases, reciprocal seats, one authority for contacts, motion rates and illustrative packet budget. Do not create a second identity path for ambient cars. |
 
-These are application-layer identities; there is no reason to seek a title RVA for a SixM lease, tombstone or subscription. Mapping a registry entry to a *currently live* native is an independent engine capability. An engine handle is only a local, replaceable binding.
+These are application-layer identities; there is no reason to seek a title RVA for a FasterMP lease, tombstone or subscription. Mapping a registry entry to a *currently live* native is an independent engine capability. An engine handle is only a local, replaceable binding.
 
 ## Canonical registry and legal operations
 

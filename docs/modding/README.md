@@ -1,14 +1,15 @@
-# Modding SixM
+# Modding FasterMP
 
 Start here. Pick the kind of mod you want to make:
 
 | You want to | Make a | Written in | Who gets it |
 |---|---|---|---|
-| Change how a server plays: commands, rules, chat, menus, cars, saved data | **SixM resource** (this page) | Luau | everyone who joins, by itself |
+| Change how a server plays: commands, rules, chat, menus, cars, saved data | **FasterMP resource** (this page) | Luau | everyone who joins, by itself |
 | Use a script you have for FiveM | **FiveM resource**: [Porting from FiveM](fivem.md) | Lua | everyone who joins, by itself |
 | Call the game's own functions (natives): map markers, spawning, weather | **Native mod**: [Native mods](native-mods.md) | Rust, C or C++ | only who installs it by hand |
+| Show a shape of your own in place of a stock one (experimental) | **Own model**: [Own models](own-models.md) | a model file | only you, on your own PC |
 
-Scripts can't call natives. They get the functions SixM gives them, which are
+Scripts can't call natives. They get the functions FasterMP gives them, which are
 safe to run on anyone's PC. What isn't there yet needs a native mod, or a
 request: open an issue that says what your script needs.
 
@@ -59,15 +60,19 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Players | `players`, `player`, `kick`, `notice`, `is_admin` | `me`, `players`, `player` |
 | Commands | `register_command`, admins only with `restricted = true` | `register_command` |
 | Cars | `spawn_car`, `remove_object` | |
-| Places | `set_zone` (a separate copy of the world) | `teleport.to` |
-| Looks | | `skin.set`, `skin.reset` |
-| Screen and keys | | `ui.show`, `ui.notify`, `input` |
+| Places | `set_zone` (a separate copy of the world) | `teleport.to`, `ped.face`, `ped.set` (hold still, hurt-proof, walking pace) |
+| Looks | | `skin.set`, `skin.make`, `skin.reset`, `skin.preset` |
+| Ammo | | `ammo.count`, `ammo.fill`: weapons arrive as the game gives them; the server decides when ammo comes |
+| Map parts | | `map.load`, `map.unload`, `map.loaded` |
+| Screen and keys | | `ui.show`, `ui.notify`, `input`, `screen.fade`, `screen.effect`, `screen.filter` |
+| Camera | | `camera.set` (a still camera), `camera.clear` |
 | Web pages | | an HTML page over the game: [NUI](../../NUI.md) |
 | The game's phone | | apps of your own in it: [phone](game-phone.md) |
 | Saved data | `store.get`, `store.set` | |
+| Web services | `http.request`, `ws.connect`, only to hosts the owner allows: [network](network.md) | |
 | Fights | the `impact` event; return `false` to cancel a hit | |
 
-Not there yet: ammunition, setting health, changing clothes, markers on
+Not there yet: setting health, changing clothes, markers on
 the map, and making people or props.
 
 ## Good to know
@@ -80,9 +85,18 @@ the map, and making people or props.
   the server. Memory ends at 64 MiB in a game and 256 MiB on the server.
 - A player may send 60 events or commands at once and then 20 a second. The
   rest are dropped. Don't send one each frame.
-- Scripts, pages and pictures a player downloads can be 6 MiB a resource.
+- Scripts, pages and pictures a player downloads can be 6 MiB a resource, with maps and models on top up to 24 MiB in all.
 - `spawn_car` needs the model's hash, 64 bits in hex. The built-in
   [`car`](../../apps/sixm-server/resources/car/server.luau) resource has a list to start from.
+- **A table with no entries is sent as `{}`, not `[]`.** Luau has one empty
+  table, so a list that happens to be empty arrives in JSON as an object
+  (`{ slots = 3, chars = {} }` becomes `{"chars":{},"slots":3}`). A page that
+  then calls `.findIndex`, `.map`, `.forEach` or `.length` on it stops with a
+  JavaScript error and nothing shows. Guard what you read:
+  `const chars = Array.isArray(data.chars) ? data.chars : [];` — the bundled
+  pages do this (`chat/ui/chat.js`, `peds/ui/menu.js`, `roster/ui/roster.js`).
+  A table whose keys are 1, 2, 3 in order is still an array, even with one
+  entry; `json.encode({})` prints `{}` if you want to check.
 
 ## When it doesn't work
 

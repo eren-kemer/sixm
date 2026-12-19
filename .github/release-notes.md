@@ -1,87 +1,73 @@
-# SixM 192
+# FasterMP 195
 
-A big one: smoother fights and cars, voice you can follow, a launcher for every runner, and a lot more for server owners and script makers. Fifteen people built it.
+Our biggest update yet: custom maps and models, server sounds, gestures, voice effects, new admin commands, a pile of scripting tools and about +7 fps online. 85+ pull requests from 13 people built it. **Servers should move to 195 too:** a server with `same_build` (the default) lets in only its own build, and games on an older build update themselves.
 
-## 🥊 Fights
-- **Other players' bodies move evenly, and their punches should show.** Bodies used to freeze now and then because their skeletons had no reserve (about 20% of the time in our tests, now under 1%). Their swings are now drawn from their own skeleton. We saw this with test players, not yet between two real people, so please tell us if punches still don't show.
-- **A player you punch no longer locks up on your screen.** After a hit, their body used to stand frozen or stay on the ground and stop following them. Now it is given back to them as soon as they stand, and a body left lying while its player is up is replaced after two seconds.
+## 🗺️ Maps and custom models
+- **Map files:** a server places objects and hides stock parts, the same in every player's game.
+- **Whole maps:** up to 32,768 objects per resource (131,072 in a game). Only the ones near you are placed, so a big map stays fast. We tested 60,000 objects over 8.5 km.
+- **Your own models (experimental, off by default):** a resource can swap a stock part's shape for its own, live, with no restart.
+- **Server models:** a resource's own shapes show in every player's game.
+- **Bigger parts:** a custom part can have more triangles than the stock part it replaces and reach outside its box, and large parts no longer vanish at the edge of the screen.
+- **Steadier custom models:** safer loading and unloading, and faces that don't fit are never stretched.
 
-## 🎙️ Voice
-- **See who you hear.** A list top right shows who is talking near you and how far away they are, newest on top. `/voicelist off` hides it.
-- **Voice range map on F11:** who is around you and who is inside your voice range.
-- **Radios and calls:** scripts can put players in voice channels.
+## 🔊 Sound and voice
+- **Server sounds:** servers stream their own sounds to players. Only FasterMP's own checks read them.
+- **The download question:** the browser asks before a server sends you files, so you know what you get.
+- **Voice effects:** voices heard over the radio or a phone sound like a radio or a phone.
+- **A second radio key:** two radio nets, each on its own key.
+- **PS5 voice:** talk through the DualSense mic and hear voice on the TV (opt-in).
+- The F11 voice range map is gone. Scripts can still see who is talking (`voice.talking`).
 
-## 🏁 Races
-- **Into the car straight from the organizer**, and a move that fails is tried again.
-- **Race cars are set down on the ground** before they are held, so they don't drop or sink.
-- **No street life in a race's world**, nobody shoots a racer, and only racers stay in it.
-- **Far-off race cars keep up:** they are carried along while the game doesn't move them.
-- **A car refused for lack of room makes room** instead of not appearing.
+## 🙋 Players
+- **Gestures:** ask a nearby player to hold hands or kiss in free roam. Don't want to be asked? **Settings > General > Let players ask me for gestures**.
+- **Grabs and punches:** grab playback and punch knockback work again on both players' screens.
+- **Animations play:** a script's animation plays instead of freezing on its first frame, and walking keys follow your keyboard layout (ZQSD on a French keyboard).
+- **Shooting into cars:** a drawn gun makes the people in cars shootable.
+- **Shots replay only for guns:** a thrown bat no longer shows up as a pistol shot.
+- **Chat swear filter:** **Settings > General**, on your screen only. Others see what was typed.
+- **God mode** heals you to full when it is switched on.
 
-## 🧭 Getting around
-- **Sky camera** for teleports and server switches, with the game's own switch sounds.
-- **Nearby players and their map markers show sooner** after you join.
-- **Other players' cars and bikes no longer keep teleporting.** A copy the game wouldn't move now glides along its owner's path, the put-back distance grows with speed, and riders aren't knocked off on your screen (only their own fall takes them off). Measured with a bike at 600 ms ping: 47 put-backs in 2 minutes down to 1, and about 1 m off instead of 28-43 m.
-- **Big vehicles spawn beside you, on the ground:** jets no longer sink or appear inside you.
+## 🚓 Police and the world
+- **`cops = false`:** no police of the game's own in free roam.
+- **Wanted levels for servers:** a highest wanted level, zone overrides, arrest hooks and more for police scripts.
+- **Traffic cleanup:** clears stuck traffic and abandoned cars on busy servers. Off until a server turns it on.
+- Free roam keeps you in the player group, so the world treats you like a player.
 
-## 🏷️ Names and menus
-- **Nameplates are no longer experimental.** They're drawn from pictures made once, so they cost much less, and a long admin tag never hides a name.
-- **The server browser closes when you join** and comes back if the join fails. It also has a link to our Fluxer.
-- **Barber shops work in free roam**, and other players see your new cut and beard.
-- **Keys you type in a SixM box stay there**: they no longer move your character or reach other menus.
+## 🛠️ Admin commands
+- **`/tp x y z`:** straight to a place, with `~` for where you are. In a car you share, you get out first; alone, the car comes along.
+- **`/clearwanted`** ends a chase, and **`/neverwanted`** keeps the police off you.
+- **`/kill`** respawns a player.
 
-## 🚀 Launcher
-- **One launcher for every runner.** It finds VODKA, LarpCity and its forks, ReVIctory, MiniXS, Darner and others, and installs SixM where that runner looks. Double-click `launcher.bat` for the new window. Runners that can't load mods (CNF, Gimzzy) are named plainly.
-- **Mac and Wine:** SixM falls back to plain UDP when the system refuses its network settings.
+## 🧩 For scripters
+- **Cars:** a car's grip, the engine kept off when a driver sits down, `car.horn()`, and doors opened and synced for everyone (`SixM.SetDoorOpen`).
+- **Lights and effects:** `light.set` puts a light on a car or a place; screen effects and colour filters.
+- **Map marks** choose their colour.
+- **Players:** `player(id).ping` and `GetPlayerPing`; `player_left` says why someone went.
+- **Placed people** show only once dressed, never beside the one they replace, and a stopping resource takes its outfits with it.
+- **FiveM layer:** distance and random helpers, max health, `fluxer` identifiers, `GetConvar` from server.toml, and an id that is nobody finds nobody.
+- **Discord:** a server can show its own name and words in players' Discord status.
 
-## 🖥️ For hosts
-- **`/god`** for admins, which only says "on" or "off" once the game really did it.
-- **Admin moves are faster and bigger**, `--force` moves other admins too, and players on 191 and 192 land apart.
-- **Admins don't wait between chat commands**, and admin tags show in chat and on nameplates.
-- **Player IDs in chat** by names (a setting, off by default).
-- **About 26% less upload** for the server: smaller skeleton and position packets.
-- **Safer:** a bad car position from one player can no longer lock everyone out of a server. The join limit per address works behind a playit.gg tunnel again, private and Docker addresses aren't counted, and a server list address can't hide its real host.
-- **SixAdmin:** JSON output for players and resources, and a guide for running a local server with it.
-- **Native mods under VODKA:** put them in a `sixm-mods` folder, in subfolders if you like. A folder that can't be read completely unloads nothing.
-- **Update your server for this one:** the voice list, race fixes, `/god` and the moves come with the server.
+## 🖥️ For server owners
+- **Linux server:** a signed Linux build is attached to the release when it builds, and the updater fetches it.
+- **Docker image:** `ghcr.io/traidy2222/fastermp-server`, built for each release from now on.
+- **IPv6:** `public` takes an IPv6 address in brackets.
+- **Safer under load:** one address starts at most 16 handshakes at once, and a full table still lets new players in.
+- `--check-config` reads `bind` as the start does.
 
-## 📜 For script makers
-- **Your character:** `anim.play`, `anim.stop` and `anim.playing`; health, revive and holding the automatic respawn; events when a player dies or respawns.
-- **Cars:** `car.repair()`, `car.flip()` and `car.health()` for the car you drive. Calling repair every frame is safe: an undamaged car is left alone.
-- **The map:** `map.marks` puts markers on the map for any resource.
-- **Input:** `input.hide_pad("up", true)` keeps a gamepad button from the game, for example the phone on T and Up arrow.
-- **Pages:** all resource pages share one browser view and load when used, so there is no fixed page limit any more.
-- **Voice:** `voice.join` and `voice.leave`.
-- **Test bots** can send script events (`--event`, `--args`, `--event-every`).
-- **Coding agents:** `AGENTS.md` explains our day-to-day workflow to contributors and their agents.
+## ⚡ Performance
+- **About +7 fps online:** the shared world is copied once a frame, and copying it went from 3 ms to 0.05 ms.
+- FasterMP's work runs once per game frame, and `costs` shows what it takes.
 
-## 🧪 What we couldn't check
-This release passed all our automatic tests, but some of it has not been played by two real people yet:
+## 🌐 Server list
+- **New home: https://fastermp.app**
+- Built for the growth: fewer heartbeats and longer caching.
+- Server icons in the F8 browser, and fixes for listing addresses and emoji.
 
-- Seeing a real player's punches, and punching a real player (also one on 191) and their body getting up again.
-- The barber shops seen from both sides, and the new voice list with real voices.
-- Two real players riding cars or bikes together with the new glide.
-- Jets and other big vehicles spawning from a car, and the launcher's PLAY button.
-- The launcher on VODKA and ReVIctory.
-- Dropped and thrown items are in this build but **switched off** until the last two problems with them are fixed.
-
-If something here doesn't work for you, please tell us in bug reports.
-
-## ⬆️ Please update
-Players get 192 at the next start. Hosts should update too. If you play on VODKA or another runner, take the new ZIP or run the launcher once: the helper file `sixm_host.dll` changed too, and the in-game update only replaces `sixm.dll`.
+## 🐛 Fixes
+- F8, F3 and the player list open and close on every press.
+- Noclip gives you back free, and a failed show is tried again.
+- PS5 bridge: held buttons and the mic chord through reconnects.
+- Many crash and stability fixes.
 
 ## 💜 Thank you
-**Andy-P4** (admin tools, nameplates, sky camera, server browser), **TideOPL** (six race fixes), **bell-jo** (voice channels, health, car tools, death events, test bots), **jayaye27** (shared page view, native mods folder), **RoxiiCz** (animations, map markers), **ajcorrea** (voice range map, talking list, input), **apkreader** (barber shops), **Spechen** (the server lock-out fix), **TeamViceM** (address and join-limit safety), **ElPistoleroDev** (`input.hide_pad`), and **mkcrw** (SixAdmin). Thanks as well to everyone who reported bugs and tested branches.
-
-<!-- github only -->
-## 🔗 Pull requests
-- **Fights:** [#235](https://github.com/traidy2222/sixm/pull/235) [#263](https://github.com/traidy2222/sixm/pull/263)
-- **Voice:** [#191](https://github.com/traidy2222/sixm/pull/191) [#264](https://github.com/traidy2222/sixm/pull/264) [#281](https://github.com/traidy2222/sixm/pull/281)
-- **Races:** [#236](https://github.com/traidy2222/sixm/pull/236) [#244](https://github.com/traidy2222/sixm/pull/244) [#245](https://github.com/traidy2222/sixm/pull/245) [#250](https://github.com/traidy2222/sixm/pull/250) [#252](https://github.com/traidy2222/sixm/pull/252) [#253](https://github.com/traidy2222/sixm/pull/253)
-- **Getting around:** [#234](https://github.com/traidy2222/sixm/pull/234) [#248](https://github.com/traidy2222/sixm/pull/248) [#265](https://github.com/traidy2222/sixm/pull/265) [#285](https://github.com/traidy2222/sixm/pull/285)
-- **Names and menus:** [#239](https://github.com/traidy2222/sixm/pull/239) [#242](https://github.com/traidy2222/sixm/pull/242) [#251](https://github.com/traidy2222/sixm/pull/251) [#255](https://github.com/traidy2222/sixm/pull/255) [#262](https://github.com/traidy2222/sixm/pull/262) [#269](https://github.com/traidy2222/sixm/pull/269)
-- **Launcher and platforms:** [#254](https://github.com/traidy2222/sixm/pull/254) [#267](https://github.com/traidy2222/sixm/pull/267) [#268](https://github.com/traidy2222/sixm/pull/268)
-- **Hosts:** [#225](https://github.com/traidy2222/sixm/pull/225) [#256](https://github.com/traidy2222/sixm/pull/256) [#257](https://github.com/traidy2222/sixm/pull/257) [#259](https://github.com/traidy2222/sixm/pull/259) [#260](https://github.com/traidy2222/sixm/pull/260) [#261](https://github.com/traidy2222/sixm/pull/261) [#271](https://github.com/traidy2222/sixm/pull/271) [#280](https://github.com/traidy2222/sixm/pull/280) [#237](https://github.com/traidy2222/sixm/pull/237) [#240](https://github.com/traidy2222/sixm/pull/240)
-- **Scripts:** [#231](https://github.com/traidy2222/sixm/pull/231) [#241](https://github.com/traidy2222/sixm/pull/241) [#249](https://github.com/traidy2222/sixm/pull/249) [#266](https://github.com/traidy2222/sixm/pull/266) [#270](https://github.com/traidy2222/sixm/pull/270) [#273](https://github.com/traidy2222/sixm/pull/273) [#274](https://github.com/traidy2222/sixm/pull/274) [#277](https://github.com/traidy2222/sixm/pull/277) [#275](https://github.com/traidy2222/sixm/pull/275)
-- **Also:** [#160](https://github.com/traidy2222/sixm/pull/160) [#189](https://github.com/traidy2222/sixm/pull/189) [#226](https://github.com/traidy2222/sixm/pull/226) [#232](https://github.com/traidy2222/sixm/pull/232) [#272](https://github.com/traidy2222/sixm/pull/272) [#276](https://github.com/traidy2222/sixm/pull/276)
-
+Andy-P4, Bl4ckk01, CrNet0, Doodoocaca, PocketYogurt, TeamViceM, TideOPL, Xeltax, apkreader, bell-jo, elconm, gabrieldarocha, and everyone who tested and reported bugs.

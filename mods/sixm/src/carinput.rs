@@ -9,7 +9,7 @@
 //!
 //! Every RVA below is gated by [`crate::pool::title`] and a 16-byte entry-code
 //! check via [`crate::pool::matches_code`] against the 1.0.2.1 title image. On
-//! any other build [`available`] returns `false` and SixM falls back cleanly to
+//! any other build [`available`] returns `false` and FasterMP falls back cleanly to
 //! its legacy `SET_VEHICLE_STEER_BIAS` / `SET_VEHICLE_HANDBRAKE` path.
 //!
 //! - **High confidence** (statically verified on 1.0.2.1 and live-tested in
@@ -27,10 +27,10 @@
 //!   (`class_byte <= 6`) must classify as [`VehicleClass::Road`] or
 //!   [`VehicleClass::Bike`]. Aircraft, boats, bicycles, trains and unreadable
 //!   entities never receive `carinput` writes or the 60-frame enable fallback.
-//! - **Medium confidence (check in game on SixM copies):** physics response on
-//!   a copy whose engine/driver state is managed by SixM's `steer_vehicle` loop
+//! - **Medium confidence (check in game on FasterMP copies):** physics response on
+//!   a copy whose engine/driver state is managed by FasterMP's `steer_vehicle` loop
 //!   (confirmed live in GotTwoApples; verify wheels, steering wheel, revs,
-//!   brake/reverse lights, bike lean, and release behavior in SixM).
+//!   brake/reverse lights, bike lean, and release behavior in FasterMP).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -579,6 +579,27 @@ unsafe fn write_forced(base: usize, entity_id: u32, comp: usize, keys: &[u32], v
         let val = CiValue::float(v);
         f(entity_id, ci_key64(hash), &val, CI_FORCED);
     }
+}
+
+/// What kind of vehicle `veh` is, for a caller that must act on some kinds
+/// only (`car_tune`): [`VehicleClass::Road`] or [`VehicleClass::Bike`] for a
+/// live one, [`VehicleClass::Other`] for anything else that is gone or not a
+/// road vehicle, and `None` when this build is not one we can read or the
+/// lookup failed for now (try again).
+pub fn vehicle_class(veh: Guid) -> Option<VehicleClass> {
+    if !veh.is_some() || !available() {
+        return None;
+    }
+    pool::with_native_lock(|base| {
+        // SAFETY: `available()` verified all entry bytes and `with_native_lock`
+        // holds the title's native lock, as in `read_inputs`.
+        match unsafe { resolve_road_comp(base, veh) } {
+            CompLookup::Ready(class, _, _) => Some(class),
+            CompLookup::Gone => Some(VehicleClass::Other),
+            CompLookup::Unavailable => None,
+        }
+    })
+    .flatten()
 }
 
 /// Reads the resolved `(steering, throttle, brake, handbrake)` inputs from our

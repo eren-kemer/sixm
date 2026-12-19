@@ -1,22 +1,53 @@
 // Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL, GPL-3.0-or-later.
-// Where listings and rate-limit buckets live: Upstash Redis over its REST API
-// when the deployment has it (Vercel's Upstash integration sets the variables),
-// else memory (for `node dev.js`). A real deployment answers from memory too
-// and only copies its listings to and from the database now and then
-// (`createSyncedStore`): the free database allows 500,000 commands a month,
-// and one or more for every request used them up within days.
+// Where listings and rate-limit buckets live. A real deployment answers from
+// memory and copies its listings to and from a shared database now and then
+// (`createSyncedStore`), so its copies agree: MongoDB Atlas when MONGODB_URI is
+// set (lib/mongo.js, every 10 s), else Upstash Redis over its REST API when the
+// deployment has it (every minute: the free plan allows 500,000 commands a
+// month), else memory alone (for `node dev.js`).
 
 import { readLimits, DEFAULT_MAX_SERVERS, DEFAULT_MAX_SERVERS_PER_IP, TOKEN_UNITS, refillUnitsPerMs } from "./limits.js";
 
 import { deploymentSeed, publicHints } from "./seed.js";
+import { ICON_KEEP_FOR } from "./icons.js";
+
+import { createMongoBackend } from "./mongo.js";
 
 const URL_ = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
+const MONGODB_URI = process.env.MONGODB_URI;
 const TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
 
 const DEFAULT_PREFIX = "sixm:";
 
 const MAX_TRACKED_IPS = 65_536;
 const STALE_BUCKET_MS = 300_000;
+/** Icons an instance keeps in memory (16 KiB each at most: 8 MiB). */
+export const ICONS_KEPT = 512;
+/**
+ * How long an instance trusts that the database has an icon it gave it. Past
+ * this the server is asked for it again, which renews the database's copy
+ * (ICON_KEEP_FOR), so a server listed for weeks keeps its icon.
+ */
+export const ICON_KNOWN_MS = 24 * 3600_000;
+/**
+ * After an icon read or write fails, icons leave the database alone this
+ * long. Icons only: the listings' sync keeps its own pause, so a failing
+ * icon never stops new servers and departures reaching other instances.
+ */
+export const ICON_PAUSE_MS = 15 * 60_000;
+
+/** Icons by hash, the oldest dropped first past `most`. */
+function iconCache(most = ICONS_KEPT) {
+  const icons = new Map();
+  return {
+    get: (hash) => icons.get(hash) ?? null,
+    set(hash, entry) {
+      icons.delete(hash);
+      icons.set(hash, entry);
+      while (icons.size > most) icons.delete(icons.keys().next().value);
+    },
+  };
+}
 
 /**
  * Atomic per-IP token bucket in Redis (Lua 5.1).
@@ -328,6 +359,8 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
   const servers = new Map();
   // `${bucket}:${ip}` -> { tokenUnits, lastRefillMs }
   const buckets = new Map();
+  // hash -> { png, until (ms) }
+  const icons = iconCache();
 
   function purgeExpired(nowMs) {
     for (const [k, m] of servers) {
@@ -393,6 +426,22 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       return { ok: true };
     },
 
+    async hasIcon(hash) {
+      return (icons.get(hash)?.until ?? 0) > now();
+    },
+
+    async putIcon(hash, png) {
+      icons.set(hash, { png, until: now() + ICON_KEEP_FOR * 1000 });
+      return { ok: true };
+    },
+
+    // `stored: false`: only what is in memory, never the database. Here
+    // memory is all there is.
+    async getIcon(hash, _opts) {
+      const m = icons.get(hash);
+      return m && m.until > now() ? m.png : null;
+    },
+
     clearRecords() { servers.clear(); },
     size() { purgeExpired(now()); return servers.size; },
 
@@ -417,6 +466,14 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
         if (m.until > nowMs) out.push(m.value);
         else servers.delete(k);
       }
+      return out;
+    },
+
+    /** Key -> the address its heartbeats come from, kept apart from the listing. */
+    async owners() {
+      const nowMs = now();
+      const out = new Map();
+      for (const [k, m] of servers) if (m.until > nowMs && m.owner) out.set(k, m.owner);
       return out;
     },
 
@@ -481,6 +538,7 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
   const ownerKey = (key) => `${ownerPrefix}${key}`;
   const ipSet = (ip) => `${ipPrefix}${ip}`;
   const rateKey = (bucket, ip) => `${prefix}rl:${bucket}:${ip}`;
+  const iconKey = (hash) => `${prefix}icon:${hash}`;
 
   async function redis(commands) {
     const r = await fetchImpl(`${baseUrl}/pipeline`, {
@@ -568,6 +626,30 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
       return values.filter(Boolean).map((v) => JSON.parse(v));
     },
 
+    async hasIcon(hash) {
+      const [n] = await redis([["EXISTS", iconKey(hash)]]);
+      return Number(n) === 1;
+    },
+
+    async putIcon(hash, png) {
+      await redis([["SET", iconKey(hash), png.toString("base64"), "EX", String(ICON_KEEP_FOR)]]);
+      return { ok: true };
+    },
+
+    async getIcon(hash, { stored = true } = {}) {
+      // Nothing is kept in memory here: `stored: false` has nothing.
+      if (!stored) return null;
+      const [v] = await redis([["GET", iconKey(hash)]]);
+      return v ? Buffer.from(v, "base64") : null;
+    },
+
+    async owners() {
+      const [keys] = await redis([["SMEMBERS", keysSet]]);
+      if (!keys || keys.length === 0) return new Map();
+      const [ips] = await redis([["MGET", ...keys.map(ownerKey)]]);
+      return new Map(keys.map((k, i) => [k, ips[i]]).filter(([, ip]) => ip));
+    },
+
     async takeToken(bucket, ip, ratePerMin, burst) {
       if (!ip) return { ok: true };
       const nowMs = now();
@@ -592,11 +674,16 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
 }
 
 /** How often an instance copies its listings to the database and reads the others'. */
-export const SYNC_EVERY_MS = 60_000;
+export const SYNC_EVERY_MS = 150_000;
 /** After the database failed (its monthly allowance used up, say), how long it is left alone. */
 export const SYNC_PAUSE_MS = 15 * 60_000;
+/** The same for a database with no monthly allowance (MongoDB Atlas): copies agree within seconds. */
+export const MONGO_SYNC_EVERY_MS = 10_000;
+export const MONGO_SYNC_PAUSE_MS = 60_000;
 /** A goodbye is copied at once, but not more often than this. */
-export const GOODBYE_EVERY_MS = 10_000;
+export const GOODBYE_EVERY_MS = 60_000;
+/** How long a goodbye is kept, so no stale copy of the listing outlives it. */
+export const GOODBYE_KEEP_MS = 600_000;
 /** Goodbyes kept for servers nobody here has seen: anybody can sign one. */
 export const UNSEEN_GOODBYES = 200;
 /** How long a request waits for the database at most. */
@@ -604,7 +691,7 @@ const SYNC_WAIT_MS = 2_000;
 
 // EVAL compares, expires and admits against one snapshot. Keep raw JSON: a
 // cjson round trip would turn the listing's empty player array into an object.
-const COPY = `
+export const COPY = `
 local now, cap, per, limit = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
 local old, rows, owners, live, dead = {}, {}, {}, 0, 0
 local budget = limit - cap
@@ -670,8 +757,93 @@ for i = 1, #set, 4000 do redis.call('HSET', KEYS[1], unpack(set, i, math.min(i+3
 return result
 `;
 
+/**
+ * COPY in JavaScript, for databases without Lua (MongoDB): the shared rows
+ * `old` ([key, raw JSON] pairs) and this instance's `incoming` ones, compared,
+ * expired and admitted against one snapshot exactly as COPY does. Returns the
+ * rows to keep (a Map, key -> raw) and whether anything changed.
+ */
+export function copyRows(old, incoming, now, cap, per, limit) {
+  const rows = new Map();
+  const owners = new Map();
+  let live = 0;
+  let dead = 0;
+  const budget = limit - cap;
+  const isNum = (x) => typeof x === "number" && Number.isFinite(x);
+  function accept(k, raw) {
+    let m;
+    try { m = JSON.parse(raw); } catch { return; }
+    if (!m || typeof m !== "object" || Array.isArray(m) || !m.value || typeof m.value !== "object" ||
+        m.value.key !== k || !isNum(m.value.time) || !isNum(m.until) || m.until <= now ||
+        typeof m.owner !== "string") return;
+    const prev = rows.get(k);
+    if (prev && prev.value.time >= m.value.time) return;
+    // Reserve every live slot. A departure replacing a live row always wins.
+    if (m.gone && !prev && dead >= budget) return;
+    const active = prev && !prev.gone;
+    const owner = m.owner;
+    if (!m.gone) {
+      if (!active && live >= cap) return;
+      if (owner !== "" && (!active || owner !== prev.owner) && (owners.get(owner) || 0) >= per) return;
+    }
+    if (active) {
+      live--;
+      owners.set(prev.owner, owners.get(prev.owner) - 1);
+    }
+    if (!m.gone) {
+      live++;
+      owners.set(owner, (owners.get(owner) || 0) + 1);
+    }
+    if (prev && prev.gone) dead--;
+    if (m.gone) dead++;
+    m.raw = raw;
+    rows.set(k, m);
+  }
+  for (const [k, raw] of old) accept(k, raw);
+  for (const [k, raw] of incoming) accept(k, raw);
+  // Only replacements at capacity can overflow: retire the earliest-expiring markers.
+  if (dead > budget) {
+    const keys = [...rows].filter(([, m]) => m.gone).map(([k]) => k);
+    keys.sort((a, b) => {
+      const x = rows.get(a).until, y = rows.get(b).until;
+      if (x === y) return a < b ? -1 : a > b ? 1 : 0;
+      return x - y;
+    });
+    for (let i = 0; i < dead - budget; i++) rows.delete(keys[i]);
+  }
+  const kept = new Map([...rows].map(([k, m]) => [k, m.raw]));
+  const was = new Map(old);
+  const changed = kept.size !== was.size || [...kept].some(([k, raw]) => was.get(k) !== raw);
+  return { rows: kept, changed };
+}
+
+/** Upstash Redis over its REST API: COPY as one EVAL, icons as plain keys. */
+function upstashBackend({ url, token, fetchImpl, prefix }) {
+  async function command(cmd) {
+    const r = await fetchImpl(url.replace(/\/+$/, ""), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(cmd),
+      signal: AbortSignal.timeout(SYNC_WAIT_MS),
+    });
+    if (!r.ok) throw new Error(`database: ${r.status}`);
+    const { result, error } = await r.json();
+    if (error) throw new Error(`database: ${error}`);
+    return result;
+  }
+  return {
+    async copy(ms, cap, per, limit, ops) {
+      return command(["EVAL", COPY, "1", prefix + "synced", ...[ms, cap, per, limit].map(String), ...ops.flat()]);
+    },
+    setIcon: (hash, b64, seconds) => command(["SET", `${prefix}icon:${hash}`, b64, "EX", String(seconds)]),
+    getIcon: (hash) => command(["GET", `${prefix}icon:${hash}`]),
+  };
+}
+
 export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => Date.now(),
-  prefix = DEFAULT_PREFIX, limits = readLimits(), seed, waitMs }) {
+  prefix = DEFAULT_PREFIX, limits = readLimits(), seed, waitMs, backend,
+  syncEveryMs = SYNC_EVERY_MS, pauseMs = SYNC_PAUSE_MS }) {
+  const db = backend || upstashBackend({ url, token, fetchImpl, prefix });
   const { maxServers, maxServersPerIp } = limits;
   // Reserve room for ten minutes of departures without charging them as live.
   const limit = maxServers + Math.max(maxServers, 2000);
@@ -684,6 +856,15 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
   let next = 0;
   let pause = 0;
   let nextGoodbye = 0;
+  // Icons: hash -> { png, known (ms): until when the database surely has it }.
+  // One command to give one, one to read one this instance hasn't; the
+  // edge keeps what it served, so most reads never get here.
+  const icons = iconCache();
+  // Icons' own pause: set only by an icon command that failed. Icons also
+  // wait out the listings' pause (the database is likely down), never the
+  // other way round.
+  let iconPause = 0;
+  const iconsWait = () => Math.max(pause, iconPause);
 
   // Serialize operations on this instance, including snapshot installation.
   // A mutation arriving during a copy must not be erased by its reply.
@@ -705,20 +886,13 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
     const ms = now();
     if (ms < pause || (!force && ms < next)) return;
     try {
-      const cmd = ["EVAL", COPY, "1", prefix + "synced", ...[ms, maxServers, maxServersPerIp, limit].map(String)];
+      const ops = [];
       // Apply departures first so replacements can use the freed slots.
       for (const removed of [true, false]) {
-        for (const [k, m] of changed) if (!!m.gone === removed) cmd.push(k, JSON.stringify(m));
+        for (const [k, m] of changed) if (!!m.gone === removed) ops.push([k, JSON.stringify(m)]);
       }
-      const r = await fetchImpl(url.replace(/\/+$/, ""), {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify(cmd),
-        signal: AbortSignal.timeout(SYNC_WAIT_MS),
-      });
-      if (!r.ok) throw new Error(`database: ${r.status}`);
-      const { result, error } = await r.json();
-      if (error || !Array.isArray(result) || result.length % 2 || result.length > limit * 2) {
+      const result = await db.copy(ms, maxServers, maxServersPerIp, limit, ops);
+      if (!Array.isArray(result) || result.length % 2 || result.length > limit * 2) {
         throw new Error("database copy refused");
       }
       const rows = [];
@@ -736,18 +910,19 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       for (const row of await memory.all()) {
         hints.remember(row);
       }
-      next = now() + SYNC_EVERY_MS;
+      next = now() + syncEveryMs;
     } catch (e) {
-      pause = now() + SYNC_PAUSE_MS;
+      pause = now() + pauseMs;
       console.error(`the list goes on from memory: ${e?.message || e}`);
     }
   }
 
   return {
-    kind: "synced",
+    kind: db.kind || "synced",
     now,
     get: (key) => queue(async () => { await sync(); return memory.get(key); }),
     all: () => queue(async () => { await sync(); return memory.all(); }),
+    owners: () => queue(() => memory.owners()),
     async display(probe) {
       await queue(() => sync());
       // Never hold the mutation queue across a peer request. A peer GET cannot
@@ -782,7 +957,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       }
       const done = await memory.remove(key, opts);
       if (done.ok) {
-        const m = { gone: true, value: { key, time }, owner: "", until: now() + 600_000 };
+        const m = { gone: true, value: { key, time }, owner: "", until: now() + GOODBYE_KEEP_MS };
         if (!seen && !gone.has(key)) unseen.add(key);
         hints.forget(key);
         gone.set(key, m);
@@ -797,10 +972,60 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       return done;
     }),
     takeToken: (...args) => memory.takeToken(...args),
+    async hasIcon(hash) {
+      return (icons.get(hash)?.known ?? 0) > now();
+    },
+    async putIcon(hash, png) {
+      let known = now() + ICON_KNOWN_MS;
+      if (now() < iconsWait()) {
+        // Shown from here meanwhile; asked for again once the database is back.
+        known = iconsWait();
+      } else {
+        try {
+          await db.setIcon(hash, png.toString("base64"), ICON_KEEP_FOR);
+        } catch (e) {
+          iconPause = now() + ICON_PAUSE_MS;
+          known = iconPause;
+          console.error(`icons go on from memory: ${e?.message || e}`);
+        }
+      }
+      icons.set(hash, { png, known });
+      return { ok: true };
+    },
+    async getIcon(hash, { stored = true } = {}) {
+      const m = icons.get(hash);
+      if (m) return m.png;
+      if (!stored || now() < iconsWait()) return null;
+      try {
+        const v = await db.getIcon(hash);
+        if (typeof v !== "string") return null;
+        // Read, not given: the database's copy may be near its end, so the
+        // server is still asked for it (known 0), which renews it.
+        const png = Buffer.from(v, "base64");
+        // A putIcon that finished while this read was under way knows more:
+        // its `known` stays.
+        if (!icons.get(hash)) icons.set(hash, { png, known: 0 });
+        return png;
+      } catch (e) {
+        iconPause = now() + ICON_PAUSE_MS;
+        console.error(`icons go on from memory: ${e?.message || e}`);
+        return null;
+      }
+    },
   };
 }
 
-const defaultStore = URL_ && TOKEN ? createSyncedStore({ url: URL_, token: TOKEN, seed: deploymentSeed() }) : createMemoryStore();
+function makeDefault() {
+  if (MONGODB_URI) {
+    return createSyncedStore({
+      backend: createMongoBackend({ uri: MONGODB_URI, prefix: DEFAULT_PREFIX, copyRows }),
+      seed: deploymentSeed(), syncEveryMs: MONGO_SYNC_EVERY_MS, pauseMs: MONGO_SYNC_PAUSE_MS,
+    });
+  }
+  if (URL_ && TOKEN) return createSyncedStore({ url: URL_, token: TOKEN, seed: deploymentSeed() });
+  return createMemoryStore();
+}
+const defaultStore = makeDefault();
 let active = defaultStore;
 
 export let kind = active.kind;
@@ -821,4 +1046,12 @@ export const remove = (key, opts) => active.remove(key, opts);
 export const all = () => active.all();
 /** Consume one per-IP rate-limit token. */
 export const takeToken = (bucket, ip, ratePerMin, burst) => active.takeToken(bucket, ip, ratePerMin, burst);
+/** Whether the database surely has the icon `hash` (else the server is asked for it). */
+export const hasIcon = (hash) => active.hasIcon(hash);
+/** Keeps the icon `hash` (a checked PNG, as a Buffer). */
+export const putIcon = (hash, png) => active.putIcon(hash, png);
+/** The icon `hash` as a Buffer, or null. */
+export const getIcon = (hash, opts) => active.getIcon(hash, opts);
+/** Key -> the address its heartbeats come from, where the store knows it. Never part of a listing. */
+export const owners = async () => (active.owners ? active.owners() : new Map());
 export const display = async probe => active.display ? active.display(probe) : { servers: await active.all(), cacheable: true };
