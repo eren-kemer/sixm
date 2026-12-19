@@ -4,11 +4,12 @@
 //! elsewhere every call answers nil and why.
 //!
 //! A target is a texture id `"<path hash>:<index>"` (find one with F9
-//! `tex pick`), a list of them, or a pair `{near = id, far = id}` (a
-//! thing's close-up texture and its far model's). An image is a bundle file
-//! holding a BMP (uncompressed, 24 or 32 bits) as base64 text, the bundle
-//! being text only; with a pair, `{near = file, far = file}` gives the far
-//! model its own picture.
+//! `tex pick`), the texture's name as the game knows it (`"givemechecker"`)
+//! or that name's 64-bit hash (`"0x5d7a3a87cc19967d"`), a list of them, or
+//! a pair `{near = id, far = id}` (a thing's close-up texture and its far
+//! model's). An image is a bundle file holding a BMP (uncompressed, 24 or 32
+//! bits) as base64 text, the bundle being text only; with a pair,
+//! `{near = file, far = file}` gives the far model its own picture.
 //!
 //! What a resource painted is given back when it stops, unless someone
 //! painted it since: the newer picture stays (`crate::texture::Holder`). A
@@ -22,7 +23,7 @@ use mlua::{Lua, Value};
 
 use std::sync::Arc;
 
-use crate::texture::{Holder, Id, Paint, Picture, bmp, held_by, parse_id};
+use crate::texture::{Holder, Id, Paint, Picture, bmp, held_by, target_id};
 
 /// Textures one resource may hold painted at once.
 const MOST_IDS: usize = 64;
@@ -34,7 +35,7 @@ const MOST_SIDE: u32 = 2048;
 pub(crate) struct Ids(pub Vec<((u32, u32), &'static str)>);
 
 fn id(text: &str) -> Result<(u32, u32), String> {
-    parse_id(text.trim()).ok_or_else(|| format!("{text:?} is no texture id (path:index)"))
+    target_id(text)
 }
 
 /// Adds one id to a target, refusing at the first past [`MOST_IDS`], so a
@@ -89,7 +90,9 @@ fn target(v: &Value) -> Result<Ids, String> {
             }
             Ok(Ids(out))
         }
-        _ => Err("a target is an id, a list of ids or {near=, far=}".into()),
+        _ => Err(
+            "a target is an id, a texture name or 0x hash, a list of them or {near=, far=}".into(),
+        ),
     }
 }
 
@@ -225,7 +228,9 @@ mod tests {
     fn targets_and_pictures() {
         assert_eq!(id("d0078bc8:12116").unwrap(), (0xd007_8bc8, 12116));
         assert_eq!(id(" d0078bc8:12116 ").unwrap(), (0xd007_8bc8, 12116));
+        // A name is looked up in the game's texture list, not there in tests.
         assert!(id("nope").is_err());
+        assert!(id("no pe").is_err());
         // A 1x1 24-bit BMP, red.
         let mut b = vec![0u8; 58];
         b[0..2].copy_from_slice(b"BM");

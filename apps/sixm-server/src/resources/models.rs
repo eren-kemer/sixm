@@ -9,7 +9,8 @@ const MAX_FILES: usize = sixm_script::content::MAX_MODELS;
 const MAX_BYTES: usize = sixm_script::content::MAX_MODEL_BYTES;
 const MAX_PARTS: usize = 64;
 const MAX_CORNERS: usize = 65_535;
-const MAX_FACES: usize = 131_072;
+/// What one grown part can hold in the game (16-bit cluster starts).
+const MAX_FACES: usize = 65_535;
 const MAX_STOCK: u32 = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -39,6 +40,9 @@ fn fingerprint((len, sha): &(u32, String)) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// How far from the part's own origin a corner may be, in metres (the player's game's rule too).
+const MOST_REACH: f32 = 1000.;
+
 fn check(p: &Part) -> Result<(), &'static str> {
     if p.lod > 3 {
         return Err("lod must be 0..3");
@@ -49,11 +53,13 @@ fn check(p: &Part) -> Result<(), &'static str> {
         return Err("low/high must be a finite box");
     }
     if !(3..=MAX_CORNERS).contains(&p.corners.len()) || !(1..=MAX_FACES).contains(&p.faces.len()) {
-        return Err("expected 3..65535 corners and 1..131072 faces");
+        return Err("expected 3..65535 corners and 1..65535 faces (what one part can hold in the game)");
     }
     for c in &p.corners {
-        if c.iter().any(|v| !v.is_finite()) || (0..3).any(|a| c[a] < p.low[a] || c[a] > p.high[a]) {
-            return Err("every corner must be inside low/high");
+        // Outside the stock part's box a part goes in grown, with a box of its own (the player's
+        // game fits it in place only when it is inside).
+        if c.iter().any(|v| !v.is_finite()) || (0..3).any(|a| c[a].abs() > MOST_REACH) {
+            return Err("every corner must be within 1000 m of the part's origin");
         }
         let n = c[3] * c[3] + c[4] * c[4] + c[5] * c[5];
         if !(0.98..=1.02).contains(&n) {
@@ -109,7 +115,7 @@ pub(super) fn load(dir: &Path, m: &Manifest) -> Result<BTreeMap<String, String>,
     let mut files = BTreeMap::new();
     let mut remaining = MAX_BYTES;
     for p in &m.models {
-        let bytes = super::bounded_file(dir, p, remaining, "models exceed 2 MiB per resource")
+        let bytes = super::bounded_file(dir, p, remaining, "models exceed 16 MiB per resource")
             .map_err(|e| format!("{p}: {e}"))?;
         remaining -= bytes.len();
         let text = String::from_utf8(bytes).map_err(|e| format!("{p}: {e}"))?;
@@ -139,7 +145,7 @@ mod tests {
             ("\"lod\":0", "\"lod\":4"),
             ("[2400,", "[0,"),
             (SHA, "abc"),
-            ("[0,1,2,0,0,1]", "[0,1,3,0,0,1]"),
+            ("[0,1,2,0,0,1]", "[0,1,3000,0,0,1]"),
             ("[0,1,2,0,0,1]", "[0,1,2,0,0,2]"),
             ("[[0,1,2]]", "[[0,1,3]]"),
             ("\"high\":[1,1,2]", "\"high\":[1,1,-1]"),
@@ -194,6 +200,29 @@ mod tests {
         assert_eq!(models.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["models/kiosk.model.json"]);
         m.files = vec![sixm_script::content::INDEX.into()];
         assert!(super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap_err().contains("reserved"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_games_get_the_bundle_without_models_past_their_limit() {
+        let dir = std::env::temp_dir().join(format!("sixm-legacy-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(dir.join("client.luau"), "print(1)").unwrap();
+        // A small model: everyone gets the same files.
+        std::fs::write(dir.join("models/small.model.json"), data()).unwrap();
+        let m = Manifest { models: vec!["models/small.model.json".into()], client_scripts: vec!["client.luau".into()], ..Default::default() };
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        assert!(super::super::legacy_bundle(&bundle, &m).is_none());
+        // Past 2 MiB of models: older games get the script and no models.
+        let big = format!("{}{}", data(), " ".repeat(2_200_000));
+        assert!(big.len() > 2 * 1024 * 1024);
+        std::fs::write(dir.join("models/small.model.json"), &big).unwrap();
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        let legacy = super::super::legacy_bundle(&bundle, &m).expect("a legacy bundle");
+        assert!(legacy.files.contains_key("client.luau") && !legacy.files.contains_key("models/small.model.json"));
+        assert!(legacy.is_whole() && legacy.hash != bundle.hash && legacy.size() <= larp_net::proto::LEGACY_BUNDLE);
+        assert!(sixm_script::content::declared(&legacy.files).map_or(true, |(maps, models)| maps.is_empty() && models.is_empty()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
