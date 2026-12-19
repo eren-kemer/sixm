@@ -13,7 +13,7 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [ATTRIBUTE](ATTRIBUTE.md) | 18 | 2 | 0 | 0 |
 | [AUDIO](AUDIO.md) | 290 | 56 | 0 | 0 |
 | [BUILTIN](BUILTIN.md) | 3 | 1 | 0 | 0 |
-| [CAMERA](CAMERA.md) | 237 | 63 | 2 | 0 |
+| [CAMERA](CAMERA.md) | 235 | 63 | 2 | 0 |
 | [CLOCK](CLOCK.md) | 65 | 16 | 2 | 0 |
 | [COLLECTABLE](COLLECTABLE.md) | 50 | 8 | 0 | 0 |
 | [DATABINDING](DATABINDING.md) | 80 | 10 | 0 | 0 |
@@ -34,8 +34,8 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [ITEMSETS](ITEMSETS.md) | 35 | 7 | 0 | 0 |
 | [LAW](LAW.md) | 100 | 20 | 2 | 1 |
 | [LOCALIZATION](LOCALIZATION.md) | 1 | 1 | 0 | 0 |
-| [MAP](MAP.md) | 113 | 30 | 0 | 1 |
-| [MISC](MISC.md) | 274 | 67 | 3 | 7 |
+| [MAP](MAP.md) | 113 | 31 | 1 | 1 |
+| [MISC](MISC.md) | 276 | 69 | 5 | 7 |
 | [MOBILE](MOBILE.md) | 20 | 20 | 20 | 0 |
 | [NETWORK](NETWORK.md) | 120 | 37 | 14 | 22 |
 | [OBJECT](OBJECT.md) | 179 | 40 | 2 | 8 |

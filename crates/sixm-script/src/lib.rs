@@ -36,9 +36,11 @@
 
 pub mod content;
 pub mod fivem;
+pub mod model_picture;
 pub mod nui;
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -159,6 +161,10 @@ pub struct Vm {
     commands: Table,
     /// Its timers: id -> { at, every, fn } (at: seconds on its clock).
     timers: Table,
+    /// The live timers by when they are due, so a tick looks only at those
+    /// that are: (the bits of `at`, which order as `at` does since it is
+    /// never negative, id).
+    timers_due: Rc<RefCell<BTreeSet<(u64, i64)>>>,
     /// What it provides to the other resources: name -> function.
     provided: Table,
     /// Where the other resources are found, and who is asking for what.
@@ -175,6 +181,10 @@ pub struct Vm {
     /// Errors from calls the host did not wait on (timers, `emit` inside
     /// scripts), until [`Vm::take_errors`].
     errors: Rc<RefCell<Vec<String>>>,
+    /// Time its scripts have run, all calls together (see [`Vm::busy`]).
+    busy: Cell<Duration>,
+    /// FiveM manifest metadata for cross-resource `GetResourceMetadata`.
+    fivem_meta: RefCell<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
 /// Globals mlua or Luau give that a sandboxed script must not have.
@@ -207,8 +217,21 @@ impl Vm {
         let strict_nui_deadline=Rc::new(Cell::new(false));
         let strict=strict_nui_deadline.clone();
         let per_call = limits.per_call;
+        // Luau asks at every call and loop turn: reading the clock each
+        // time cost more than most scripts' own work, so it is read every
+        // CLOCK_EVERY asks (a few microseconds of script apart).
+        // A limit once seen passed stays passed, for every VM on that same
+        // limit (a callee runs on its caller's), with no clock to read.
+        let asks = Cell::new(0u32);
         lua.set_interrupt(move |_| {
-            if d.get().is_some_and(|at| Instant::now() > at) {
+            let Some(at) = d.get() else { return Ok(VmState::Continue) };
+            let passed = PASSED.with(|p| p.get() == Some(at)) || {
+                let n = asks.get().wrapping_add(1);
+                asks.set(n);
+                n.is_multiple_of(CLOCK_EVERY) && Instant::now() > at
+            };
+            if passed {
+                PASSED.with(|p| p.set(Some(at)));
                 if strict.get() { return Err(mlua::Error::runtime("NUI callback exceeded its time budget")); }
                 // The limit stays passed until the call ends: a script that
                 // catches this error gets no time of its own.
@@ -230,6 +253,7 @@ impl Vm {
             net_handlers: lua.create_table().map_err(err)?,
             commands: lua.create_table().map_err(err)?,
             timers: lua.create_table().map_err(err)?,
+            timers_due: Rc::default(),
             provided: lua.create_table().map_err(err)?,
             calls: Rc::new(RefCell::new(Calls::default())),
             next_timer: Rc::new(Cell::new(1)),
@@ -240,6 +264,8 @@ impl Vm {
             start: Instant::now(),
             log,
             errors: Rc::new(RefCell::new(Vec::new())),
+            busy: Cell::new(Duration::ZERO),
+            fivem_meta: RefCell::default(),
             env,
             lua,
         };
@@ -358,8 +384,9 @@ impl Vm {
         )?;
 
         for (name, repeat) in [("set_timeout", false), ("set_interval", true)] {
-            let (timers, next, live) = (
+            let (timers, due, next, live) = (
                 self.timers.clone(),
+                self.timers_due.clone(),
                 self.next_timer.clone(),
                 self.live_timers.clone(),
             );
@@ -375,20 +402,25 @@ impl Vm {
                     next.set(id + 1);
                     let secs = (ms / 1000.0).max(0.0);
                     let t = lua.create_table()?;
-                    t.raw_set("at", Self::now(start) + secs)?;
+                    let at = Self::now(start) + secs;
+                    t.raw_set("at", at)?;
                     t.raw_set("every", if repeat { secs.max(0.001) } else { 0.0 })?;
                     t.raw_set("fn", f)?;
                     timers.raw_set(id, t)?;
+                    due.borrow_mut().insert((at.to_bits(), id));
                     live.set(live.get() + 1);
                     Ok(id)
                 })?,
             )?;
         }
-        let (timers, live) = (self.timers.clone(), self.live_timers.clone());
+        let (timers, due, live) = (self.timers.clone(), self.timers_due.clone(), self.live_timers.clone());
         self.env.raw_set(
             "clear_timer",
             lua.create_function(move |_, id: i64| {
-                if !matches!(timers.raw_get::<Value>(id)?, Value::Nil) {
+                if let Value::Table(t) = timers.raw_get::<Value>(id)? {
+                    if let Ok(at) = t.raw_get::<f64>("at") {
+                        due.borrow_mut().remove(&(at.to_bits(), id));
+                    }
                     timers.raw_set(id, Value::Nil)?;
                     live.set(live.get() - 1);
                 }
@@ -440,14 +472,14 @@ impl Vm {
                 provided.raw_set(name, f)
             })?,
         )?;
-        let (calls, deadline) = (self.calls.clone(), self.deadline.clone());
+        let (calls, deadline, caller) = (self.calls.clone(), self.deadline.clone(), self.name.clone());
         self.env.raw_set(
             "call",
             lua.create_function(
                 move |lua, (resource, name, args): (String, String, Variadic<Value>)| {
                     let hub = calls.borrow().clone();
                     Ok(
-                        match hub.call(lua, deadline.get(), &resource, &name, args) {
+                        match hub.call(lua, deadline.get(), &caller, &resource, &name, args) {
                             Ok(results) => results,
                             // Not an error in the caller: it asks what it has no say over.
                             Err(why) => MultiValue::from_iter([
@@ -534,12 +566,14 @@ impl Vm {
     pub fn guarded<R>(&self, f: impl FnOnce() -> mlua::Result<R>) -> Result<R, String> {
         // Nested calls (an event fired from a script) keep the outer limit.
         let outer = self.deadline.get();
-        if outer.is_none() {
-            self.deadline.set(Some(Instant::now() + self.limits.per_call));
+        let started = outer.is_none().then(Instant::now);
+        if let Some(at) = started {
+            self.deadline.set(Some(at + self.limits.per_call));
         }
         let r = f();
-        if outer.is_none() {
+        if let Some(at) = started {
             self.deadline.set(None);
+            self.busy.set(self.busy.get() + at.elapsed());
         }
         r.map_err(err)
     }
@@ -745,18 +779,26 @@ impl Vm {
     /// calls the host did not wait on.
     pub fn tick(&self) -> Vec<String> {
         let now = Self::now(self.start);
-        let mut due: Vec<(i64, Table)> = Vec::new();
-        for (id, t) in self.timers.clone().pairs::<i64, Table>().flatten() {
-            if t.raw_get::<f64>("at").unwrap_or(f64::MAX) <= now {
-                due.push((id, t));
-            }
-        }
+        // Those due now, taken off the index before any runs: one a call
+        // sets for now waits for the next tick, as ever.
+        let ready: Vec<i64> = {
+            let mut index = self.timers_due.borrow_mut();
+            let later = index.split_off(&(now.to_bits(), i64::MAX));
+            std::mem::replace(&mut *index, later).into_iter().map(|(_, id)| id).collect()
+        };
+        let mut due: Vec<(i64, Table)> =
+            ready.into_iter().filter_map(|id| self.timers.raw_get::<Option<Table>>(id).ok().flatten().map(|t| (id, t))).collect();
         due.sort_by_key(|(id, _)| *id);
         let mut errors = self.take_errors();
         for (id, t) in due {
             let every: f64 = t.raw_get("every").unwrap_or(0.0);
             if every > 0.0 {
                 let _ = t.raw_set("at", now + every);
+                // Back on the index only while it is still set: one an
+                // earlier call cleared runs this once more, and no more.
+                if !matches!(self.timers.raw_get::<Value>(id), Ok(Value::Nil)) {
+                    self.timers_due.borrow_mut().insert(((now + every).to_bits(), id));
+                }
             } else {
                 // One an earlier timer's call cleared meanwhile still runs, as ever; it is not counted twice.
                 if !matches!(self.timers.raw_get::<Value>(id), Ok(Value::Nil)) {
@@ -778,6 +820,14 @@ impl Vm {
     }
 
     /// Bytes its scripts hold now.
+    /// How long its scripts have run since it was made: every call the
+    /// host made into it (events, timers, commands, loads), with what they
+    /// called in other resources. A call made from inside another (an
+    /// event a script fires) counts once, in the outer one.
+    pub fn busy(&self) -> Duration {
+        self.busy.get()
+    }
+
     pub fn memory(&self) -> usize {
         self.lua.used_memory()
     }
@@ -835,6 +885,8 @@ struct CallsState {
     running: RefCell<std::collections::BTreeMap<String, std::rc::Weak<Vm>>>,
     /// Calls between resources now waiting for their answer.
     depth: Cell<u32>,
+    /// Active cross-resource `(caller, callee, callee_thread)` stack for `GetInvokingResource()`.
+    invokers: RefCell<Vec<(String, String, usize)>>,
 }
 
 /// One call's place in [`CallsState::depth`], given back however it ends.
@@ -843,6 +895,14 @@ struct InCall<'a>(&'a Cell<u32>);
 impl Drop for InCall<'_> {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+struct InInvoker<'a>(&'a RefCell<Vec<(String, String, usize)>>);
+
+impl Drop for InInvoker<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().pop();
     }
 }
 
@@ -860,6 +920,63 @@ impl Calls {
         self.0.running.borrow_mut().remove(name);
     }
 
+    /// Whether `name` is currently running on this side.
+    pub fn has(&self, name: &str) -> bool {
+        self.upgrade(name).is_some()
+    }
+
+    /// The resource currently calling into `callee` on `thread` via an export,
+    /// and the current cross-resource call stack depth.
+    pub fn invoker_for(&self, callee: &str, thread: usize) -> (Option<String>, u32) {
+        let stack = self.0.invokers.borrow();
+        let caller = stack
+            .last()
+            .filter(|(_, target, target_thread)| target == callee && *target_thread == thread)
+            .map(|(from, _, _)| from.clone());
+        (caller, stack.len() as u32)
+    }
+    /// Number of running resources on this side.
+    pub fn count(&self) -> usize {
+        self.0
+            .running
+            .borrow()
+            .values()
+            .filter(|vm| vm.upgrade().is_some())
+            .count()
+    }
+
+    /// The `index`th (0-based) running resource name on this side, in name order.
+    pub fn by_index(&self, index: usize) -> Option<String> {
+        self.0
+            .running
+            .borrow()
+            .iter()
+            .filter(|(_, vm)| vm.upgrade().is_some())
+            .nth(index)
+            .map(|(name, _)| name.clone())
+    }
+
+    fn upgrade(&self, resource: &str) -> Option<Rc<Vm>> {
+        self.0
+            .running
+            .borrow()
+            .get(resource)
+            .and_then(std::rc::Weak::upgrade)
+    }
+
+    /// Reads manifest metadata `key` at 0-based `index` from a running resource.
+    pub fn metadata(&self, resource: &str, key: &str, index: usize) -> Option<String> {
+        let vm = self.upgrade(resource)?;
+        vm.fivem_meta.borrow().get(key).and_then(|list| list.get(index)).cloned()
+    }
+
+    /// Number of manifest metadata entries under `key` on a running resource.
+    pub fn metadata_count(&self, resource: &str, key: &str) -> usize {
+        let Some(vm) = self.upgrade(resource) else {
+            return 0;
+        };
+        vm.fivem_meta.borrow().get(key).map_or(0, Vec::len)
+    }
     /// `resource`'s function `name` called with `args` (the values of the
     /// caller's `lua`), for a caller whose time ends at `until`. The values
     /// cross as JSON. The answer, or why not.
@@ -867,6 +984,7 @@ impl Calls {
         &self,
         lua: &Lua,
         until: Option<Instant>,
+        caller: &str,
         resource: &str,
         name: &str,
         args: Variadic<Value>,
@@ -891,6 +1009,12 @@ impl Calls {
         }
         depth.set(depth.get() + 1);
         let _in_call = InCall(depth);
+        let callee_thread = callee.lua.current_thread().to_pointer() as usize;
+        self.0
+            .invokers
+            .borrow_mut()
+            .push((caller.to_owned(), resource.to_owned(), callee_thread));
+        let _in_invoker = InInvoker(&self.0.invokers);
         let results = callee.call_provided(name, &args, until)?;
         let mut out = MultiValue::new();
         for r in &results {
@@ -989,6 +1113,54 @@ const MOST_DEPTH: usize = 32;
 /// How many values it may hold, each written out wherever it is shared (so a flat list of about a million
 /// numbers, more JSON than a message carries anyway).
 const MOST_TO_JSON: usize = 1 << 20;
+
+thread_local! {
+    /// The last time limit seen passed on this thread.
+    static PASSED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// How many of Luau's interrupt asks (calls and loop turns) pass between
+/// two looks at the clock for the time limit.
+const CLOCK_EVERY: u32 = 64;
+
+/// A resource's script time per second of real time, over the last
+/// [`Load::WINDOW`]: what its scripts cost the thread they run on.
+#[derive(Debug, Clone, Copy)]
+pub struct Load {
+    at: Instant,
+    busy: Duration,
+    per_second: Option<Duration>,
+}
+
+impl Load {
+    /// How often the figure is taken.
+    pub const WINDOW: Duration = Duration::from_secs(2);
+
+    pub fn new(vm: &Vm) -> Self {
+        Load { at: Instant::now(), busy: vm.busy(), per_second: None }
+    }
+
+    /// Takes the figure again once a window has passed since the last.
+    pub fn sample(&mut self, vm: &Vm) {
+        self.sample_at(vm.busy(), Instant::now());
+    }
+
+    fn sample_at(&mut self, busy: Duration, now: Instant) {
+        let span = now.saturating_duration_since(self.at);
+        if span < Self::WINDOW {
+            return;
+        }
+        let used = busy.saturating_sub(self.busy);
+        self.per_second = Some(used.mul_f64(1.0 / span.as_secs_f64()));
+        self.at = now;
+        self.busy = busy;
+    }
+
+    /// Script time per second over the last window, once one has passed.
+    pub fn per_second(&self) -> Option<Duration> {
+        self.per_second
+    }
+}
 
 /// How many timers a script may have at once. Each is a table and a function
 /// that live until they run or are cleared, and nothing bounded them: a loop

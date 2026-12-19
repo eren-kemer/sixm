@@ -4,9 +4,20 @@
 mod commands;
 mod fit;
 mod bounds;
+mod collision;
 mod format;
 mod grow;
 mod hook;
+mod keys;
+mod key_budget;
+mod key_stage;
+mod pictures;
+pub(crate) mod script_tracker;
+
+pub(crate) fn keyed_model_support() -> bool {
+    keys::supported()
+}
+mod slots;
 mod swaps;
 mod watch;
 
@@ -19,6 +30,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::*},
     },
+    time::{Duration, Instant},
 };
 use swaps::Swaps;
 use watch::Watch;
@@ -140,9 +152,21 @@ fn load(dir: &Path, mut add: impl FnMut(&format::Part, Stock) -> Result<(), Stri
 trait Live: hook::Find {
     fn disable(&self);
     fn status(&self) -> String;
-    /// Grown shapes whose boxes the game must hold ([`bounds`]).
+    /// Stock replacements' grown shapes, whose boxes the game must hold ([`bounds`]).
     fn shapes(&self) -> Vec<bounds::Shape> {
         Vec::new()
+    }
+    /// The digests of keyed model `key`'s parts ([`grow::digest`]).
+    fn keyed_digests(&self, _key: u64) -> Vec<u64> {
+        Vec::new()
+    }
+    /// Keyed parts' grown shapes seen loading (`key`, or every key): (key, digest, shape).
+    fn keyed_grown(&self, _key: Option<u64>) -> Vec<(u64, u64, bounds::Shape)> {
+        Vec::new()
+    }
+    /// Keyed model `key`'s parts still to come: unrouted, and the digests not seen yet.
+    fn keyed_waiting(&self, _key: u64) -> (usize, Vec<u64>) {
+        (0, Vec::new())
     }
 }
 impl Live for Swaps {
@@ -163,6 +187,83 @@ impl Live for swaps::Lazy {
     fn shapes(&self) -> Vec<bounds::Shape> {
         swaps::Lazy::shapes(self)
     }
+    fn keyed_digests(&self, key: u64) -> Vec<u64> {
+        swaps::Lazy::keyed_digests(self, key)
+    }
+    fn keyed_waiting(&self, key: u64) -> (usize, Vec<u64>) {
+        swaps::Lazy::keyed_waiting(self, key)
+    }
+    fn keyed_grown(&self, key: Option<u64>) -> Vec<(u64, u64, bounds::Shape)> {
+        swaps::Lazy::keyed_grown(self, key)
+    }
+}
+
+/// Keyed parts' grown shapes, by key: (the part's digest, its shape). A finder sees a model's
+/// blocks only when the game loads them, and a keyed model's slot stays loaded past a stop of its
+/// resource: a restart's new finder never sees it load, so without these its map objects would
+/// wait for a shape forever. Kept past every finder (a stop, a mode switch); a part is known
+/// again by its digest only, so a changed file never takes an old shape, and [`bounds::fit`]
+/// still finds each one in the loaded model before it counts.
+type Kept = std::collections::BTreeMap<u64, Vec<(u64, bounds::Shape)>>;
+static KEPT: Mutex<Kept> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Keeps `grown` (key, digest, shape): a newer shape of a part replaces its older one.
+fn keep(kept: &mut Kept, grown: Vec<(u64, u64, bounds::Shape)>) {
+    for (key, digest, shape) in grown {
+        let row = kept.entry(key).or_default();
+        match row.iter_mut().find(|(d, _)| *d == digest) {
+            Some(at) => at.1 = shape,
+            None => row.push((digest, shape)),
+        }
+    }
+}
+
+/// `key`'s shapes for its parts now (`digests`): those just seen (`fresh`, kept from now on),
+/// else those kept for the same part. Shapes of parts it no longer has go.
+fn kept_shapes(kept: &mut Kept, key: u64, digests: &[u64], fresh: Vec<(u64, bounds::Shape)>) -> Vec<bounds::Shape> {
+    kept_shapes_if(kept, key, digests, fresh, true)
+}
+
+/// [`kept_shapes`]; `forget`: whether the shapes of parts not in `digests` go. Only a finder that
+/// knows all of `key`'s parts may say which ones it no longer has: a finder without the key (another
+/// pack's, while this one is stopped) or one whose parts aren't routed yet lists none or only some.
+fn kept_shapes_if(kept: &mut Kept, key: u64, digests: &[u64], fresh: Vec<(u64, bounds::Shape)>, forget: bool)
+    -> Vec<bounds::Shape> {
+    keep(kept, fresh.into_iter().map(|(d, s)| (key, d, s)).collect());
+    let Some(row) = kept.get_mut(&key) else { return Vec::new() };
+    if forget {
+        row.retain(|(d, _)| digests.contains(d));
+    }
+    let shapes = row.iter().filter(|(d, _)| digests.contains(d)).map(|(_, s)| s.clone()).collect();
+    if row.is_empty() {
+        kept.remove(&key);
+    }
+    shapes
+}
+
+/// What model `key`'s boxes must hold ([`bounds::Wanted`]): a stock model, the stock swaps'
+/// shapes; a keyed one, its parts' shapes seen loading or kept from an earlier finder
+/// ([`kept_shapes`]), and how many of its parts are still to come (not routed yet, or not seen
+/// loading with no shape kept for them).
+fn wanted(a: &dyn Live, key: u64) -> bounds::Wanted {
+    wanted_in(&mut KEPT.lock().unwrap_or_else(|e| e.into_inner()), a, key)
+}
+
+/// [`wanted`] with these kept shapes. Asked for every placed model every sweep, whatever finder is
+/// on: kept shapes go only when a finder holding every part of the key, all routed, no longer has
+/// them. A restart's stop leaves another finder on (or one not routed yet) for a while, and the
+/// sweep asking then must not drop what the next start needs (it never sees the model load).
+fn wanted_in(kept: &mut Kept, a: &dyn Live, key: u64) -> bounds::Wanted {
+    if !is_keyed(key) {
+        return bounds::Wanted { shapes: a.shapes(), pending: 0 };
+    }
+    let fresh = a.keyed_grown(Some(key)).into_iter().map(|(_, d, s)| (d, s)).collect();
+    let digests = a.keyed_digests(key);
+    let (unrouted, waiting) = a.keyed_waiting(key);
+    let shapes = kept_shapes_if(kept, key, &digests, fresh, unrouted == 0 && !digests.is_empty());
+    let known = |d: &u64| kept.get(&key).is_some_and(|row| row.iter().any(|(k, _)| k == d));
+    let pending = unrouted + waiting.iter().filter(|d| !known(d)).count();
+    bounds::Wanted { shapes, pending }
 }
 
 struct State {
@@ -172,9 +273,13 @@ struct State {
     /// Whether `active` holds the server's models rather than the player's own.
     from_server: bool,
     /// The models each running resource of the server sent, checked, with their plans.
-    served: Vec<(String, Vec<Served>)>,
+    served: key_stage::Sources,
+    registration: key_stage::Progress,
+    reading: std::collections::BTreeMap<String, u64>,
+    declared_keys: std::collections::BTreeMap<String, key_stage::KeySet>,
     /// The player's switch for the server's models (`models server off`).
     server_off: bool,
+    picture_routes: Option<Arc<Vec<pictures::Route>>>,
     /// The loader wouldn't take the server's models (the hook isn't in): not tried again every
     /// tick, only once something changes (a resource starts or stops, `models server on`).
     stuck: bool,
@@ -186,14 +291,20 @@ static STATE: Mutex<State> = Mutex::new(State {
     from_server: false,
     served: Vec::new(),
     server_off: false,
+    picture_routes: None,
+    registration: key_stage::Progress::new(),
+    reading: std::collections::BTreeMap::new(),
+    declared_keys: std::collections::BTreeMap::new(),
     stuck: false,
 });
 /// A part the server sent, its stock part, and its plan (made off the game's thread).
-type Served = (format::Part, Stock, Result<grow::Plan, &'static str>);
+type Served = (format::Part, Stock, Result<grow::Plan, &'static str>, Option<Own>, Option<Arc<pictures::Source>>);
+/// A model under a key of its own ([`keys`]): (key, template key).
+type Own = (u64, u64);
 
 /// Resources' models read and planned by a worker, for the tick to take up: owner, the ask's
 /// number, the parts, what to log.
-type Ready = (String, u64, Vec<Served>, Vec<String>);
+type Ready = (String, u64, Vec<Served>, Vec<String>, key_stage::KeySet);
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
 /// The latest start per running resource, and whether its models were taken: a worker's result
 /// for an older one is dropped. A stop or leaving the server takes the entry out.
@@ -290,7 +401,7 @@ fn local_work() {
             if !live() {
                 return Err("no longer wanted".into());
             }
-            parts.push((p.clone(), st, grow::plan(p)));
+            parts.push((p.clone(), st, grow::plan(p), None, None));
             Ok(())
         });
         if live() {
@@ -315,8 +426,8 @@ fn take_local(m: &larp_mod_api::Mod, s: &mut State) {
         return m.log("models: yours were read, but the server's models, a watch or leaving free roam came first; models on again");
     }
     let mut lazy = swaps::Lazy::default();
-    for (p, st, plan) in &parts {
-        if let Err(e) = lazy.add_planned(p, *st, plan.clone()) {
+    for (p, st, plan, _, _) in &parts {
+        if let Err(e) = lazy.add_planned(p, *st, plan.clone(), None) {
             return m.log(&format!("models: yours can't be used: {e}"));
         }
     }
@@ -362,26 +473,96 @@ fn current(owner: &str, n: u64) -> bool {
 /// What a resource's model files come to: parts with their plans, and what to log. None once
 /// `live` says the work is no longer wanted (asked before each file and each part).
 fn read_served(owner: &str, files: &[(String, String)], live: &dyn Fn() -> bool) -> Option<(Vec<Served>, Vec<String>)> {
+    use sixm_script::model_picture as pic;
     let (mut parts, mut said) = (Vec::new(), Vec::new());
+    let mut pictures = std::collections::BTreeMap::new();
+    let cap = sixm_script::content::MAX_MODEL_PARTS;
+    let sidecars: std::collections::BTreeMap<_, _> = files.iter()
+        .filter(|(p, _)| p.starts_with(pic::SIDECAR_PREFIX))
+        .map(|(p, text)| (p.as_str(), text.as_str())).collect();
     for (path, text) in files {
+        if path.starts_with(pic::SIDECAR_PREFIX) { continue; }
         if !live() {
             return None;
         }
         match sent(text) {
-            Ok(p) if parts.len() + p.len() <= MAX_PARTS => {
+            Ok((mut p, own)) if parts.len() + p.len() <= cap => {
+                let sidecar = pic::sidecar_for(path);
+                let picture = if let Some(&meta) = sidecars.get(sidecar.as_str()) {
+                    match picture_parts(&p, own, meta, &mut pictures) {
+                        Ok((grown, source)) => { p = grown; Some(source) }
+                        Err(e) => {
+                            said.push(format!("models: [{owner}] {path}: picture refused ({e}); keeping untextured geometry"));
+                            None
+                        }
+                    }
+                } else { None };
                 for (part, stock) in p {
                     if !live() {
                         return None;
                     }
                     let plan = grow::plan(&part);
-                    parts.push((part, stock, plan));
+                    parts.push((part, stock, plan, own, picture.clone()));
                 }
             }
-            Ok(_) => said.push(format!("models: [{owner}] {path}: more than {MAX_PARTS} parts in all, left out")),
+            Ok(_) => said.push(format!("models: [{owner}] {path}: more than {cap} parts in all, left out")),
             Err(e) => said.push(format!("models: [{owner}] {path}: {e}")),
         }
     }
     Some((parts, said))
+}
+
+type ShapedParts = Vec<(format::Part, Stock)>;
+
+fn picture_parts(
+    original: &[(format::Part, Stock)], own: Option<Own>, meta: &str,
+    cache: &mut std::collections::BTreeMap<String, Arc<pictures::Source>>,
+) -> Result<(ShapedParts, Arc<pictures::Source>), String> {
+    use sixm_script::model_picture as pic;
+    use base64::Engine as _;
+    let (key, _) = own.ok_or("a picture needs a model key of its own")?;
+    if meta.len() > pic::MAX_SIDECAR_BYTES { return Err("picture sidecar exceeds its limit".into()); }
+    let data: pic::Sidecar = serde_json::from_str(meta).map_err(|e| e.to_string())?;
+    if key != data.key || data.uv.is_empty() || data.uv.len() > original.len() {
+        return Err("picture sidecar isn't for this model".into());
+    }
+    let mut parts = original.to_vec();
+    let mut seen = std::collections::BTreeSet::new();
+    for uv in data.uv {
+        if !seen.insert((uv.part,uv.lod)) { return Err("UV part listed twice".into()); }
+        let (part, _) = parts.iter_mut().find(|(p, _)| p.target.part == uv.part && p.target.lod == uv.lod)
+            .ok_or("UV names an unknown part")?;
+        if part.corners.len() != uv.uv.len() { return Err("UV count does not match the model".into()); }
+        let vertices: Vec<_> = part.corners.iter().zip(uv.uv).map(|(c, uv)| {
+            let [x,y,z] = c.position;
+            let [nx,ny,nz] = c.normal;
+            [x,y,z,nx,ny,nz,uv[0],uv[1]]
+        }).collect();
+        let (corners, faces) = pic::split(&vertices, &part.triangles)?;
+        part.corners = corners.into_iter().map(|[x,y,z,nx,ny,nz,u,v]| {
+            format::Corner { position: [x,y,z], normal: [nx,ny,nz], rgba: [255;4], uv: Some([u,v]) }
+        }).collect();
+        part.triangles = faces;
+        // Cluster and padded-corner limits also apply after the seam split.
+        grow::plan(part)?;
+    }
+    // Only the donor's blank padding parts may omit UV.
+    if parts.iter().any(|(p, _)| !seen.contains(&(p.target.part,p.target.lod))
+        && p.corners.iter().any(|c| c.position != [0.; 3])) {
+        return Err("UVs are missing on a nonblank part".into());
+    }
+    if data.png.len() > pic::MAX_PNG_BYTES.div_ceil(3)*4 { return Err("encoded PNG over the limit".into()); }
+    let png = base64::engine::general_purpose::STANDARD.decode(data.png).map_err(|e| e.to_string())?;
+    let digest = larp_net::update::sha256_hex(&png);
+    let source = match cache.get(&digest) {
+        Some(a) => a.clone(),
+        None => {
+            let a = Arc::new(pictures::Source::decode(digest.clone(), &png)?);
+            cache.insert(digest,a.clone());
+            a
+        }
+    };
+    Ok((parts,source))
 }
 
 /// The worker: takes the waiting jobs one by one, skipping any a newer ask replaced, and ends
@@ -402,7 +583,8 @@ fn work() {
         if UNLOADING.load(Acquire) {
             return;
         }
-        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, parts, said));
+        let keys = parts.iter().filter_map(|row| row.3.map(|(key, _)| key)).collect();
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, parts, said, keys));
         result_ready();
     }
 }
@@ -410,24 +592,29 @@ fn work() {
 /// Puts a resource's models in `served`, in name order: when two resources change the same stock
 /// part, the one first by name has it, in every game alike, whatever order they started or were
 /// read in.
-fn place(served: &mut Vec<(String, Vec<Served>)>, owner: String, parts: Vec<Served>) {
+fn place(served: &mut key_stage::Sources, owner: String, parts: Vec<Served>) {
     served.retain(|(o, _)| *o != owner);
     if !parts.is_empty() {
         let at = served.partition_point(|(o, _)| *o < owner);
-        served.insert(at, (owner, parts));
+        served.insert(at, (owner, Arc::new(parts)));
     }
 }
 
 /// The tick takes up what the workers read.
 fn take_ready(m: &larp_mod_api::Mod, s: &mut State) {
     let ready = std::mem::take(&mut *READY.lock().unwrap_or_else(|e| e.into_inner()));
-    for (owner, n, parts, said) in ready {
+    for (owner, n, parts, said, keys) in ready {
         if !current(&owner, n) {
             continue;
         }
-        for l in said {
+        s.reading.remove(&owner);
+        s.declared_keys.remove(&owner);
+        if !keys.is_empty() { s.declared_keys.insert(owner.clone(), keys); }
+        let omitted = said.len().saturating_sub(16);
+        for l in said.into_iter().take(16) {
             m.log(&l);
         }
+        if omitted != 0 { m.log(&format!("models: [{owner}] {omitted} more validation messages suppressed")); }
         let had = s.served.iter().any(|(o, _)| *o == owner);
         if parts.is_empty() && !had {
             continue;
@@ -472,6 +659,8 @@ fn off(s: &mut State) -> Result<(), String> {
     if let Some(a) = &s.active {
         a.disable();
         hook::set(None)?;
+        // What it grew stays known: its models stay loaded past it.
+        keep(&mut KEPT.lock().unwrap_or_else(|e| e.into_inner()), a.keyed_grown(None));
         s.active = None
     }
     if s.observing {
@@ -480,11 +669,15 @@ fn off(s: &mut State) -> Result<(), String> {
     }
     s.capture = None;
     s.from_server = false;
+    s.picture_routes = None;
+    s.registration.cancel();
     BUSY.store(!s.served.is_empty(), Release);
     Ok(())
 }
 pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, String> {
     let cmd = commands::parse(line)?;
+    // Placement takes its lock before consulting the model state, never the reverse.
+    let map_status = matches!(&cmd, Command::Status).then(crate::map_objects::headroom_status);
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if UNLOADING.load(Acquire) {
         return Err("unloading".into());
@@ -492,16 +685,23 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     match cmd {
         Command::Status => {
             return Ok(format!(
-                "models {} watch={} {:?} {}{}",
+                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}{}{}{}{}",
                 match (&s.active, s.from_server) {
                     (Some(_), true) => "on (the server's)",
                     (Some(_), false) => "on (yours)",
                     _ => "off",
                 },
                 s.observing,
+                if collision::ON.load(Relaxed) { "on" } else { "off" },
+                collision::count(),
                 hook::counts(),
+                slots::placed(),
                 s.active.as_ref().map(|x| x.status()).unwrap_or_default(),
-                served(&s)
+                served(&s),
+                s.registration.status(),
+                pictures::status(),
+                left_status(),
+                map_status.as_deref().unwrap_or_default()
             ));
         }
         Command::Enable(false) => {
@@ -509,7 +709,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             LOCAL_WANTED.store(0, Release);
             // The server's models in use: off means the server's too, or the tick would bring them
             // straight back.
-            let server = s.from_server;
+            let server = s.from_server || s.registration.pending();
             off(&mut s)?;
             if server {
                 s.server_off = true;
@@ -518,6 +718,28 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             return Ok("off for future loads".into());
         }
         Command::Find(_) => return Err("no proven name mapping; use models watch".into()),
+        Command::Registered => {
+            let base = crate::pool::title_at_hand().ok_or("the game isn't found")?;
+            let all = slots::registered(base);
+            let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("no LOCALAPPDATA")?)
+                .join("larp/mods-data/sixm/models");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let path = dir.join("registered.txt");
+            let text: String = all.iter().map(|(k, kind, slot)| format!("{k:016x} {kind} {slot}\n")).collect();
+            std::fs::write(&path, text).map_err(|e| e.to_string())?;
+            return Ok(format!("{} models with a shape slot written to models/registered.txt", all.len()));
+        }
+        Command::Keys => return Ok(keys::report()),
+        Command::Slot(key) => {
+            let base = crate::pool::title_at_hand().ok_or("the game isn't found")?;
+            return slots::slot_of(base, key)
+                .map(|(kind, slot)| format!("model {key:#018x}: store kind {kind}, slot {slot}"))
+                .ok_or_else(|| format!("model {key:#018x}: not in the model store"));
+        }
+        Command::Collision(on) => {
+            collision::ON.store(on, Release);
+            return Ok(format!("collision from shapes {} for models not done yet", if on { "on" } else { "off" }));
+        }
         Command::Grow(on) => {
             hook::GROW_ON.store(on, Release);
             return Ok(format!(
@@ -529,12 +751,10 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
         Command::Server(on) => {
             s.server_off = !on;
             s.stuck = false;
-            if !on && s.from_server {
+            if !on && (s.from_server || s.registration.pending()) {
                 off(&mut s)?;
             }
-            if !refresh(m, &mut s) {
-                DIRTY.store(true, Release);
-            }
+            DIRTY.store(true, Release);
             BUSY.store(true, Release);
             return Ok(format!("server models {}", if on { "on" } else { "off for future loads" }));
         }
@@ -543,7 +763,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     if !allowed(m) {
         return Err("free roam only".into());
     }
-    if s.from_server {
+    if s.from_server || s.registration.pending() {
         return Err("the server's models are in use: models server off first".into());
     }
     if s.active.is_some() || s.observing {
@@ -615,14 +835,16 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
         s.stuck = false;
     }
     let dirty = DIRTY.swap(false, AcqRel);
-    if (dirty || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off && !s.stuck))
-        && !refresh(m, &mut s)
-    {
-        // The old models are still in: take them out on a later tick.
+    let in_mode = allowed(m);
+    let needs = in_mode && s.active.is_none() && !s.registration.pending() && !s.observing
+        && !s.served.is_empty() && !s.server_off && !s.stuck;
+    let ready = !(dirty || needs) || refresh(m, &mut s);
+    if !ready {
+        // Do not run stale queued registrations while old callbacks drain.
         DIRTY.store(true, Release);
     }
-    if !allowed(m) {
-        if s.active.is_some() && off(&mut s).is_err() {
+    if !in_mode {
+        if (s.active.is_some() || s.registration.pending()) && off(&mut s).is_err() {
             m.log("models: stop pending")
         }
     } else if s.observing && s.capture.as_ref().is_some_and(|w| w.expired()) {
@@ -649,43 +871,753 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
             }
         }
     }
-    if allowed(m) && let Some(a) = s.active.clone() {
+    if in_mode && ready && !s.server_off && !UNLOADING.load(Acquire) {
+        crate::low_fps::span("own_models/key_stage", || key_stage::advance(m, &mut s));
+    }
+    if in_mode && ready && !UNLOADING.load(Acquire) && let Some(a) = s.active.clone() {
+        let routes = s.picture_routes.clone();
         drop(s);
-        fit_bounds(m, a.as_ref());
+        crate::low_fps::span("own_models/fit_bounds", || fit_bounds(m, &a));
+        if let Some(routes) = routes {
+            crate::low_fps::span("own_models/pictures", || pictures::tick(&routes));
+        }
     }
 }
 
-/// Every half second: the boxes of models placed by map files grown around their grown parts
-/// ([`bounds`]), for objects the game makes itself. Map objects fit their model right before
-/// they are made ([`fit_model`]): an object keeps the box it was made with.
-fn fit_bounds(m: &larp_mod_api::Mod, a: &dyn Live) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
+/// Budget the background sweep. The placement path has its own existing per-look admission cap
+/// and uses the same per-drawable cache, but only its complete fits ([`FitUse::Place`]). Both
+/// stop a fit's walk at their deadline ([`FIT_SLICE`]); the next call goes on where it stopped.
+const FIT_PROBES: usize = 24;
+const FIT_WRITES: usize = 2;
+const FIT_SLICE: std::time::Duration = std::time::Duration::from_micros(850);
+const FIT_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a region found writable stands for writes of a fit without being asked again.
+const REGIONS_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct Memo<T> {
+    binding: T,
+    shapes: Vec<usize>,
+    result: Arc<bounds::Fitted>,
+    retry_at: Option<Instant>,
+    /// A walk stopped at its deadline: gone on with by the next fit of the same drawable and shapes.
+    paused: Option<Box<bounds::Progress>>,
+}
+impl<T: PartialEq> Memo<T> {
+    /// Made for this drawable and this set of shapes.
+    fn same(&self, binding: &T, shapes: &[usize]) -> bool {
+        self.binding == *binding && self.shapes == shapes
     }
-    let shapes = a.shapes();
-    let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() else { return };
-    for key in crate::map_objects::models() {
-        let f = bounds::fit(base, key, &shapes);
-        if f.info_grew || f.drawable_grew || f.buffer_grew {
+    /// Whether it may stand for a fresh fit for this use.
+    fn reusable(&self, use_: FitUse, now: Instant) -> bool {
+        self.paused.is_none()
+            && (settled(&self.result) || (use_ == FitUse::Sweep && self.retry_at.is_some_and(|at| now < at)))
+    }
+}
+
+/// A fit that stands for later ones: complete, and every box it needed grown is grown (none left
+/// as it was because the model was in the world).
+fn settled(f: &bounds::Fitted) -> bool {
+    f.complete && f.unwritten == 0
+}
+
+/// Who asks for a fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FitUse {
+    /// The background sweep: a partial fit is not tried again before its retry time.
+    Sweep,
+    /// Right before a map object is made: a partial fit never stands for a fresh one (a part
+    /// still streaming in when it was made may be in now), and a complete one only while the
+    /// model's boxes still hold it.
+    Place,
+}
+
+/// What [`memo_fit`] gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Got {
+    /// The memo, as it stands.
+    Kept,
+    /// A walk to its end, now.
+    Fitted,
+    /// A walk stopped at its deadline: partial, gone on with next time.
+    Paused,
+}
+
+/// The memo of `key` for this `use_`, or a fit, which is remembered: a complete one for both
+/// uses, a partial one only to keep the sweep off it until its retry time, a paused one to go on
+/// from. `holds` checks a complete memo against the game's boxes before it is reused.
+#[allow(clippy::too_many_arguments)]
+fn memo_fit<T: Copy + PartialEq>(
+    entries: &mut std::collections::HashMap<u64, Memo<T>>, key: u64, binding: Option<T>, shapes: Vec<usize>,
+    now: Instant, use_: FitUse, holds: impl FnOnce(&bounds::Fitted) -> bool,
+    fit: impl FnOnce(T, Option<Box<bounds::Progress>>) -> bounds::Fit,
+) -> Option<(Arc<bounds::Fitted>, Got)> {
+    let Some(binding) = binding.filter(|_| !shapes.is_empty()) else {
+        // An observed unload must invalidate even if the next load reuses the address.
+        entries.remove(&key);
+        return None;
+    };
+    let mut from = None;
+    if let Some(e) = entries.get_mut(&key).filter(|e| e.same(&binding, &shapes)) {
+        if e.reusable(use_, now) && (!settled(&e.result) || holds(&e.result)) {
+            return Some((e.result.clone(), Got::Kept));
+        }
+        from = e.paused.take();
+    }
+    let (result, paused, got) = match fit(binding, from) {
+        bounds::Fit::Done(f) => (f, None, Got::Fitted),
+        bounds::Fit::Paused(p) => (p.found(), Some(p), Got::Paused),
+    };
+    let result = Arc::new(result);
+    let retry_at = (!settled(&result) && paused.is_none()).then_some(now + FIT_RECHECK);
+    entries.insert(key, Memo { binding, shapes, result: result.clone(), retry_at, paused });
+    Some((result, got))
+}
+
+#[derive(Default)]
+struct FitCache {
+    source: Option<std::sync::Weak<dyn Live>>,
+    keys: Option<Arc<[u64]>>,
+    cursor: usize,
+    next_pass: Option<Instant>,
+    /// A model whose walk stopped at the last deadline: the next slice goes on with it first.
+    again: Option<u64>,
+    entries: std::collections::HashMap<u64, Memo<bounds::Binding>>,
+    /// Regions found writable for fits, asked again after [`REGIONS_FOR`] or any failed check:
+    /// a model's boxes sit in a few heap regions, so a walk asks about each once, not each box.
+    regions: key_budget::Regions,
+    regions_since: Option<Instant>,
+}
+
+impl FitCache {
+    fn plan(&mut self, source: &Arc<dyn Live>) {
+        if !self.source.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|old| Arc::ptr_eq(&old, source)) {
+            *self = Self { source: Some(Arc::downgrade(source)), ..Self::default() };
+        }
+    }
+
+    fn follow(&mut self, keys: Arc<[u64]>) {
+        if !self.keys.as_ref().is_some_and(|old| Arc::ptr_eq(old, &keys)) {
+            self.entries.retain(|key, _| keys.binary_search(key).is_ok());
+            self.keys = Some(keys);
+            self.cursor = 0;
+            self.next_pass = None;
+            self.again = None;
+        }
+    }
+
+    fn next(&mut self, now: Instant) -> Option<u64> {
+        if let Some(key) = self.again.take() { return Some(key); }
+        if self.next_pass.is_some_and(|at| now < at) { return None; }
+        let keys = self.keys.as_ref()?;
+        let key = *keys.get(self.cursor)?;
+        self.cursor += 1;
+        if self.cursor == keys.len() {
+            self.cursor = 0;
+            self.next_pass = Some(now + FIT_RECHECK);
+        }
+        Some(key)
+    }
+
+    /// Up to [`FIT_PROBES`] models and [`FIT_WRITES`] fits, until `spent`. `check` says whether
+    /// it fitted (`Got::Fitted` or `Got::Paused`); a paused model is the next slice's first.
+    fn slice(&mut self, now: Instant, mut spent: impl FnMut() -> bool, mut check: impl FnMut(&mut Self, u64) -> Option<Got>) {
+        let mut fits = 0;
+        for _ in 0..FIT_PROBES {
+            if fits >= FIT_WRITES || spent() { break; }
+            let Some(key) = self.next(now) else { break; };
+            match check(self, key) {
+                Some(Got::Paused) => { self.again = Some(key); break; }
+                Some(Got::Fitted) => fits += 1,
+                _ => {}
+            }
+        }
+    }
+
+}
+
+/// Whether `len` bytes at `at` may be written, from the kept `regions` where they cover it (kept
+/// since `since`, for at most [`REGIONS_FOR`]); a region not kept is asked about with `query`.
+fn region_writable(regions: &mut key_budget::Regions, since: &mut Option<Instant>, at: usize, len: usize, now: Instant,
+    query: impl FnMut(usize) -> Option<key_budget::Region>) -> bool {
+    if since.is_none_or(|t| now.saturating_duration_since(t) >= REGIONS_FOR) {
+        regions.clear();
+        *since = Some(now);
+    }
+    regions.check_where(at, len, false, query)
+}
+
+static FITS: std::sync::LazyLock<Mutex<FitCache>> = std::sync::LazyLock::new(|| Mutex::new(FitCache::default()));
+
+/// `in_world`: whether the model has an object in the world, asked only when a fit is made (the
+/// boxes of one that has are looked at, never written: [`bounds::Touch`]).
+#[allow(clippy::too_many_arguments)]
+fn fit_cached(
+    cache: &mut FitCache, a: &dyn Live, base: usize, key: u64, now: Instant, use_: FitUse, spent: &dyn Fn() -> bool,
+    in_world: &mut dyn FnMut() -> bool,
+) -> Option<(Arc<bounds::Fitted>, Got)> {
+    let wanted = wanted(a, key);
+    // No shapes: no model reads either.
+    let binding = if wanted.shapes.is_empty() { None } else { bounds::binding(base, key) };
+    // What it was fitted for, by the shapes' contents (a kept copy is the same shape) and its
+    // parts still to come: one coming in is a new set.
+    let ids = wanted.shapes.iter().map(bounds::Shape::id).chain([wanted.pending]).collect();
+    let FitCache { entries, regions, regions_since, .. } = cache;
+    memo_fit(entries, key, binding, ids, now, use_, bounds::still_holds, |binding, from| {
+        let mut writable = |at: usize, len: usize| region_writable(regions, regions_since, at, len, Instant::now(), hook::query_region);
+        let touch = if in_world() { bounds::Touch::Look } else { bounds::Touch::Write(&mut writable) };
+        bounds::fit(base, key, binding, &wanted, from, touch, spent)
+    })
+}
+
+/// Models something other than the map placer made an object of ([`object_made`]): in the world
+/// from then on, as far as fits go.
+static MADE_ELSEWHERE: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// An object of `model` is being made by code other than the map placer: its boxes are never
+/// written again (the title's jobs may be reading them whenever).
+pub(crate) fn object_made(model: u64) {
+    MADE_ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(model);
+}
+
+/// Whether model `key` may have an object in the world, as far as anyone can tell: a stock
+/// model always may (the game places its own, from its streaming threads); a model of its own key
+/// when one was made elsewhere, the map placer has one in play (`placed`), or the game finds one
+/// anywhere (or can't say).
+fn in_world(m: &larp_mod_api::Mod, key: u64, placed: impl FnOnce() -> bool) -> bool {
+    world_says(key, || MADE_ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&key)),
+        placed, || crate::map_objects::object_anywhere(m, key))
+}
+
+/// [`in_world`], from what each one says, asked in that order and only as far as needed.
+fn world_says(key: u64, elsewhere: impl FnOnce() -> bool, placed: impl FnOnce() -> bool,
+    anywhere: impl FnOnce() -> Option<bool>) -> bool {
+    !is_keyed(key) || elsewhere() || placed() || anywhere() != Some(false)
+}
+
+/// Fits that left boxes as they were because the model was in the world: how many, which models.
+static LEFT_FITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LEFT_MODELS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// Counts (and says, once a model) a fit whose model was in the world and needed a box grown.
+fn note_left(m: &larp_mod_api::Mod, key: u64, f: &bounds::Fitted) {
+    if f.unwritten == 0 { return; }
+    LEFT_FITS.fetch_add(1, Relaxed);
+    if LEFT_MODELS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(key) {
+        m.log(&format!("models: {key:016x} is in the world: {} box(es) left as they are until it has no object \
+            (a grown part came in after its first object)", f.unwritten));
+    }
+}
+
+/// For `models status`.
+fn left_status() -> String {
+    let models = LEFT_MODELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.len());
+    format!(" boxes-left-in-world={models} model(s), {} fit(s)", LEFT_FITS.load(Relaxed))
+}
+
+fn fit_bounds(m: &larp_mod_api::Mod, a: &Arc<dyn Live>) {
+    let keys = crate::map_objects::models();
+    let Some(base) = (!keys.is_empty()).then(crate::pool::title_at_hand).flatten() else { return };
+    let begin = Instant::now();
+    let spent = || begin.elapsed() >= FIT_SLICE;
+    // The map placer's models in play, read once a tick and only when a fit is made.
+    let mut placed: Option<Option<std::collections::HashSet<u64>>> = None;
+    let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.plan(a);
+    cache.follow(keys);
+    cache.slice(begin, spent, |cache, key| {
+        // A busy placer (it can't be asked now) counts as having one.
+        let mut live = || in_world(m, key, || placed.get_or_insert_with(crate::map_objects::models_in_play)
+            .as_ref().is_none_or(|s| s.contains(&key)));
+        let (f, got) = fit_cached(cache, a.as_ref(), base, key, begin, FitUse::Sweep, &spent, &mut live)?;
+        if got == Got::Fitted && (f.info_grew || f.drawable_grew || f.buffer_grew) {
             m.log(&format!("models: {key:016x} loaded: {} grown part(s), its boxes grown to hold them", f.parts));
         }
+        if got == Got::Fitted { note_left(m, key, &f); }
+        Some(got)
+    });
+}
+
+#[cfg(test)]
+mod fit_cache_tests {
+    use super::*;
+
+    fn fitted(parts: usize, complete: bool) -> bounds::Fitted {
+        bounds::Fitted { parts, complete, info: 1, drawable: 2, ..Default::default() }
+    }
+    fn done(f: bounds::Fitted) -> impl FnOnce(u64, Option<Box<bounds::Progress>>) -> bounds::Fit {
+        move |_, _| bounds::Fit::Done(f)
+    }
+    fn never(_: u64, _: Option<Box<bounds::Progress>>) -> bounds::Fit {
+        unreachable!("the memo stands: no fit")
+    }
+
+    #[test]
+    fn unchanged_3000_drawables_do_not_fit_again() {
+        let now = Instant::now();
+        let entries: Vec<_> = (0..3000).map(|i| Memo {
+            binding: (i, i + 3000), shapes: vec![i + 6000],
+            result: Arc::new(fitted(1, true)), retry_at: None, paused: None,
+        }).collect();
+        let hit = |e: &Memo<(usize, usize)>, b, s: usize, u| e.same(&b, &[s]) && e.reusable(u, now);
+        assert!(entries.iter().enumerate().all(|(i, e)| hit(e, (i, i + 3000), i + 6000, FitUse::Sweep)));
+        assert!(entries.iter().enumerate().all(|(i, e)| hit(e, (i, i + 3000), i + 6000, FitUse::Place)));
+        assert!(!hit(&entries[0], (0, 4000), 6000, FitUse::Sweep));
+        assert!(!hit(&entries[0], (0, 3000), 7000, FitUse::Sweep));
+        let reloaded = Memo { binding: (0, 4000), shapes: vec![6000], result: entries[0].result.clone(), retry_at: None, paused: None };
+        assert!(hit(&reloaded, (0, 4000), 6000, FitUse::Sweep));
+    }
+
+    #[test]
+    fn placement_never_reuses_a_partial_fit() {
+        let now = Instant::now();
+        let mut entries = std::collections::HashMap::new();
+        let fits = std::cell::Cell::new(0);
+        let fit = |f: bounds::Fitted| { let fits = &fits; move |_, _| { fits.set(fits.get() + 1); bounds::Fit::Done(f) } };
+        // The sweep sees one grown part while the other still streams in: partial.
+        let (f, got) = memo_fit(&mut entries, 7, Some(1u64), vec![9, 10], now, FitUse::Sweep, |_| true, fit(fitted(1, false))).unwrap();
+        assert!(got == Got::Fitted && !f.complete && fits.get() == 1);
+        // The sweep leaves it until its retry time...
+        assert_eq!(memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, FitUse::Sweep, |_| true, never).unwrap().1, Got::Kept);
+        // ...but placement, right away and with the same drawable and shapes, fits afresh,
+        // however often it asks while the fit stays partial.
+        for _ in 0..3 {
+            let (f, got) = memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, FitUse::Place, |_| true, fit(fitted(1, false))).unwrap();
+            assert!(got == Got::Fitted && !f.complete);
+        }
+        assert_eq!(fits.get(), 4);
+        // Placement's own partial fit is no more reusable than the sweep's.
+        assert!(!entries[&7].reusable(FitUse::Place, now));
+    }
+
+    #[test]
+    fn a_part_ready_later_is_picked_up_by_placement() {
+        let now = Instant::now();
+        let mut entries = std::collections::HashMap::new();
+        memo_fit(&mut entries, 7, Some(1u64), vec![9, 10], now, FitUse::Sweep, |_| true, done(fitted(1, false)));
+        // The second part is in now: placement finds both, and the fit is complete.
+        let (f, got) = memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, FitUse::Place, |_| true, done(fitted(2, true))).unwrap();
+        assert!(got == Got::Fitted && f.complete && f.parts == 2);
+        // Complete: it stands for the next placement and the sweep, with no fit...
+        for use_ in [FitUse::Place, FitUse::Sweep] {
+            let (f, got) = memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, use_, |_| true, never).unwrap();
+            assert!(got == Got::Kept && f.parts == 2);
+        }
+        // ...while the model's boxes still hold it: not after a reload put the stock box back.
+        assert_eq!(memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, FitUse::Place, |_| false, done(fitted(2, true))).unwrap().1, Got::Fitted);
+        // Another drawable, or another set of shapes: fitted again; unloaded: forgotten.
+        assert_eq!(memo_fit(&mut entries, 7, Some(2), vec![9, 10], now, FitUse::Place, |_| true, done(fitted(2, true))).unwrap().1, Got::Fitted);
+        assert_eq!(memo_fit(&mut entries, 7, Some(2), vec![9, 11], now, FitUse::Place, |_| true, done(fitted(2, true))).unwrap().1, Got::Fitted);
+        assert!(memo_fit(&mut entries, 7, None, vec![9, 11], now, FitUse::Place, |_| true, never).is_none());
+        assert!(entries.is_empty());
+    }
+
+    /// Placement as `fit_model` decides it: a fresh fit that found grown parts but not all of them
+    /// makes no object and installs no collision; once every part is in, both happen.
+    #[test]
+    fn placement_waits_for_every_part_before_the_object_and_its_collision() {
+        let now = Instant::now();
+        let mut entries = std::collections::HashMap::new();
+        let installs = std::cell::Cell::new(0);
+        let mut place = |f: bounds::Fitted, still: bool| {
+            let (f, _) = memo_fit(&mut entries, 7, Some(1u64), vec![9, 10, 1], now, FitUse::Place, |_| true, done(f)).unwrap();
+            settle_fit(Some(&f), |_| still, |_| installs.set(installs.get() + 1))
+        };
+        // One part of two in (or every published one found while a declared one is still to
+        // come): positive and fresh, still not made.
+        assert_eq!(place(fitted(1, false), true), ModelFit::NotYet);
+        assert_eq!(place(fitted(1, false), true), ModelFit::NotYet);
+        assert_eq!(installs.get(), 0, "no collision from a partial fit");
+        // Complete but the model went away meanwhile: not made either.
+        assert_eq!(place(fitted(2, true), false), ModelFit::NotYet);
+        assert_eq!(installs.get(), 0);
+        // Every part in: made, its collision installed.
+        assert_eq!(place(fitted(2, true), true), ModelFit::Grown);
+        assert_eq!(installs.get(), 1);
+        // A stock model walked whole, no grown part: made as it is; nothing found: stock.
+        assert_eq!(settle_fit(Some(&fitted(0, true)), |_| true, |_| panic!("no collision for stock")), ModelFit::Stock);
+        assert_eq!(settle_fit(None, |_| true, |_| panic!("no collision for stock")), ModelFit::Stock);
+        assert_eq!(settle_fit(Some(&fitted(0, false)), |_| true, |_| panic!()), ModelFit::NotYet);
+    }
+
+    /// A walk stopped at its deadline is gone on with, from where it stopped, first thing in the
+    /// next slice; placement never takes it for a fit.
+    #[test]
+    fn a_paused_walk_goes_on_first_next_tick() {
+        let now = Instant::now();
+        let mut cache = FitCache::default();
+        cache.follow((0..10).collect::<Vec<u64>>().into());
+        let mut entries = std::collections::HashMap::new();
+        let paused = || bounds::Fit::Paused(Box::default());
+        let mut order = Vec::new();
+        cache.slice(now, || false, |_, key| {
+            order.push(key);
+            Some(memo_fit(&mut entries, key, Some(key), vec![1], now, FitUse::Sweep, |_| true,
+                |_, from| { assert!(from.is_none()); if key == 1 { paused() } else { bounds::Fit::Done(fitted(0, true)) } })?.1)
+        });
+        assert_eq!(order, [0, 1], "a paused walk ends the slice");
+        assert!(!entries[&1].result.complete);
+        // Placement asks meanwhile: it goes on from the pause too, never takes it as done.
+        let (_, got) = memo_fit(&mut entries, 1, Some(1), vec![1], now, FitUse::Place, |_| true, |_, from| {
+            assert!(from.is_some(), "placement goes on with the paused walk");
+            paused()
+        }).unwrap();
+        assert_eq!(got, Got::Paused);
+        order.clear();
+        cache.slice(now, || false, |_, key| {
+            order.push(key);
+            Some(memo_fit(&mut entries, key, Some(key), vec![1], now, FitUse::Sweep, |_| true, |_, from| {
+                assert_eq!(from.is_some(), key == 1);
+                bounds::Fit::Done(fitted(0, true))
+            })?.1)
+        });
+        assert_eq!(order, [1, 2], "the paused one first, then on from the cursor");
+        assert!(entries[&1].result.complete && entries[&1].paused.is_none());
+    }
+
+    #[test]
+    fn cursor_keeps_its_place_across_budgeted_ticks() {
+        let now = Instant::now();
+        let mut cache = FitCache::default();
+        cache.follow((0..3000).collect::<Vec<_>>().into());
+        let mut seen = Vec::new();
+        // A burst of misses gets two fits; if the clock budget is already
+        // spent, no next key is consumed.
+        cache.slice(now, || false, |_, key| { seen.push(key); Some(Got::Fitted) });
+        assert_eq!(seen, [0, 1]);
+        cache.slice(now, || true, |_, _| panic!("budget had expired"));
+        cache.slice(now, || false, |_, key| { seen.push(key); Some(Got::Kept) });
+        assert_eq!(seen.len(), 2 + FIT_PROBES);
+        assert_eq!(seen[2], 2);
+        while seen.len() < 3000 {
+            cache.slice(now, || false, |_, key| { seen.push(key); None });
+        }
+        assert!(seen.iter().copied().eq(0..3000));
+        assert_eq!(cache.next(now), None);
+        assert_eq!(cache.next(now + FIT_RECHECK), Some(0));
+    }
+
+    /// 3000 placed models through the real sweep and memo: no slice does more than its budget,
+    /// a pass fits each model once, and once all are complete a whole pass fits none.
+    #[test]
+    fn the_sweep_stays_in_budget_over_3000_models() {
+        for complete in [true, false] {
+            let start = Instant::now();
+            let mut cache = FitCache::default();
+            let mut entries = std::collections::HashMap::new();
+            cache.follow((0..3000).collect::<Vec<u64>>().into());
+            let mut fitted_keys = Vec::new();
+            let mut slices = 0;
+            let mut pass = |cache: &mut FitCache, now: Instant, fitted_keys: &mut Vec<u64>| {
+                let mut probes = 0;
+                loop {
+                    let (mut fits, before) = (0, probes);
+                    cache.slice(now, || false, |_, key| {
+                        probes += 1;
+                        let (_, got) = memo_fit(&mut entries, key, Some(key), vec![key as usize], now, FitUse::Sweep,
+                            |_| true, done(fitted(1, complete)))?;
+                        if got == Got::Fitted { fits += 1; fitted_keys.push(key); }
+                        Some(got)
+                    });
+                    assert!(fits <= FIT_WRITES && probes - before <= FIT_PROBES);
+                    slices += 1;
+                    assert!(slices < 100_000, "the sweep never ends a pass");
+                    if probes == before { return probes; }
+                }
+            };
+            assert_eq!(pass(&mut cache, start, &mut fitted_keys), 3000);
+            assert!(fitted_keys.iter().copied().eq(0..3000), "each model fitted once in the first pass");
+            // Before the recheck time nothing at all is looked at.
+            let mut nothing = Vec::new();
+            assert_eq!(pass(&mut cache, start, &mut nothing), 0);
+            // The next pass: complete fits stand (no work); partial ones are tried again,
+            // still at most FIT_WRITES a slice.
+            let later = start + FIT_RECHECK + FIT_RECHECK;
+            let mut again = Vec::new();
+            assert_eq!(pass(&mut cache, later, &mut again), 3000);
+            assert_eq!(again.len(), if complete { 0 } else { 3000 });
+        }
+    }
+
+    /// Who says a model is in the world: any stock model; a model of its own key once made
+    /// elsewhere, while the placer has one, or when the game finds one or can't say.
+    #[test]
+    fn a_model_is_in_the_world_unless_every_sign_says_not() {
+        let keyed = 0x5a5a_0000_0000_0001;
+        let ask = |e, p, a: Option<bool>| world_says(keyed, || e, || p, || a);
+        assert!(!ask(false, false, Some(false)));
+        assert!(ask(true, false, Some(false)) && ask(false, true, Some(false)) && ask(false, false, Some(true)));
+        assert!(ask(false, false, None), "the game couldn't say: in the world");
+        assert!(world_says(0x1234, || panic!(), || panic!(), || panic!()), "a stock model always is, nothing asked");
+    }
+
+    /// A model's boxes are grown before its first object; a grown part that comes in while it
+    /// is in the world is reported and left, and grown once it has no object again.
+    #[test]
+    fn boxes_grow_only_while_a_model_has_no_object() {
+        let now = Instant::now();
+        let mut entries = std::collections::HashMap::new();
+        // What a fit does with the model in the world or not: written, or left (and counted).
+        let fit = |live: bool, parts: usize| move |_, _| bounds::Fit::Done(bounds::Fitted {
+            unwritten: if live { 1 } else { 0 }, ..fitted(parts, true) });
+        let mut place = |shapes: Vec<usize>, live: bool, parts: usize| {
+            let (f, got) = memo_fit(&mut entries, 7, Some(1u64), shapes, now, FitUse::Place, |_| true, fit(live, parts)).unwrap();
+            (settle_fit(Some(&f), |_| true, |_| {}), f.unwritten, got)
+        };
+        // Before its first object: grown, and that fit stands for the next objects.
+        assert_eq!(place(vec![9, 0], false, 1), (ModelFit::Grown, 0, Got::Fitted));
+        assert_eq!(place(vec![9, 0], true, 1), (ModelFit::Grown, 0, Got::Kept));
+        // A second grown part comes in while it has objects: looked at, left, said; the object is
+        // still made (it's a matter of culling), and the fit is not kept.
+        assert_eq!(place(vec![9, 10, 0], true, 2), (ModelFit::Grown, 1, Got::Fitted));
+        assert!(!entries[&7].reusable(FitUse::Place, now) && !entries[&7].reusable(FitUse::Sweep, now + FIT_RECHECK));
+        // The sweep tries again after its retry time; with no object by then, it grows them.
+        let (f, got) = memo_fit(&mut entries, 7, Some(1), vec![9, 10, 0], now + FIT_RECHECK, FitUse::Sweep, |_| true, fit(false, 2)).unwrap();
+        assert!(got == Got::Fitted && settled(&f));
+    }
+
+    /// Regions found writable are kept for a while and asked about again after it.
+    #[test]
+    fn writable_regions_are_asked_once_then_kept_a_while() {
+        let now = Instant::now();
+        let (mut regions, mut since) = (key_budget::Regions::new(), None);
+        let asked = std::cell::Cell::new(0);
+        let query = |here: usize| {
+            asked.set(asked.get() + 1);
+            Some(key_budget::Region { base: here & !0xFFFF, region_size: 0x10000, state: 0x1000, protect: 4, kind: 0x20000, ..Default::default() })
+        };
+        for at in (0x10_0000..0x10_8000).step_by(0x70) {
+            assert!(region_writable(&mut regions, &mut since, at, 0x1C, now, query));
+        }
+        assert_eq!(asked.get(), 1, "one region, one question");
+        assert!(region_writable(&mut regions, &mut since, 0x10_0000, 0x1C, now + REGIONS_FOR, query));
+        assert_eq!(asked.get(), 2, "asked again once kept long enough");
+        // Not writable (read only): no.
+        let ro = |here: usize| Some(key_budget::Region { base: here, region_size: 0x1000, state: 0x1000, protect: 2, kind: 0x20000, ..Default::default() });
+        assert!(!region_writable(&mut regions, &mut since, 0x20_0000, 8, now + REGIONS_FOR, ro));
     }
 }
 
-/// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
-pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) {
-    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return };
-    let shapes = a.shapes();
-    if let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() {
-        let f = bounds::fit(base, key, &shapes);
+/// The range reserved by the server for keyed models. Do not use the stock
+/// placement fallback for keys in this range, even after a client reload.
+pub(crate) fn is_keyed(key: u64) -> bool {
+    key >> 48 == 0x5a5a
+}
+
+/// A reserved key may be unknown to the title until its registration slice runs.
+/// While this owner's files are read, defer only the server's dedicated key
+/// namespace. Afterwards the worker's validated key set narrows that answer.
+pub(crate) fn placement_key_pending(owner: &str, key: u64) -> bool {
+    if !is_keyed(key) { return false; }
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    !s.server_off && (s.reading.contains_key(owner)
+        || (!s.stuck && s.registration.placement_pending(
+            key,
+            s.declared_keys.get(owner).is_some_and(|keys| keys.contains(&key)),
+            !s.from_server || DIRTY.load(Acquire),
+        )))
+}
+
+/// What a model is to be made as, from its fit ([`fit_model`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelFit {
+    /// No grown parts: made as the stock model it is.
+    Stock,
+    /// Every grown part in and fitted, its boxes holding them: made, its collision from their shape.
+    Grown,
+    /// Not every part in yet (still streaming, or the walk stopped at its deadline): not made yet,
+    /// asked again.
+    NotYet,
+}
+
+/// The verdict on a fit for placement: only a complete fit, still the model's, lets an object be
+/// made with grown parts, and only then is its collision installed (`install`). A partial fit,
+/// however many parts it found, is [`ModelFit::NotYet`]: no collision, no object. A complete fit
+/// of a model already in the world whose boxes were left as they are still makes its object
+/// (they are a matter of culling, and grow once it has none: [`note_left`]).
+fn settle_fit(f: Option<&bounds::Fitted>, still_bound: impl FnOnce(&bounds::Fitted) -> bool,
+    install: impl FnOnce(&bounds::Fitted)) -> ModelFit {
+    let Some(f) = f else { return ModelFit::Stock };
+    if !f.complete || f.drawable == 0 || !still_bound(f) { return ModelFit::NotYet; }
+    if f.parts == 0 { return ModelFit::Stock; }
+    install(f);
+    ModelFit::Grown
+}
+
+/// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any, and says
+/// whether its object may be made, and as what ([`ModelFit`]).
+/// `placed`: the map placer has another object of this model in play.
+pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64, placed: bool) -> ModelFit {
+    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return ModelFit::Stock };
+    if is_keyed(key) && keys::known_slot(key).is_none() { return ModelFit::Stock; }
+    let Some(base) = crate::pool::title_at_hand() else { return ModelFit::Stock };
+    let begin = Instant::now();
+    let f = {
+        let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.plan(&a);
+        fit_cached(&mut cache, a.as_ref(), base, key, begin, FitUse::Place, &|| begin.elapsed() >= FIT_SLICE,
+            &mut || in_world(m, key, || placed))
+    };
+    if let Some((f, Got::Fitted)) = &f {
         if f.info_grew || f.drawable_grew || f.buffer_grew {
             m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
         }
+        note_left(m, key, f);
+    }
+    settle_fit(f.as_ref().map(|(f, _)| f.as_ref()), |f| bounds::stock_drawable(base, key) == (f.info, f.drawable), |f| {
+        if f.pieces.is_empty() { return; }
+        match collision::install(base, key, f.info, f.drawable, &f.pieces) {
+            Ok(what) => m.log(&format!("models: {key:016x} collision from its shape: {what}")),
+            Err("off" | "done") => {}
+            Err(why) => m.log(&format!("models: {key:016x} {why}")),
+        }
+    })
+}
+
+/// A stock model a map file places solid gets collision from its own parts' boxes before each of
+/// its objects is made ([`bounds::stock_pieces`]): placed objects have none otherwise. A grown model
+/// got its own from its shape in [`fit_model`] (never call this for one: other boxes would replace
+/// its shape's), and one with collision of its own keeps it.
+///
+/// [`collision::install`] decides each time from what is on the model now (its bound, its
+/// archetype and our flags, under the native lock): done, put on again after a reload, retried
+/// after a failed maker, or refused. Only the boxes are kept here, per model, once a walk saw the
+/// whole model or found it past a fixed limit: a stock model's own boxes and part counts don't
+/// change (a bounded walk; nothing is sampled or built on the game's thread). A walk that found
+/// parts not read yet is kept a while too ([`Retry`]), so more of the model's objects reuse its
+/// whole box instead of walking it again. Each outcome is logged when it differs from the model's
+/// last one.
+pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
+    static BOXES: Mutex<Vec<(u64, Arc<Vec<collision::Piece>>)>> = Mutex::new(Vec::new());
+    static RETRY: Mutex<Retry> = Mutex::new(Retry::new());
+    static SAID: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+    if !collision::ON.load(Relaxed) {
+        return;
+    }
+    let Some(base) = crate::pool::title_at_hand() else { return };
+    let (info, drawable) = bounds::stock_drawable(base, key);
+    if drawable == 0 {
+        return;
+    }
+    let known = BOXES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == key).map(|b| b.1.clone());
+    let pieces = match known {
+        Some(p) => p,
+        None => {
+            let now = Instant::now();
+            let waiting = RETRY.lock().unwrap_or_else(|e| e.into_inner()).waiting(key, drawable, now);
+            match waiting {
+                Some(p) => p,
+                None => {
+                    // Kept when the walk saw the whole model, or found it past a fixed limit (its
+                    // whole box for good); else (parts not all in yet) its whole box is used now
+                    // and for a while, then the model is walked again.
+                    let (p, walk) = bounds::stock_pieces(drawable);
+                    let p = Arc::new(p);
+                    let mut retry = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+                    if walk == bounds::Walk::NotYet {
+                        retry.not_yet(key, drawable, p.clone(), now);
+                    } else {
+                        retry.done(key);
+                        if !p.is_empty() {
+                            BOXES.lock().unwrap_or_else(|e| e.into_inner()).push((key, p.clone()));
+                        }
+                    }
+                    p
+                }
+            }
+        }
+    };
+    if pieces.is_empty() {
+        return;
+    }
+    let said = match collision::install(base, key, info, drawable, &pieces) {
+        Ok(what) => format!("collision from its stock boxes: {what}"),
+        Err("off" | "done") => return,
+        Err(why) => why.to_string(),
+    };
+    let mut last = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    match last.iter_mut().find(|l| l.0 == key) {
+        Some(l) if l.1 == said => {}
+        Some(l) => {
+            l.1 = said.clone();
+            m.log(&format!("models: {key:016x} {said}"));
+        }
+        None => {
+            last.push((key, said.clone()));
+            m.log(&format!("models: {key:016x} {said}"));
+        }
+    }
+}
+
+/// Stock models whose last walk found parts not read yet: their whole box (or nothing, when they
+/// have none) stands in until their next walk is due, so a pass placing many of their objects
+/// walks them once. The wait doubles with each walk that still finds them not ready, from
+/// [`Retry::FIRST`] to [`Retry::LONGEST`]; at most [`Retry::MOST_PER_SECOND`] such walks run a
+/// second over all models. A new drawable (the model loaded again) is walked at once.
+struct Retry {
+    models: Vec<Waiting>,
+    /// When the current second of walks began, and how many ran in it.
+    second: Option<(Instant, u32)>,
+}
+
+struct Waiting {
+    key: u64,
+    drawable: usize,
+    pieces: Arc<Vec<collision::Piece>>,
+    due: Instant,
+    walks: u32,
+}
+
+impl Retry {
+    const FIRST: Duration = Duration::from_millis(500);
+    const LONGEST: Duration = Duration::from_secs(30);
+    const MOST_PER_SECOND: u32 = 4;
+    /// At most this many models wait at once; the one due soonest makes way.
+    const MOST_MODELS: usize = 512;
+
+    const fn new() -> Self {
+        Retry { models: Vec::new(), second: None }
+    }
+
+    /// The pieces to use for `key` now without walking it, or None when it should be walked.
+    fn waiting(&mut self, key: u64, drawable: usize, now: Instant) -> Option<Arc<Vec<collision::Piece>>> {
+        let w = self.models.iter().find(|w| w.key == key && w.drawable == drawable)?;
+        if now < w.due {
+            return Some(w.pieces.clone());
+        }
+        // Due: walked again, unless this second's walks are spent.
+        match &mut self.second {
+            Some((began, n)) if now.duration_since(*began) < Duration::from_secs(1) => {
+                if *n >= Self::MOST_PER_SECOND {
+                    return Some(w.pieces.clone());
+                }
+                *n += 1;
+            }
+            second => *second = Some((now, 1)),
+        }
+        None
+    }
+
+    /// `key`'s walk found parts not read yet: `pieces` stand in until its next walk.
+    fn not_yet(&mut self, key: u64, drawable: usize, pieces: Arc<Vec<collision::Piece>>, now: Instant) {
+        let walks = match self.models.iter().position(|w| w.key == key) {
+            Some(i) => {
+                let w = self.models.swap_remove(i);
+                if w.drawable == drawable { w.walks + 1 } else { 1 }
+            }
+            None => 1,
+        };
+        if self.models.len() >= Self::MOST_MODELS
+            && let Some(i) = (0..self.models.len()).min_by_key(|&i| self.models[i].due)
+        {
+            self.models.swap_remove(i);
+        }
+        let wait = Self::FIRST.saturating_mul(1 << (walks - 1).min(16)).min(Self::LONGEST);
+        self.models.push(Waiting { key, drawable, pieces, due: now + wait, walks });
+    }
+
+    /// `key` was walked whole (or found past a limit): it waits no more.
+    fn done(&mut self, key: u64) {
+        self.models.retain(|w| w.key != key);
     }
 }
 
@@ -715,6 +1647,9 @@ pub(super) fn stop() {
     // With the callback disabled, WORK empty and all previous users drained,
     // a timeout here can only concern the permanent pass-through stub.
     let _stub_idle = hook::stop();
+    slots::unhook();
+    hook::forget_key_regions();
+    pictures::stop();
 }
 
 /// The maker for now (no maker tool yet): `OWN_MODELS_DIR=<folder with targets.json> cargo test -p sixm
@@ -748,7 +1683,7 @@ mod maker {
                 let normal = n.map(|x| x / len);
                 let first = corners.len() as u32;
                 for position in tri {
-                    corners.push(Corner { position, normal, rgba: [230, 40, 160, 255] });
+                    corners.push(Corner { position, normal, rgba: [230, 40, 160, 255], uv: None });
                 }
                 triangles.push([first, first + 1, first + 2]);
             }
@@ -790,6 +1725,11 @@ mod maker {
 #[serde(deny_unknown_fields)]
 struct Sent {
     version: u8,
+    /// A model of a key of its own ([`keys`]), shaped like the template `like` until ours goes in.
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    like: Option<String>,
     parts: Vec<SentPart>,
 }
 #[derive(serde::Deserialize)]
@@ -806,11 +1746,17 @@ struct SentPart {
 }
 
 /// One model file the server sent, as parts ready for the loader, every rule of `.s6mo` applied.
-fn sent(text: &str) -> Result<Vec<(format::Part, Stock)>, String> {
+fn sent(text: &str) -> Result<(Vec<(format::Part, Stock)>, Option<Own>), String> {
     let m: Sent = serde_json::from_str(text).map_err(|_| "not a model file")?;
     if m.version != 1 || !(1..=MAX_PARTS).contains(&m.parts.len()) {
         return Err("expected version 1 and 1..64 parts".into());
     }
+    let hex = |k: &str| u64::from_str_radix(k.strip_prefix("0x").unwrap_or(k), 16).ok().filter(|&k| k != 0);
+    let own = match (m.key.as_deref(), m.like.as_deref()) {
+        (None, None) => None,
+        (Some(k), Some(l)) => Some((hex(k).filter(|&key| is_keyed(key)).ok_or("a bad key")?, hex(l).ok_or("a bad template key")?)),
+        _ => return Err("a key without its template, or a template without its key".into()),
+    };
     let mut out = Vec::new();
     for p in m.parts {
         let target = Target { part: p.part, lod: p.lod, vertices: fp(p.points)?, indices: fp(p.triangles)? };
@@ -820,7 +1766,7 @@ fn sent(text: &str) -> Result<Vec<(format::Part, Stock)>, String> {
             corners: p
                 .corners
                 .iter()
-                .map(|c| format::Corner { position: [c[0], c[1], c[2]], normal: [c[3], c[4], c[5]], rgba: [255; 4] })
+                .map(|c| format::Corner { position: [c[0], c[1], c[2]], normal: [c[3], c[4], c[5]], rgba: [255; 4], uv: None })
                 .collect(),
             triangles: p.faces,
         };
@@ -828,7 +1774,7 @@ fn sent(text: &str) -> Result<Vec<(format::Part, Stock)>, String> {
     }
     let (parts, stocks): (Vec<_>, Vec<_>) = out.iter().cloned().unzip();
     format::encode(&parts, &stocks).map_err(String::from)?;
-    Ok(out)
+    Ok((out, own))
 }
 
 fn served(s: &State) -> String {
@@ -838,8 +1784,9 @@ fn served(s: &State) -> String {
     let parts: usize = s.served.iter().map(|(_, p)| p.len()).sum();
     let owners: Vec<_> = s.served.iter().map(|(o, _)| o.as_str()).collect();
     format!(
-        "; server sent {parts} part(s) from [{}]{}",
+        "; server sent {parts} part(s) from [{}], {} model(s) of their own keys{}",
         owners.join(", "),
+        keys::made(),
         if s.server_off { ", off by you" } else { "" }
     )
 }
@@ -848,7 +1795,8 @@ fn served(s: &State) -> String {
 /// off, or they're not in free roam. The first resource to list a stock part wins it.
 /// `false` while the server's old models couldn't be taken out yet (retry later).
 fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
-    if s.active.is_some() && !s.from_server {
+    s.registration.cancel();
+    if (s.active.is_some() && !s.from_server) || s.observing {
         return true;
     }
     if s.from_server && off(s).is_err() {
@@ -858,53 +1806,57 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
     if s.served.is_empty() || s.server_off || !allowed(m) {
         return true;
     }
-    let mut lazy = swaps::Lazy::default();
-    let mut taken = Vec::new();
-    for (owner, parts) in &s.served {
-        for (p, st, plan) in parts {
-            if taken.contains(&st.target.vertices) {
-                m.log(&format!("models: [{owner}] a stock part another resource already changes, skipped"));
-                continue;
-            }
-            taken.push(st.target.vertices);
-            if let Err(e) = lazy.add_planned(p, *st, plan.clone()) {
-                m.log(&format!("models: [{owner}] {e}"));
-            }
-        }
-    }
-    let a: Arc<dyn Live> = Arc::new(lazy);
-    match hook::set(Some(a.clone() as Arc<dyn hook::Find>)) {
-        Ok(()) => {
-            s.active = Some(a);
-            s.from_server = true;
-            s.stuck = false;
-            BUSY.store(true, Release);
-        }
-        Err(e) => {
-            if !s.stuck {
-                m.log(&format!("models: the server's models can't be used here ({e}); tried again when something changes"));
-            }
-            s.stuck = true;
-        }
-    }
+    s.registration.stage = Some(key_stage::Stage::new(s.served.clone()));
+    BUSY.store(true, Release);
     true
 }
 
+fn after_shape_hook<E>(
+    install: impl FnOnce() -> Result<(), E>,
+    register: impl FnOnce(),
+) -> Result<(), E> {
+    install()?;
+    register();
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn refused_shape_hook_never_starts_key_registration() {
+    let called = std::cell::Cell::new(false);
+    assert_eq!(
+        after_shape_hook(|| Err("shape hook refused"), || called.set(true)),
+        Err("shape hook refused"),
+    );
+    assert!(!called.get());
+    assert_eq!(
+        after_shape_hook(|| Ok::<(), &str>(()), || called.set(true)),
+        Ok(()),
+    );
+    assert!(called.get());
+}
+
 /// A resource started: take its declared model files (path, text), if any. At most
-/// `MAX_PARTS` parts per resource; a file that would pass that is left out whole.
+/// `MAX_MODEL_PARTS` parts per resource; a file that would pass that is left out whole.
 /// Read and planned by a worker thread, never on the game's: a large model takes a while. The
 /// tick takes the result up ([`take_ready`]) unless the resource changed or stopped meanwhile.
-pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &String)]) {
+pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &String)],
+    bundle: &std::collections::BTreeMap<String, String>) {
     if UNLOADING.load(Acquire) {
         return;
     }
     let (n, taken) = ask(owner, !files.is_empty());
+    {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.reading.remove(owner);
+        if taken { s.reading.insert(owner.to_owned(), n); }
+    }
     let owner = owner.to_owned();
     let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     // Nothing to read (most resources): done here, no copy, no thread. A full queue: this one is
     // refused aloud, its earlier models go, and a restart of it tries again.
     let done = |said: Vec<String>| {
-        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner.clone(), n, Vec::new(), said));
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner.clone(), n, Vec::new(), said, Default::default()));
         result_ready();
     };
     if files.is_empty() || !taken {
@@ -914,7 +1866,20 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
         done(if files.is_empty() { Vec::new() } else { vec![format!("models: [{owner}] not used: {most} running resources have models already")] });
         return;
     }
-    let job = (owner.clone(), n, files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect());
+    let mut input: Vec<_> = files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect();
+    let mut bytes = 0usize;
+    for (p, _) in files {
+        let path = sixm_script::model_picture::sidecar_for(p);
+        if let Some(text) = bundle.get(&path) {
+            if text.len() <= sixm_script::model_picture::MAX_SIDECAR_BYTES && bytes + text.len() <= MAX_BYTES {
+                bytes += text.len();
+                input.push((path, text.clone()));
+            } else {
+                m.log(&format!("models: [{owner}] {p}: picture is over the bundle limit"));
+            }
+        }
+    }
+    let job = (owner.clone(), n, input);
     if enqueue(&mut jobs, job).is_err() {
         drop(jobs);
         done(vec![format!("models: [{owner}] not used: {MOST_JOBS} resources' models are being read already; restart it to try again")]);
@@ -933,8 +1898,15 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
     match std::thread::Builder::new().name("sixm-models".into()).spawn(work) {
         Ok(h) => *worker = Some(h),
         Err(_) => {
+            // Settle every job admitted while this worker was starting.
+            let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+            for (owner, n, _) in jobs.drain(..) {
+                let why = format!("models: [{owner}] can't read models (no worker thread)");
+                ready.push((owner, n, Vec::new(), vec![why], Default::default()));
+            }
             RUNNING.store(false, Release);
-            m.log("models: the server's models can't be read now (no thread)");
+            result_ready();
         }
     }
 }
@@ -945,6 +1917,8 @@ pub(crate) fn release(owner: Option<&str>) {
     retire(owner);
     unqueue(&mut JOBS.lock().unwrap_or_else(|e| e.into_inner()), owner);
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.reading.retain(|o, _| owner.is_some_and(|w| w != o));
+    s.declared_keys.retain(|o, _| owner.is_some_and(|w| w != o));
     let before = s.served.len();
     s.served.retain(|(o, _)| owner.is_some_and(|w| w != o));
     if s.served.len() != before {
@@ -959,14 +1933,23 @@ static DIRTY: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 mod sent_tests {
     const SHA: &str = "4505b9a7a2643c1d017b13a71b1fdec6a2c374cb7f70a3795dc7a8e48cd8c9f2";
-    fn data() -> String {
+    pub(super) fn data() -> String {
         format!(r#"{{"version":1,"parts":[{{"part":0,"lod":0,"low":[-1,-1,0],"high":[1,1,2],
             "points":[2400,"{SHA}"],"triangles":[672,"{SHA}"],
             "corners":[[0,0,0,0,0,1],[1,0,0,0,0,1],[0,1,2,0,0,1]],"faces":[[0,1,2]]}}]}}"#)
     }
     #[test]
+    fn worker_keeps_exactly_4096_parts_in_a_city_pack() {
+        let files: Vec<_> = (0..=4096).map(|i| (format!("models/{i}.model.json"), data())).collect();
+        let (parts, said) = super::read_served("city", &files, &|| true).unwrap();
+        assert_eq!(parts.len(), 4096);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("more than 4096 parts"));
+    }
+
+    #[test]
     fn a_shared_part_goes_by_name_whatever_order_the_work_ends_in() {
-        let parts = || super::sent(&data()).unwrap().into_iter().map(|(p, st)| { let plan = super::grow::plan(&p); (p, st, plan) }).collect::<Vec<_>>();
+        let parts = || super::sent(&data()).unwrap().0.into_iter().map(|(p, st)| { let plan = super::grow::plan(&p); (p, st, plan, None, None) }).collect::<Vec<_>>();
         let order = |first: &str, second: &str| {
             let mut served = Vec::new();
             super::place(&mut served, first.to_owned(), parts());
@@ -1077,11 +2060,93 @@ mod sent_tests {
 
     #[test]
     fn server_files_meet_the_loader_rules() {
-        let parts = super::sent(&data()).unwrap();
-        assert_eq!(parts.len(), 1);
+        let (parts, own) = super::sent(&data()).unwrap();
+        assert_eq!((parts.len(), own), (1, None));
+        let keyed = data().replacen("\"version\":1,", "\"version\":1,\"key\":\"0x5a5a000000000001\",\"like\":\"0x441b6c555b268ee6\",", 1);
+        assert_eq!(super::sent(&keyed).unwrap().1, Some((0x5a5a_0000_0000_0001, 0x441b_6c55_5b26_8ee6)));
+        for half in ["\"key\":\"0x5a5a000000000001\",", "\"like\":\"0x441b6c555b268ee6\","] {
+            assert!(super::sent(&keyed.replacen(half, "", 1)).is_err(), "{half}");
+        }
+        assert!(super::sent(&keyed.replacen("0x5a5a000000000001", "0xzz", 1)).is_err());
         assert_eq!(parts[0].0.corners[2].position, [0., 1., 2.]);
         for (from, to) in [("[0,1,2,0,0,1]", "[0,1,3000,0,0,1]"), ("[[0,1,2]]", "[[0,1,5]]"), ("\"version\":1", "\"version\":2"), (SHA, "x")] {
             assert!(super::sent(&data().replacen(from, to, 1)).is_err(), "{to}");
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::{Duration, Instant, Retry, collision::Piece};
+    use std::sync::Arc;
+
+    fn boxes() -> Arc<Vec<Piece>> {
+        Arc::new(vec![Piece { low: [-1.; 3], high: [1.; 3] }])
+    }
+
+    #[test]
+    fn a_model_not_ready_reuses_its_box_until_its_walk_is_due() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        assert!(r.waiting(1, 0x100, t).is_none(), "never walked: walk it");
+        r.not_yet(1, 0x100, boxes(), t);
+        // Four asks in the same pass, and more before it is due: none walks.
+        for ms in [0, 0, 0, 0, 100, 499] {
+            assert_eq!(r.waiting(1, 0x100, t + Duration::from_millis(ms)), Some(boxes()), "{ms}");
+        }
+        let due = t + Retry::FIRST;
+        assert!(r.waiting(1, 0x100, due).is_none(), "due: walked again");
+        // Still not ready: twice as long, then longer, never past LONGEST.
+        r.not_yet(1, 0x100, boxes(), due);
+        assert!(r.waiting(1, 0x100, due + Retry::FIRST).is_some());
+        assert!(r.waiting(1, 0x100, due + Retry::FIRST * 2).is_none());
+        let mut at = due;
+        for _ in 0..20 {
+            r.not_yet(1, 0x100, boxes(), at);
+            at += Retry::LONGEST;
+            assert!(r.waiting(1, 0x100, at).is_none(), "never waits past LONGEST");
+        }
+    }
+
+    #[test]
+    fn a_model_read_whole_later_waits_no_more_and_a_reload_walks_at_once() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        r.not_yet(1, 0x100, boxes(), t);
+        assert!(r.waiting(1, 0x200, t).is_none(), "loaded again at another address: walk it");
+        r.not_yet(1, 0x200, boxes(), t);
+        assert_eq!(r.models[0].walks, 1, "a new drawable starts over");
+        r.done(1);
+        assert!(r.waiting(1, 0x200, t).is_none());
+        assert!(r.models.is_empty());
+    }
+
+    #[test]
+    fn nothing_to_stand_in_is_kept_too() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        r.not_yet(1, 0x100, Arc::new(Vec::new()), t);
+        assert_eq!(r.waiting(1, 0x100, t).map(|p| p.len()), Some(0), "no box yet: skipped, not walked");
+    }
+
+    #[test]
+    fn walks_again_are_budgeted_over_all_models() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        for key in 0..10 {
+            r.not_yet(key, 0x100, boxes(), t);
+        }
+        let due = t + Retry::FIRST;
+        let walked = (0..10).filter(|&k| r.waiting(k, 0x100, due).is_none()).count();
+        assert_eq!(walked as u32, Retry::MOST_PER_SECOND);
+        // The others reuse their box, and walk in the next second.
+        assert!(r.waiting(9, 0x100, due).is_some());
+        assert!(r.waiting(9, 0x100, due + Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn at_most_so_many_models_wait() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        for key in 0..Retry::MOST_MODELS as u64 + 10 {
+            r.not_yet(key, 0x100, boxes(), t + Duration::from_millis(key));
+        }
+        assert_eq!(r.models.len(), Retry::MOST_MODELS);
+        assert!(r.models.iter().all(|w| w.key >= 10), "the ones due soonest made way");
     }
 }
